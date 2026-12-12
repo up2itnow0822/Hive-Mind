@@ -316,6 +316,8 @@ pub struct PolicyUpdatePacket {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CoarseRoutingManifest {
     pub node_id: String,
+    #[serde(default)]
+    pub public_key_hex: String,
     pub endpoint: Option<String>,
     pub dp_centroids: Vec<Vec<f32>>,
     pub topic_tags: Vec<String>,

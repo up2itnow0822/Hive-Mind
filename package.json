@@ -10,7 +10,8 @@
     "rust:build": "cargo build --workspace",
     "rust:test": "cargo test --workspace",
     "rust:bench": "cargo run --release -p hive-bench",
-    "hive": "pnpm --filter @hive-mind/cli exec tsx src/index.ts"
+    "hive": "pnpm --filter @hive-mind/cli exec tsx src/index.ts",
+    "hive:mcp": "pnpm --filter @hive-mind/mcp exec tsx src/index.ts"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",

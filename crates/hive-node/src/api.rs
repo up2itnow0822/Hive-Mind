@@ -19,9 +19,12 @@ use hive_core::federation::{
 use hive_core::{
     now_unix_secs, CoarseRoutingManifest, DefensiveAntibody, EdgeType, FeedbackEvent,
     ForageAdmissionReport, ForageCandidate, HardSwitchRequest, HiveEvent, HiveNode, IngestRequest,
-    NodeStatus, PolicyUpdatePacket, QueryPacket, QuickFixAction, RecallBid, RecallCoalition,
-    SleepCycleReport, TlpMarking, TrustZone, VaccineDryRunReport, VaccinePackage, FEATURE_DIM,
+    MispPushRequest, NodeStatus, PolicyUpdatePacket, QueryPacket, QuickFixAction, RecallBid,
+    RecallCoalition, SleepCycleReport, TaxiiPushRequest, TlpMarking, TrustZone,
+    VaccineDryRunReport, VaccinePackage, FEATURE_DIM,
 };
+
+use crate::ui::visualizer_html;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -65,6 +68,8 @@ impl AppState {
 
 pub fn build_router(state: AppState) -> Router {
     Router::new()
+        .route("/", get(visualizer_html))
+        .route("/ui", get(visualizer_html))
         .route("/health", get(health))
         .route("/v1/status", get(status))
         .route("/v1/engrams", get(list_engrams))
@@ -85,6 +90,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/immune/vaccines", post(create_and_verify_vaccine))
         .route("/v1/immune/vaccines/:id/stix", get(export_stix))
         .route("/v1/immune/vaccines/:id/osv", get(export_osv))
+        .route("/v1/immune/vaccines/:id/misp", get(export_misp))
+        .route("/v1/immune/vaccines/:id/push/taxii", post(push_taxii))
+        .route("/v1/immune/vaccines/:id/push/misp", post(push_misp))
         .route("/v1/bridge/import-memory-db", post(import_memory_db))
         .route("/v1/bridge/import-memory-md", post(import_memory_md))
         .route("/v1/bridge/export-memory-md", get(export_memory_md))
@@ -620,6 +628,87 @@ async fn export_osv(
     Ok(Json(advisory))
 }
 
+async fn export_misp(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let node = state.node.read().await;
+    let event = node
+        .export_vaccine_misp(&id, 1)
+        .map_err(|e| (StatusCode::FORBIDDEN, e.to_string()))?;
+    Ok(Json(event))
+}
+
+async fn push_taxii(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<TaxiiPushRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let envelope = {
+        let node = state.node.read().await;
+        node.build_vaccine_taxii_envelope(&id)
+            .map_err(|e| (StatusCode::FORBIDDEN, e.to_string()))?
+    };
+
+    let mut builder = state
+        .http
+        .post(&req.collection_objects_url)
+        .header("Accept", "application/taxii+json;version=2.1")
+        .header("Content-Type", "application/taxii+json;version=2.1")
+        .json(&envelope);
+
+    if let Some(tok) = &req.bearer_token {
+        builder = builder.bearer_auth(tok);
+    } else if let Some(user) = &req.username {
+        builder = builder.basic_auth(user, req.password.as_deref());
+    }
+
+    let resp = builder
+        .send()
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, format!("TAXII push failed: {e}")))?;
+    let status_code = resp.status().as_u16();
+    let body = resp.text().await.unwrap_or_default();
+    Ok(Json(serde_json::json!({
+        "pushed": (200..300).contains(&status_code),
+        "protocol": "taxii-2.1",
+        "http_status": status_code,
+        "remote_response": body
+    })))
+}
+
+async fn push_misp(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<MispPushRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let event = {
+        let node = state.node.read().await;
+        node.export_vaccine_misp(&id, req.distribution)
+            .map_err(|e| (StatusCode::FORBIDDEN, e.to_string()))?
+    };
+
+    let target_url = format!("{}/events/add", req.misp_base_url.trim_end_matches('/'));
+    let resp = state
+        .http
+        .post(&target_url)
+        .header("Accept", "application/json")
+        .header("Content-Type", "application/json")
+        .header("Authorization", &req.api_key)
+        .json(&event)
+        .send()
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, format!("MISP push failed: {e}")))?;
+    let status_code = resp.status().as_u16();
+    let body = resp.text().await.unwrap_or_default();
+    Ok(Json(serde_json::json!({
+        "pushed": (200..300).contains(&status_code),
+        "protocol": "misp",
+        "http_status": status_code,
+        "remote_response": body
+    })))
+}
+
 #[derive(Deserialize)]
 struct ImportDbReq {
     path: String,
@@ -671,5 +760,136 @@ async fn handle_ws(mut socket: WebSocket, state: AppState) {
                 break;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderMap;
+    use tokio::sync::Mutex;
+
+    #[tokio::test]
+    async fn live_ui_taxii21_and_misp_push_work_end_to_end() {
+        // Start a mock TAXII 2.1 + MISP receiver server
+        let taxii_hits = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let misp_hits = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let th = taxii_hits.clone();
+        let mh = misp_hits.clone();
+
+        let mock_intel = Router::new()
+            .route(
+                "/taxii2/collections/1/objects/",
+                post(move |headers: HeaderMap, Json(body): Json<serde_json::Value>| {
+                    let th = th.clone();
+                    async move {
+                        assert_eq!(
+                            headers.get("content-type").and_then(|v| v.to_str().ok()),
+                            Some("application/taxii+json;version=2.1")
+                        );
+                        th.lock().await.push(body);
+                        (StatusCode::ACCEPTED, Json(serde_json::json!({ "status": "complete" })))
+                    }
+                }),
+            )
+            .route(
+                "/events/add",
+                post(move |headers: HeaderMap, Json(body): Json<serde_json::Value>| {
+                    let mh = mh.clone();
+                    async move {
+                        assert_eq!(
+                            headers.get("authorization").and_then(|v| v.to_str().ok()),
+                            Some("misp-demo-key")
+                        );
+                        mh.lock().await.push(body);
+                        (StatusCode::OK, Json(serde_json::json!({ "Event": { "id": "42" } })))
+                    }
+                }),
+            );
+
+        let intel_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let intel_addr = intel_listener.local_addr().unwrap();
+        let intel_srv = tokio::spawn(async move {
+            axum::serve(intel_listener, mock_intel).await.unwrap();
+        });
+
+        // Start live hived router
+        let hived_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hived_addr = hived_listener.local_addr().unwrap();
+        let state = AppState::new(
+            HiveNode::new_in_memory("test-taxii-node"),
+            format!("http://{hived_addr}"),
+        );
+        let hived_srv = tokio::spawn(async move {
+            axum::serve(hived_listener, build_router(state)).await.unwrap();
+        });
+
+        let client = reqwest::Client::new();
+        let base = format!("http://{hived_addr}");
+
+        // 1. Live UI HTML served at /ui
+        let ui_html = client.get(format!("{base}/ui")).send().await.unwrap().text().await.unwrap();
+        assert!(ui_html.contains("HIVE MIND"));
+        assert!(ui_html.contains("/v1/events"));
+
+        // 2. Create quorum-approved vaccine
+        let vac_resp: serde_json::Value = client
+            .post(format!("{base}/v1/immune/vaccines"))
+            .json(&serde_json::json!({
+                "title": "Prompt Exfil Campaign",
+                "summary": "Scrubbed advisory from analyst@private.org",
+                "threat_category": "prompt-injection",
+                "pattern_regex": "EXFIL_MARKER_[0-9]+",
+                "tlp": "TLP_CLEAR",
+                "quorum_required": 2,
+                "extra_attestors": ["peer-b"],
+                "malicious_samples": ["EXFIL_MARKER_77"],
+                "apply_if_passed": true,
+                "human_approved_for_public_export": true
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let vac_id = vac_resp["vaccine"]["vaccine_id"].as_str().unwrap();
+
+        // 3. Push to mock TAXII 2.1 receiver
+        let taxii_res: serde_json::Value = client
+            .post(format!("{base}/v1/immune/vaccines/{vac_id}/push/taxii"))
+            .json(&serde_json::json!({
+                "collection_objects_url": format!("http://{intel_addr}/taxii2/collections/1/objects/"),
+                "bearer_token": "taxii-tok"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(taxii_res["pushed"], true);
+        assert_eq!(taxii_hits.lock().await.len(), 1);
+
+        // 4. Push to mock MISP receiver
+        let misp_res: serde_json::Value = client
+            .post(format!("{base}/v1/immune/vaccines/{vac_id}/push/misp"))
+            .json(&serde_json::json!({
+                "misp_base_url": format!("http://{intel_addr}"),
+                "api_key": "misp-demo-key",
+                "distribution": 1
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(misp_res["pushed"], true);
+        assert_eq!(misp_hits.lock().await.len(), 1);
+        assert!(!serde_json::to_string(&*misp_hits.lock().await).unwrap().contains("analyst@private.org"));
+
+        hived_srv.abort();
+        intel_srv.abort();
     }
 }

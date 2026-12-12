@@ -186,6 +186,35 @@ export class HiveClient {
     return this.requestJson(`/v1/immune/vaccines/${encodeURIComponent(vaccineId)}/osv`);
   }
 
+  async exportMisp(vaccineId: string): Promise<Record<string, unknown>> {
+    return this.requestJson(`/v1/immune/vaccines/${encodeURIComponent(vaccineId)}/misp`);
+  }
+
+  async pushTaxii(
+    vaccineId: string,
+    opts: {
+      collection_objects_url: string;
+      bearer_token?: string;
+      username?: string;
+      password?: string;
+    }
+  ): Promise<{ pushed: boolean; protocol: string; http_status: number; remote_response: string }> {
+    return this.requestJson(`/v1/immune/vaccines/${encodeURIComponent(vaccineId)}/push/taxii`, {
+      method: "POST",
+      body: JSON.stringify(opts),
+    });
+  }
+
+  async pushMisp(
+    vaccineId: string,
+    opts: { misp_base_url: string; api_key: string; distribution?: number }
+  ): Promise<{ pushed: boolean; protocol: string; http_status: number; remote_response: string }> {
+    return this.requestJson(`/v1/immune/vaccines/${encodeURIComponent(vaccineId)}/push/misp`, {
+      method: "POST",
+      body: JSON.stringify(opts),
+    });
+  }
+
   async importMemoryMd(markdown: string): Promise<{ imported: number }> {
     return this.requestJson("/v1/bridge/import-memory-md", {
       method: "POST",

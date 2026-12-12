@@ -1,10 +1,13 @@
 mod api;
+mod embedders;
+mod ui;
 
 use clap::Parser;
 use hive_core::HiveNode;
 use tracing_subscriber::EnvFilter;
 
 use crate::api::{build_router, AppState};
+use crate::embedders::build_embedder;
 
 #[derive(Parser, Debug)]
 #[command(name = "hived", about = "HIVE MIND sovereign federated agent-memory daemon")]
@@ -28,6 +31,18 @@ struct Args {
     /// Comma-separated peer daemon base URLs (e.g., http://127.0.0.1:7702,http://127.0.0.1:7703)
     #[arg(long, default_value = "")]
     peers: String,
+
+    /// Embedding backend: `local`, `openai`, `openai:<model>`, or `ollama:<model>`
+    #[arg(long, default_value = "local")]
+    embedder: String,
+
+    /// Base URL for OpenAI-compatible embeddings endpoint
+    #[arg(long, default_value = "https://api.openai.com")]
+    openai_base_url: String,
+
+    /// Base URL for local Ollama embeddings server
+    #[arg(long, default_value = "http://127.0.0.1:11434")]
+    ollama_url: String,
 }
 
 #[tokio::main]
@@ -37,10 +52,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let args = Args::parse();
+    let embedder = build_embedder(&args.embedder, &args.openai_base_url, &args.ollama_url);
     let node = match &args.db {
-        Some(path) => HiveNode::open_persistent(&args.node_id, path)?,
-        None => HiveNode::new_in_memory(&args.node_id),
+        Some(path) => HiveNode::open_persistent_with_embedder(&args.node_id, path, embedder)?,
+        None => HiveNode::with_embedder(&args.node_id, embedder),
     };
+    let pub_key = node.signer.public_key_hex().to_string();
     let self_endpoint = format!("http://{}:{}", args.host, args.port);
     let state = AppState::new(node, self_endpoint.clone());
 
@@ -76,7 +93,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
     tracing::info!(
         node_id = %args.node_id,
+        ed25519_pub = %&pub_key[..16],
         endpoint = %self_endpoint,
+        ui = %format!("{self_endpoint}/ui"),
         "hived listening"
     );
     axum::serve(listener, app).await?;

@@ -213,6 +213,15 @@ importers:
         specifier: workspace:*
         version: link:../hive-sdk
 
+  packages/hive-mcp:
+    dependencies:
+      '@hive-mind/forager':
+        specifier: workspace:*
+        version: link:../hive-forager
+      '@hive-mind/sdk':
+        specifier: workspace:*
+        version: link:../hive-sdk
+
   packages/hive-sdk:
     dependencies:
       zod:

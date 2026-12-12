@@ -127,6 +127,7 @@ export type ForageAdmissionReport = z.infer<typeof ForageAdmissionReportSchema>;
 
 export const NodeStatusSchema = z.object({
   node_id: z.string(),
+  public_key_hex: z.string().optional(),
   total_engrams: z.number(),
   active_engrams: z.number(),
   tier_counts: z.record(z.number()),

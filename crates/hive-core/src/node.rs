@@ -19,6 +19,7 @@ use crate::stigmergy::StigmergyField;
 use crate::store::{
     parse_memory_md, read_memory_system_db, render_memory_md, HiveStore,
 };
+use crate::taxii::{build_taxii21_envelope, export_misp_event};
 use crate::tiers::{plan_autophagy, HardSwitchRequest, TierEvolutionPolicy, TierTransition};
 use crate::types::{
     now_unix_secs, CoarseRoutingManifest, EdgeType, FeedbackEvent, ForageAdmissionItem,
@@ -55,6 +56,7 @@ pub struct SleepCycleReport {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeStatus {
     pub node_id: String,
+    pub public_key_hex: String,
     pub total_engrams: usize,
     pub active_engrams: usize,
     pub tier_counts: HashMap<String, usize>,
@@ -93,6 +95,7 @@ pub struct HiveNode {
     accumulated_samples: u64,
 
     pub peer_manifests: HashMap<String, CoarseRoutingManifest>,
+    pub peer_public_keys: HashMap<String, String>,
     pub peer_reputation: HashMap<String, f32>,
     pub vaccines: HashMap<String, VaccinePackage>,
     pub events: Vec<HiveEvent>,
@@ -100,11 +103,15 @@ pub struct HiveNode {
 
 impl HiveNode {
     pub fn new_in_memory(node_id: impl Into<String>) -> Self {
+        Self::with_embedder(node_id, Arc::new(LocalHashEmbedder::default()))
+    }
+
+    pub fn with_embedder(node_id: impl Into<String>, embedder: Arc<dyn Embedder>) -> Self {
         let id = node_id.into();
         let signer = ProvenanceSigner::new(id.clone(), format!("hive-secret-{id}"));
         Self {
             node_id: id,
-            embedder: Arc::new(LocalHashEmbedder::default()),
+            embedder,
             store: None,
             engrams: HashMap::new(),
             cluster_centroids: Vec::new(),
@@ -122,6 +129,7 @@ impl HiveNode {
             accumulated_grad: [0.0; FEATURE_DIM],
             accumulated_samples: 0,
             peer_manifests: HashMap::new(),
+            peer_public_keys: HashMap::new(),
             peer_reputation: HashMap::new(),
             vaccines: HashMap::new(),
             events: Vec::new(),
@@ -129,7 +137,15 @@ impl HiveNode {
     }
 
     pub fn open_persistent(node_id: impl Into<String>, db_path: impl AsRef<Path>) -> HiveResult<Self> {
-        let mut node = Self::new_in_memory(node_id);
+        Self::open_persistent_with_embedder(node_id, db_path, Arc::new(LocalHashEmbedder::default()))
+    }
+
+    pub fn open_persistent_with_embedder(
+        node_id: impl Into<String>,
+        db_path: impl AsRef<Path>,
+        embedder: Arc<dyn Embedder>,
+    ) -> HiveResult<Self> {
+        let mut node = Self::with_embedder(node_id, embedder);
         let store = HiveStore::open(db_path)?;
         for actor in store.load_all_engrams()? {
             node.engrams.insert(actor.id.clone(), actor);
@@ -1145,6 +1161,7 @@ impl HiveNode {
 
         CoarseRoutingManifest {
             node_id: self.node_id.clone(),
+            public_key_hex: self.signer.public_key_hex().to_string(),
             endpoint,
             dp_centroids,
             topic_tags: topic_tags_set.into_iter().take(32).collect(),
@@ -1155,6 +1172,10 @@ impl HiveNode {
 
     pub fn register_peer_manifest(&mut self, manifest: CoarseRoutingManifest) {
         let pid = manifest.node_id.clone();
+        if !manifest.public_key_hex.is_empty() {
+            self.peer_public_keys
+                .insert(pid.clone(), manifest.public_key_hex.clone());
+        }
         self.peer_reputation.entry(pid.clone()).or_insert(0.65);
         self.peer_manifests.insert(pid, manifest);
     }
@@ -1294,8 +1315,8 @@ impl HiveNode {
             created_at: Utc::now(),
             signature: self.signer.sign("antibody"),
         };
-        let sig = self.signer.sign(&ab.antibody_id);
-        let pkg = VaccinePackage::from_antibody(&ab, title, summary, quick_fixes, quorum_required, sig);
+        let mut pkg = VaccinePackage::from_antibody(&ab, title, summary, quick_fixes, quorum_required, String::new());
+        pkg.attest_with_signer(&self.signer);
         self.vaccines.insert(pkg.vaccine_id.clone(), pkg.clone());
         pkg
     }
@@ -1382,6 +1403,22 @@ impl HiveNode {
         export_osv_advisory(pkg, &self.sentry)
     }
 
+    pub fn export_vaccine_misp(&self, vaccine_id: &str, distribution: u8) -> HiveResult<serde_json::Value> {
+        let pkg = self
+            .vaccines
+            .get(vaccine_id)
+            .ok_or_else(|| HiveError::NotFound(vaccine_id.to_string()))?;
+        export_misp_event(pkg, &self.sentry, distribution)
+    }
+
+    pub fn build_vaccine_taxii_envelope(&self, vaccine_id: &str) -> HiveResult<serde_json::Value> {
+        let pkg = self
+            .vaccines
+            .get(vaccine_id)
+            .ok_or_else(|| HiveError::NotFound(vaccine_id.to_string()))?;
+        build_taxii21_envelope(pkg, &self.sentry)
+    }
+
     /// Non-destructively imports an existing `memory-system` SQLite `memory_entries` database.
     pub fn import_memory_system_db(&mut self, path: impl AsRef<Path>) -> HiveResult<usize> {
         let entries = read_memory_system_db(path)?;
@@ -1441,6 +1478,7 @@ impl HiveNode {
         }
         NodeStatus {
             node_id: self.node_id.clone(),
+            public_key_hex: self.signer.public_key_hex().to_string(),
             total_engrams: self.engrams.len(),
             active_engrams: self.active_count(),
             tier_counts,
