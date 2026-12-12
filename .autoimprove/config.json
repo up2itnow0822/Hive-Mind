@@ -1,0 +1,21 @@
+{
+  "created": "2026-12-12T14:26:35+00:00",
+  "primary_metric": "recall_ndcg5_mrr_composite",
+  "direction": "max",
+  "mode": "objective",
+  "min_delta": 0.015,
+  "plateau_rounds": 2,
+  "guards": [
+    "cargo_test_ok",
+    "privacy_zero_leaks",
+    "live_http_p95_le_25ms",
+    "bench_15k_p95_le_2.5ms"
+  ],
+  "k_sigma": 2.0,
+  "harness_hashes": {
+    "/Users/billwilson/.gemini/antigravity/brain/712c2f52-8077-4d35-ab8a-13e79f6c1a4d/scratch/autoimprove_eval.py": "924db26f0287ff4449ea1eb3620825044f6ef8696c21886d9229bb5d580b7683"
+  },
+  "schema_version": 1,
+  "deterministic": true,
+  "frozen_at": "2026-12-12T14:27:30+00:00"
+}

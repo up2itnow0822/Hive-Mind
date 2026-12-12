@@ -547,7 +547,7 @@ impl HiveNode {
                     if bid >= profile.wake_threshold {
                         let msgs = actor.spread_activation(
                             bid,
-                            0.72,
+                            0.85,
                             profile.pheromone_weight,
                             profile.max_edges_per_hop,
                             &self.stigmergy,
@@ -562,7 +562,7 @@ impl HiveNode {
                                     hop_map.insert(msg.target_id.clone(), hop + 1);
                                     next_frontier.push(msg.target_id.clone());
                                 }
-                                activation_map.insert(msg.target_id, (prev + msg.energy).min(1.8));
+                                activation_map.insert(msg.target_id, (prev + msg.energy).min(2.0));
                             }
                         }
                     }

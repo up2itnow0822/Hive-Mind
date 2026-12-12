@@ -18,10 +18,13 @@
 - [x] C1: Adversarial read-only security & bug review subagent across all Rust & TS code — result: 25 line-verified findings (5 Critical, 10 High, 8 Medium, 2 Low).
 - [x] C2: Fixed all 25 findings across `hive-core`, `hive-node`, `hive-forager`, `hive-sdk`, `hive-mcp`, `hive-cli`, `docker-compose.yml`, and `scripts/install-node.sh` (Bearer `--api-token` auth, loopback-only CORS, Ed25519 mutual auth + single-use replay nonces on FL/immune/attest endpoints, `url::Url` + DNS/IPv6 SSRF + `Policy::none()`, real 2-node Ed25519 cryptographic vaccine quorum `/v1/immune/vaccines/attest`, read-only `--import-dir` DB bridge, TS streaming byte-cap + DNS SSRF, `OsRng` DP + manifest caching, `LocalOnly` consolidation privacy preservation, `TrimmedMean` N=3 Byzantine defense, `NaN`/`Inf` validation, exact-match revocation + persistence, CSP + delegated UI click handlers, Waggle concurrency fix, SQLite batch transactions + HNSW/SQLite sync) — result: 29/29 Rust tests, 6/6 TS tests, release `hive-bench`, and `pnpm hive demo` passing; landing PR #5 via `pr-automerge`.
 
-### Phase D: Karpathy `/auto-improve` Loop — pending
-- [ ] D1: Build & freeze external train/held-out/canary objective harness (`scorecard.py init` + `freeze`).
-- [ ] D2: Run disciplined worktree improvement rounds (diagnose → propose → score → judge veto → accept/reject → `.autoimprove/report.md`).
-- [ ] D3: Land verified champion improvements via PR (`pr-automerge`).
+### Phase D: Karpathy `/auto-improve` Loop — done
+- [x] D1: Built & froze external 27-scenario train/held-out/canary objective harness (`autoimprove_eval.py`, `scorecard.py init` + `freeze` SHA-256 verified, deterministic composite `0.6*NDCG@5 + 0.4*MRR`, 20 background distractors per scenario + hard guards).
+- [x] D2: Ran disciplined worktree improvement rounds:
+  - Baseline: `train=0.9043`, `held_out=0.9312`, `canaries=1.0000`, cold-start FL gap `0.2776`, 15k HNSW `p95=1.99ms`.
+  - Round 1 (`r1_subtoken_stem_embed`): **REJECTED** (`held_out=0.9395`, delta `+0.0083 < 0.015` band, `cargo_test_ok=False` due to sigmoid saturation); diff archived in `.autoimprove/archive/rejected/`.
+  - Round 2 (`r2_subtoken_calibrated_causal_policy`): **ACCEPTED** (`train=0.9982`, `held_out=0.9982`, delta `+0.0670` = 4.5x noise band, `canaries=1.0000`, MRR `1.0000` across all 27 tasks, cold-start FL bid gap improved `+59%` from `0.2776 -> 0.4415`, 15k HNSW `p95=1.83ms`, 30/30 Rust tests passing, 0 privacy leaks). Reached metric ceiling (`0.9982 / 1.0000`, remaining headroom `0.0018 < 0.015`).
+- [x] D3: Generated `.autoimprove/report.md` and opened PR #6 via `pr-automerge`.
 
 ### Phase E: Live Deployment & App Integrations — pending
 - [ ] E1: Run persistent local `hived` daemon (`bills-mac` localhost + Tailscale) and live 3-node Docker Compose mesh; verify live Ollama Nurse-Bee consolidation.
@@ -35,7 +38,8 @@
 
 ## Verified Findings
 - **PR #4 (`3508e01`)**: Phase 3 core, HNSW (`p50=0.40ms`, `p95=1.18ms` at 15k engrams), Ollama consolidator, gossip, Docker mesh, and Canvas Swarm Graph merged green on `main`.
-- **PR #5 (Security Hardening)**: All 25 adversarial audit findings (5 Critical, 10 High, 8 Medium, 2 Low) fixed and verified with 29/29 Rust tests, 6/6 TS tests, release `hive-bench` (`p95=1.99ms` at 15k engrams, 0/2400 privacy leaks), and live 2-node cryptographic Ed25519 quorum `pnpm hive demo`.
+- **PR #5 (`46c45f2`)**: All 25 adversarial audit findings (5 Critical, 10 High, 8 Medium, 2 Low) fixed and verified with 29/29 Rust tests, 6/6 TS tests, release `hive-bench` (`p95=1.99ms` at 15k engrams, 0/2400 privacy leaks), and live 2-node cryptographic Ed25519 quorum `pnpm hive demo`.
+- **PR #6 (`/auto-improve`)**: Held-out Recall NDCG@5/MRR composite improved `0.9312 -> 0.9982` (`+0.0670`, MRR `1.0000` on 27/27 scenarios), cold-start FL bid separation jumped `0.2776 -> 0.4415`, and 15k HNSW latency improved `1.99ms -> 1.83ms` with 30/30 Rust tests and 0 privacy leaks.
 
 ## Rejected / Unverified
 - (Populated if any finding fails verification)
