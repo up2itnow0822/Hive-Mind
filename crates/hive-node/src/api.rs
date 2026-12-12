@@ -1,10 +1,11 @@
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -17,13 +18,15 @@ use hive_core::federation::{
     FederatedLearningAggregator, FlRoundResult,
 };
 use hive_core::{
-    now_unix_secs, CoarseRoutingManifest, DefensiveAntibody, EdgeType, FeedbackEvent,
-    ForageAdmissionReport, ForageCandidate, HardSwitchRequest, HiveEvent, HiveNode, IngestRequest,
-    MispPushRequest, NodeStatus, PolicyUpdatePacket, QueryPacket, QuickFixAction, RecallBid,
-    RecallCoalition, SleepCycleReport, TaxiiPushRequest, TlpMarking, TrustZone,
-    VaccineDryRunReport, VaccinePackage, FEATURE_DIM,
+    now_unix_secs, validate_outbound_url, CoarseRoutingManifest, DefensiveAntibody, EdgeType,
+    FeedbackEvent, ForageAdmissionReport, ForageCandidate, HardSwitchRequest, HiveEvent, HiveNode,
+    IngestRequest, MispPushRequest, MitosisSplitResult, NodeStatus, PolicyUpdatePacket,
+    ProvenanceSigner, QueryPacket, QuickFixAction, RecallBid, RecallCoalition, SleepCycleReport,
+    TaxiiPushRequest, TlpMarking, TrustZone, VaccineDryRunReport, VaccinePackage,
+    VaccineRevocation, FEATURE_DIM,
 };
 
+use crate::gossip::signed_post_json;
 use crate::ui::visualizer_html;
 
 #[derive(Clone)]
@@ -34,13 +37,27 @@ pub struct AppState {
     pub http: reqwest::Client,
     pub self_endpoint: String,
     pub peer_endpoints: Arc<RwLock<HashMap<String, String>>>,
+    pub require_peer_auth: bool,
+    pub allow_private_net: bool,
+    /// Per-peer fixed-window rate limiter: `peer_id -> (window_start, request_count)`
+    pub rate_limits: Arc<RwLock<HashMap<String, (Instant, u32)>>>,
 }
 
 impl AppState {
+    #[allow(dead_code)]
     pub fn new(node: HiveNode, self_endpoint: String) -> Self {
+        Self::new_with_policy(node, self_endpoint, false, true)
+    }
+
+    pub fn new_with_policy(
+        node: HiveNode,
+        self_endpoint: String,
+        require_peer_auth: bool,
+        allow_private_net: bool,
+    ) -> Self {
         let (tx, _) = broadcast::channel(512);
         let http = reqwest::Client::builder()
-            .timeout(Duration::from_millis(800))
+            .timeout(Duration::from_millis(1200))
             .build()
             .expect("http client builds");
         Self {
@@ -52,7 +69,109 @@ impl AppState {
             http,
             self_endpoint,
             peer_endpoints: Arc::new(RwLock::new(HashMap::new())),
+            require_peer_auth,
+            allow_private_net,
+            rate_limits: Arc::new(RwLock::new(HashMap::new())),
         }
+    }
+
+    /// Checks per-peer rate limit (120 req/min) and optional mutual Ed25519 signature + replay window.
+    pub async fn verify_peer_request(
+        &self,
+        headers: &HeaderMap,
+        method: &str,
+        path: &str,
+        body: &[u8],
+    ) -> Result<Option<String>, (StatusCode, String)> {
+        let peer_id = headers
+            .get("x-hive-node-id")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
+
+        if let Some(pid) = &peer_id {
+            let mut rl = self.rate_limits.write().await;
+            let now_inst = Instant::now();
+            let entry = rl.entry(pid.clone()).or_insert((now_inst, 0));
+            if now_inst.duration_since(entry.0) >= Duration::from_secs(60) {
+                *entry = (now_inst, 1);
+            } else {
+                entry.1 = entry.1.saturating_add(1);
+                if entry.1 > 120 {
+                    return Err((
+                        StatusCode::TOO_MANY_REQUESTS,
+                        format!("peer '{pid}' exceeded rate limit"),
+                    ));
+                }
+            }
+        }
+
+        let sig = headers.get("x-hive-signature").and_then(|v| v.to_str().ok());
+        let ts_raw = headers.get("x-hive-timestamp").and_then(|v| v.to_str().ok());
+
+        if !self.require_peer_auth && sig.is_none() {
+            return Ok(peer_id);
+        }
+
+        let pid = peer_id.ok_or((
+            StatusCode::UNAUTHORIZED,
+            "missing X-Hive-Node-Id header".to_string(),
+        ))?;
+        let sig_hex = sig.ok_or((
+            StatusCode::UNAUTHORIZED,
+            "missing X-Hive-Signature header".to_string(),
+        ))?;
+        let ts: i64 = ts_raw
+            .and_then(|s| s.parse().ok())
+            .ok_or((StatusCode::UNAUTHORIZED, "invalid X-Hive-Timestamp".to_string()))?;
+
+        let header_pk = headers
+            .get("x-hive-pubkey")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
+
+        let pinned_pk = {
+            let node = self.node.read().await;
+            if node.immune.is_peer_shunned(&pid) {
+                return Err((StatusCode::FORBIDDEN, format!("peer '{pid}' is shunned")));
+            }
+            node.peer_public_keys.get(&pid).cloned()
+        };
+
+        let pk = match (pinned_pk, header_pk) {
+            (Some(pinned), Some(hdr)) if pinned != hdr => {
+                return Err((
+                    StatusCode::UNAUTHORIZED,
+                    format!("Ed25519 key mismatch for peer '{pid}'"),
+                ));
+            }
+            (Some(pinned), _) => pinned,
+            (None, Some(hdr)) if !self.require_peer_auth => hdr,
+            _ => {
+                return Err((
+                    StatusCode::UNAUTHORIZED,
+                    format!("peer '{pid}' has no pinned Ed25519 public key"),
+                ));
+            }
+        };
+
+        if !ProvenanceSigner::verify_http_request(
+            &pk,
+            &pid,
+            method,
+            path,
+            ts,
+            body,
+            sig_hex,
+            now_unix_secs(),
+            60,
+        ) {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                "invalid Ed25519 request signature or replay timestamp expired".to_string(),
+            ));
+        }
+
+        Ok(Some(pid))
     }
 
     pub async fn flush_events(&self) {
@@ -73,21 +192,26 @@ pub fn build_router(state: AppState) -> Router {
         .route("/health", get(health))
         .route("/v1/status", get(status))
         .route("/v1/engrams", get(list_engrams))
+        .route("/v1/graph", get(get_swarm_graph))
         .route("/v1/ingest", post(ingest))
         .route("/v1/link", post(link_engrams))
         .route("/v1/recall", post(recall))
         .route("/v1/feedback", post(feedback))
         .route("/v1/engrams/:id/hard-switch", post(hard_switch))
         .route("/v1/sleep", post(run_sleep))
+        .route("/v1/mitosis/split", post(mitosis_split))
         .route("/v1/forage/admit", post(forage_admit))
         .route("/v1/federation/manifest", get(get_manifest))
         .route("/v1/federation/peers", post(register_peer))
+        .route("/v1/federation/trust-peer", post(trust_peer))
         .route("/v1/federation/auction", post(remote_auction))
         .route("/v1/federation/fl-update", post(get_fl_update))
         .route("/v1/federation/apply-policy", post(apply_policy))
         .route("/v1/federation/fl-round", post(run_fl_round))
         .route("/v1/immune/antibodies", get(list_antibodies).post(receive_antibody))
         .route("/v1/immune/vaccines", post(create_and_verify_vaccine))
+        .route("/v1/immune/vaccines/:id/revoke", post(revoke_vaccine))
+        .route("/v1/immune/revocations", post(receive_revocation))
         .route("/v1/immune/vaccines/:id/stix", get(export_stix))
         .route("/v1/immune/vaccines/:id/osv", get(export_osv))
         .route("/v1/immune/vaccines/:id/misp", get(export_misp))
@@ -237,15 +361,14 @@ async fn recall(
         include_peers: false,
     };
 
-    // Fan-out parallel async HTTP auctions across selected sovereign peers
+    // Fan-out parallel async Ed25519-signed HTTP auctions across selected sovereign peers
     let mut handles = Vec::new();
     for pid in peer_targets {
         if let Some(url) = endpoints.get(&pid).cloned() {
-            let client = state.http.clone();
+            let st_clone = state.clone();
             let rq = remote_query.clone();
             handles.push(tokio::spawn(async move {
-                let target = format!("{}/v1/federation/auction", url.trim_end_matches('/'));
-                match client.post(&target).json(&rq).send().await {
+                match signed_post_json(&st_clone, &url, "/v1/federation/auction", &rq).await {
                     Ok(resp) if resp.status().is_success() => {
                         resp.json::<RecallCoalition>().await.ok()
                     }
@@ -380,6 +503,8 @@ async fn register_peer(
     State(state): State<AppState>,
     Json(req): Json<RegisterPeerRequest>,
 ) -> Result<Json<CoarseRoutingManifest>, (StatusCode, String)> {
+    validate_outbound_url(&req.endpoint, state.allow_private_net)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     let manifest = match req.manifest {
         Some(m) => m,
         None => {
@@ -406,17 +531,39 @@ async fn register_peer(
     Ok(Json(manifest))
 }
 
+#[derive(Deserialize)]
+struct TrustPeerReq {
+    node_id: String,
+    public_key_hex: String,
+}
+
+async fn trust_peer(
+    State(state): State<AppState>,
+    Json(req): Json<TrustPeerReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let mut node = state.node.write().await;
+    node.pin_trusted_peer(&req.node_id, &req.public_key_hex)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(serde_json::json!({ "trusted": true, "node_id": req.node_id })))
+}
+
 async fn remote_auction(
     State(state): State<AppState>,
-    Json(mut query): Json<QueryPacket>,
-) -> Json<RecallCoalition> {
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<RecallCoalition>, (StatusCode, String)> {
+    let verified_peer = state
+        .verify_peer_request(&headers, "POST", "/v1/federation/auction", &body)
+        .await?;
+    let mut query: QueryPacket = serde_json::from_slice(&body)
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid QueryPacket: {e}")))?;
     // Enforce non-local trust zone on peer auction endpoint so LocalOnly memories can NEVER leak
     if query.caller_zone.is_local() {
-        query.caller_zone = TrustZone::External("remote-peer".into());
+        query.caller_zone = TrustZone::External(verified_peer.unwrap_or_else(|| "remote-peer".into()));
     }
     query.include_peers = false;
     let mut node = state.node.write().await;
-    Json(node.local_auction(&query))
+    Ok(Json(node.local_auction(&query)))
 }
 
 #[derive(Deserialize)]
@@ -644,6 +791,8 @@ async fn push_taxii(
     Path(id): Path<String>,
     Json(req): Json<TaxiiPushRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    validate_outbound_url(&req.collection_objects_url, state.allow_private_net)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     let envelope = {
         let node = state.node.read().await;
         node.build_vaccine_taxii_envelope(&id)
@@ -682,6 +831,8 @@ async fn push_misp(
     Path(id): Path<String>,
     Json(req): Json<MispPushRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    validate_outbound_url(&req.misp_base_url, state.allow_private_net)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     let event = {
         let node = state.node.read().await;
         node.export_vaccine_misp(&id, req.distribution)
@@ -746,6 +897,91 @@ async fn import_memory_md(
 async fn export_memory_md(State(state): State<AppState>) -> String {
     let node = state.node.read().await;
     node.export_memory_md()
+}
+
+async fn get_swarm_graph(State(state): State<AppState>) -> Json<serde_json::Value> {
+    let node = state.node.read().await;
+    let mut nodes = Vec::new();
+    let mut edges = Vec::new();
+    for e in node.engrams.values().take(100) {
+        nodes.push(serde_json::json!({
+            "id": e.id,
+            "tier": e.tier,
+            "q_value": e.q_value,
+            "quarantined": e.quarantined,
+            "label": e.content.chars().take(80).collect::<String>(),
+        }));
+        for ed in &e.edges {
+            let pher = node.stigmergy.edge_strength(&e.id, &ed.target_id);
+            edges.push(serde_json::json!({
+                "source": e.id,
+                "target": ed.target_id,
+                "edge_type": ed.edge_type,
+                "weight": ed.weight,
+                "pheromone": pher,
+            }));
+        }
+    }
+    Json(serde_json::json!({ "nodes": nodes, "edges": edges }))
+}
+
+async fn mitosis_split(
+    State(state): State<AppState>,
+) -> Result<Json<MitosisSplitResult>, (StatusCode, String)> {
+    let node = state.node.read().await;
+    let res = node
+        .execute_mitosis_split()
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(res))
+}
+
+#[derive(Deserialize)]
+struct RevokeReq {
+    reason: String,
+}
+
+async fn revoke_vaccine(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<RevokeReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let (rev, removed) = {
+        let mut node = state.node.write().await;
+        node.revoke_vaccine(&id, req.reason)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
+    };
+    // Broadcast signed revocation to known peers asynchronously
+    let eps: Vec<String> = state.peer_endpoints.read().await.values().cloned().collect();
+    for ep in eps {
+        let st_clone = state.clone();
+        let rev_clone = rev.clone();
+        tokio::spawn(async move {
+            let _ = signed_post_json(&st_clone, &ep, "/v1/immune/revocations", &rev_clone).await;
+        });
+    }
+    Ok(Json(serde_json::json!({
+        "revoked": true,
+        "rules_removed": removed,
+        "revocation": rev
+    })))
+}
+
+async fn receive_revocation(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let _ = state
+        .verify_peer_request(&headers, "POST", "/v1/immune/revocations", &body)
+        .await?;
+    let rev: VaccineRevocation = serde_json::from_slice(&body)
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid revocation: {e}")))?;
+    let removed = {
+        let mut node = state.node.write().await;
+        node.receive_revocation(rev)
+            .map_err(|e| (StatusCode::FORBIDDEN, e.to_string()))?
+    };
+    Ok(Json(serde_json::json!({ "revoked": true, "rules_removed": removed })))
 }
 
 async fn ws_events(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl IntoResponse {

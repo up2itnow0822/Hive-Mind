@@ -12,7 +12,8 @@ pub enum IndexStrategy {
     ExactF32,
     /// `int8` scalar-quantized scan with exact `f32` rescore on awakened candidates (4x lighter).
     QuantizedInt8,
-    /// Coarse cluster-partitioned scan + `int8` inner sweep (sub-linear scaling for large corpora).
+    /// Incremental HNSW small-world ANN graph (sub-millisecond O(log N) scaling with zero rebuild spikes).
+    #[serde(alias = "hnsw_graph")]
     ClusteredPartition,
 }
 
@@ -21,7 +22,7 @@ impl IndexStrategy {
         match self {
             Self::ExactF32 => "exact_f32",
             Self::QuantizedInt8 => "quantized_int8",
-            Self::ClusteredPartition => "clustered_partition",
+            Self::ClusteredPartition => "hnsw_ann",
         }
     }
 }

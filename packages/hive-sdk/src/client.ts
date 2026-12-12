@@ -215,6 +215,31 @@ export class HiveClient {
     });
   }
 
+  async revokeVaccine(
+    vaccineId: string,
+    reason: string
+  ): Promise<{ revoked: boolean; rules_removed: number; revocation: Record<string, unknown> }> {
+    return this.requestJson(`/v1/immune/vaccines/${encodeURIComponent(vaccineId)}/revoke`, {
+      method: "POST",
+      body: JSON.stringify({ reason }),
+    });
+  }
+
+  async trustPeer(nodeId: string, publicKeyHex: string): Promise<{ trusted: boolean; node_id: string }> {
+    return this.requestJson("/v1/federation/trust-peer", {
+      method: "POST",
+      body: JSON.stringify({ node_id: nodeId, public_key_hex: publicKeyHex }),
+    });
+  }
+
+  async mitosisSplit(): Promise<Record<string, unknown>> {
+    return this.requestJson("/v1/mitosis/split", { method: "POST" });
+  }
+
+  async getGraph(): Promise<{ nodes: Array<Record<string, unknown>>; edges: Array<Record<string, unknown>> }> {
+    return this.requestJson("/v1/graph");
+  }
+
   async importMemoryMd(markdown: string): Promise<{ imported: number }> {
     return this.requestJson("/v1/bridge/import-memory-md", {
       method: "POST",

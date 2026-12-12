@@ -1,0 +1,66 @@
+services:
+  hive-alpha:
+    build: .
+    container_name: hive-alpha
+    command:
+      - --node-id=mesh-alpha
+      - --host=0.0.0.0
+      - --port=7701
+      - --advertise-url=http://hive-alpha:7701
+      - --db=/data/alpha.db
+      - --peers=http://hive-beta:7701,http://hive-gamma:7701
+      - --gossip-interval-secs=5
+      - --require-peer-auth
+    ports:
+      - "7711:7701"
+    volumes:
+      - hive_alpha_data:/data
+    networks:
+      - hive-mesh
+
+  hive-beta:
+    build: .
+    container_name: hive-beta
+    command:
+      - --node-id=mesh-beta
+      - --host=0.0.0.0
+      - --port=7701
+      - --advertise-url=http://hive-beta:7701
+      - --db=/data/beta.db
+      - --peers=http://hive-alpha:7701,http://hive-gamma:7701
+      - --gossip-interval-secs=5
+      - --require-peer-auth
+    ports:
+      - "7712:7701"
+    volumes:
+      - hive_beta_data:/data
+    networks:
+      - hive-mesh
+
+  hive-gamma:
+    build: .
+    container_name: hive-gamma
+    command:
+      - --node-id=mesh-gamma
+      - --host=0.0.0.0
+      - --port=7701
+      - --advertise-url=http://hive-gamma:7701
+      - --db=/data/gamma.db
+      - --peers=http://hive-alpha:7701,http://hive-beta:7701
+      - --gossip-interval-secs=5
+      - --require-peer-auth
+    ports:
+      - "7713:7701"
+    volumes:
+      - hive_gamma_data:/data
+    networks:
+      - hive-mesh
+
+volumes:
+  hive_alpha_data:
+  hive_beta_data:
+  hive_gamma_data:
+
+networks:
+  hive-mesh:
+    driver: bridge

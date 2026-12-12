@@ -1,14 +1,92 @@
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 use chrono::{DateTime, Utc};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use rand::rngs::OsRng;
 use rand::Rng;
 use rand_chacha::{rand_core::SeedableRng, ChaCha8Rng};
-use regex::Regex;
+use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::types::{TlpMarking, FEATURE_DIM};
+use crate::types::{HiveError, HiveResult, TlpMarking, FEATURE_DIM};
+
+/// Compiles an untrusted regex safely with strict pattern-length & NFA/DFA size bounds
+/// to prevent ReDoS and regex memory-amplification attacks.
+pub fn compile_safe_regex(pattern: &str) -> Result<Regex, String> {
+    let trimmed = pattern.trim();
+    if trimmed.is_empty() {
+        return Err("regex pattern cannot be empty".to_string());
+    }
+    if trimmed.len() > 512 {
+        return Err("regex pattern exceeds 512-byte safety bound".to_string());
+    }
+    RegexBuilder::new(trimmed)
+        .size_limit(256 * 1024)
+        .dfa_size_limit(256 * 1024)
+        .build()
+        .map_err(|e| format!("invalid/unsafe regex '{trimmed}': {e}"))
+}
+
+/// Validates outbound URLs against SSRF (blocks non-HTTP schemes, link-local / cloud metadata IPs).
+pub fn validate_outbound_url(raw_url: &str, allow_private_net: bool) -> Result<(), String> {
+    let trimmed = raw_url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if !(lower.starts_with("https://") || lower.starts_with("http://")) {
+        return Err("only http:// and https:// URLs are permitted".to_string());
+    }
+    let after_scheme = trimmed
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or("");
+    let host_port = after_scheme.split('/').next().unwrap_or("");
+    let host = host_port
+        .rsplit('@')
+        .next()
+        .unwrap_or("")
+        .trim_start_matches('[')
+        .split(']')
+        .next()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    if host.is_empty() {
+        return Err("URL missing host".to_string());
+    }
+    // Always block cloud metadata & link-local addresses (even when LAN/local peers are allowed)
+    if host == "169.254.169.254"
+        || host.starts_with("169.254.")
+        || host == "metadata.google.internal"
+        || host == "metadata.goog"
+        || host == "100.100.100.200"
+        || host.starts_with("fe80:")
+    {
+        return Err(format!("SSRF guard blocked metadata/link-local host '{host}'"));
+    }
+    if !allow_private_net {
+        if host == "localhost"
+            || host == "127.0.0.1"
+            || host == "::1"
+            || host == "0.0.0.0"
+            || host.starts_with("10.")
+            || host.starts_with("192.168.")
+            || host.starts_with("172.16.")
+            || host.starts_with("172.17.")
+            || host.starts_with("172.18.")
+            || host.starts_with("172.19.")
+            || host.starts_with("172.2")
+            || host.starts_with("172.30.")
+            || host.starts_with("172.31.")
+        {
+            return Err(format!("SSRF guard blocked private/loopback host '{host}'"));
+        }
+    }
+    Ok(())
+}
 
 /// Deterministic PII, secret, and private-path scrubber guarding all outbound hive data.
 #[derive(Debug, Clone)]
@@ -169,11 +247,19 @@ impl Default for PromptInjectionGuard {
 
 impl PromptInjectionGuard {
     pub fn add_dynamic_rule(&mut self, id: String, pattern: &str) -> Result<(), String> {
-        let re = Regex::new(pattern).map_err(|e| format!("invalid regex '{pattern}': {e}"))?;
+        let re = compile_safe_regex(pattern)?;
         if !self.dynamic_rules.iter().any(|(existing, _)| existing == &id) {
             self.dynamic_rules.push((id, re));
         }
         Ok(())
+    }
+
+    /// Removes a dynamic rule (or all rules matching a prefix) when a Vaccine is revoked.
+    pub fn remove_dynamic_rule(&mut self, id_or_prefix: &str) -> usize {
+        let before = self.dynamic_rules.len();
+        self.dynamic_rules
+            .retain(|(existing, _)| existing != id_or_prefix && !existing.starts_with(id_or_prefix));
+        before.saturating_sub(self.dynamic_rules.len())
     }
 
     pub fn scan(&self, text: &str) -> InjectionScanResult {
@@ -228,6 +314,41 @@ impl ProvenanceSigner {
         }
     }
 
+    /// Loads a persistent OS-CSPRNG Ed25519 signing key from `key_path` (creating it with
+    /// `0600` Unix permissions if missing) so sovereign peer identity survives restarts securely.
+    pub fn load_or_generate(node_id: impl Into<String>, key_path: impl AsRef<Path>) -> HiveResult<Self> {
+        let id = node_id.into();
+        let path = key_path.as_ref();
+        let seed_bytes: [u8; 32] = if path.exists() {
+            let raw = std::fs::read_to_string(path)?;
+            let decoded = hex::decode(raw.trim())
+                .map_err(|e| HiveError::Security(format!("corrupt Ed25519 keyfile: {e}")))?;
+            decoded
+                .try_into()
+                .map_err(|_| HiveError::Security("Ed25519 keyfile must be 32 bytes".to_string()))?
+        } else {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let key = SigningKey::generate(&mut OsRng);
+            let bytes = key.to_bytes();
+            std::fs::write(path, hex::encode(bytes))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+            }
+            bytes
+        };
+        let signing_key = SigningKey::from_bytes(&seed_bytes);
+        let public_key_hex = hex::encode(signing_key.verifying_key().to_bytes());
+        Ok(Self {
+            node_id: id,
+            signing_key,
+            public_key_hex,
+        })
+    }
+
     pub fn node_id(&self) -> &str {
         &self.node_id
     }
@@ -240,6 +361,34 @@ impl ProvenanceSigner {
         let msg = format!("{}:{payload}", self.node_id);
         let sig = self.signing_key.sign(msg.as_bytes());
         hex::encode(sig.to_bytes())
+    }
+
+    /// Produces a mutual-auth HTTP signature over `(method, path, timestamp_secs, body_sha256)`.
+    pub fn sign_http_request(&self, method: &str, path: &str, timestamp_secs: i64, body: &[u8]) -> String {
+        let body_hash = hex::encode(Sha256::digest(body));
+        let payload = format!("http:{}:{}:{timestamp_secs}:{body_hash}", method.to_ascii_uppercase(), path);
+        self.sign(&payload)
+    }
+
+    /// Verifies a peer's Ed25519 HTTP request signature and enforces a bounded replay window.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_http_request(
+        public_key_hex: &str,
+        node_id: &str,
+        method: &str,
+        path: &str,
+        timestamp_secs: i64,
+        body: &[u8],
+        sig_hex: &str,
+        now_secs: i64,
+        max_skew_secs: i64,
+    ) -> bool {
+        if (now_secs - timestamp_secs).abs() > max_skew_secs.max(5) {
+            return false;
+        }
+        let body_hash = hex::encode(Sha256::digest(body));
+        let payload = format!("http:{}:{}:{timestamp_secs}:{body_hash}", method.to_ascii_uppercase(), path);
+        Self::verify_with_public_key(public_key_hex, node_id, &payload, sig_hex)
     }
 
     pub fn verify(&self, payload: &str, sig_hex: &str) -> bool {
@@ -345,15 +494,38 @@ pub struct DefensiveAntibody {
     pub signature: String,
 }
 
-/// Strictly defensive Digital Immune Registry tracking active antibodies and shunned Byzantine peers.
+/// Strictly defensive Digital Immune Registry tracking active antibodies, Web-of-Trust peer keys,
+/// revoked vaccine IDs, and shunned Byzantine peers.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ImmuneRegistry {
     pub antibodies: HashMap<String, DefensiveAntibody>,
     pub blocked_fingerprints: HashSet<String>,
     pub shunned_peers: HashSet<String>,
+    pub revoked_vaccines: HashSet<String>,
+    pub trusted_peer_keys: HashMap<String, String>,
 }
 
 impl ImmuneRegistry {
+    pub fn pin_trusted_peer(&mut self, node_id: impl Into<String>, public_key_hex: impl Into<String>) {
+        self.trusted_peer_keys
+            .insert(node_id.into(), public_key_hex.into());
+    }
+
+    pub fn revoke_vaccine(&mut self, vaccine_id: &str, guard: &mut PromptInjectionGuard) -> usize {
+        self.revoked_vaccines.insert(vaccine_id.to_string());
+        let ab_key = format!("ab-{vaccine_id}");
+        if let Some(ab) = self.antibodies.remove(&ab_key) {
+            self.blocked_fingerprints.remove(&ab.fingerprint);
+        }
+        let mut removed = guard.remove_dynamic_rule(&ab_key);
+        removed += guard.remove_dynamic_rule(&format!("rule-{ab_key}"));
+        removed += guard.remove_dynamic_rule(vaccine_id);
+        removed
+    }
+
+    pub fn is_vaccine_revoked(&self, vaccine_id: &str) -> bool {
+        self.revoked_vaccines.contains(vaccine_id)
+    }
     pub fn record_antibody(
         &mut self,
         mut antibody: DefensiveAntibody,
@@ -452,5 +624,41 @@ mod tests {
             "vaccine:vac-123",
             &sig
         ));
+    }
+
+    #[test]
+    fn http_mutual_auth_enforces_replay_window_and_ssrf_blocks_metadata() {
+        let signer = ProvenanceSigner::new("node-a", b"s1");
+        let now = 1_700_000_000_i64;
+        let body = br#"{"query":"test"}"#;
+        let sig = signer.sign_http_request("POST", "/v1/federation/auction", now, body);
+        assert!(ProvenanceSigner::verify_http_request(
+            signer.public_key_hex(),
+            "node-a",
+            "POST",
+            "/v1/federation/auction",
+            now,
+            body,
+            &sig,
+            now + 10,
+            60
+        ));
+        // Stale replay beyond 60s skew rejected
+        assert!(!ProvenanceSigner::verify_http_request(
+            signer.public_key_hex(),
+            "node-a",
+            "POST",
+            "/v1/federation/auction",
+            now,
+            body,
+            &sig,
+            now + 120,
+            60
+        ));
+        // SSRF guard blocks AWS/GCP metadata IPs even when LAN allowed
+        assert!(validate_outbound_url("http://169.254.169.254/latest/meta-data", true).is_err());
+        assert!(validate_outbound_url("http://metadata.google.internal/computeMetadata", true).is_err());
+        assert!(validate_outbound_url("file:///etc/passwd", true).is_err());
+        assert!(validate_outbound_url("https://taxii.cisa.gov/objects/", false).is_ok());
     }
 }

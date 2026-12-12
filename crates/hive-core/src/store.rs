@@ -5,8 +5,9 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::engram::EngramActor;
 use crate::security::DefensiveAntibody;
+use crate::stigmergy::StigmergyField;
 use crate::types::{HiveError, HiveResult, MemoryKind, MemoryTier, PrivacyTier, FEATURE_DIM};
-use crate::vaccine::VaccinePackage;
+use crate::vaccine::{VaccinePackage, VaccineRevocation};
 
 /// Persistent SQLite storage (WAL mode) backing a sovereign `HiveNode`'s hot RAM arena.
 pub struct HiveStore {
@@ -62,6 +63,25 @@ impl HiveStore {
 
                  CREATE TABLE IF NOT EXISTS vaccines (
                      id TEXT PRIMARY KEY,
+                     payload_json TEXT NOT NULL
+                 );
+
+                 CREATE TABLE IF NOT EXISTS revocations (
+                     vaccine_id TEXT PRIMARY KEY,
+                     payload_json TEXT NOT NULL
+                 );
+
+                 CREATE TABLE IF NOT EXISTS peers (
+                     node_id TEXT PRIMARY KEY,
+                     public_key_hex TEXT NOT NULL,
+                     reputation REAL NOT NULL DEFAULT 0.65,
+                     trusted INTEGER NOT NULL DEFAULT 0,
+                     shunned INTEGER NOT NULL DEFAULT 0,
+                     endpoint TEXT
+                 );
+
+                 CREATE TABLE IF NOT EXISTS stigmergy_state (
+                     id INTEGER PRIMARY KEY CHECK (id = 1),
                      payload_json TEXT NOT NULL
                  );",
         )
@@ -179,6 +199,186 @@ impl HiveStore {
         )
         .map_err(|e| HiveError::Storage(e.to_string()))?;
         Ok(())
+    }
+
+    pub fn load_all_antibodies(&self) -> HiveResult<Vec<DefensiveAntibody>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        let mut stmt = conn
+            .prepare("SELECT payload_json FROM antibodies")
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(serde_json::from_str(&r.map_err(|e| HiveError::Storage(e.to_string()))?)?);
+        }
+        Ok(out)
+    }
+
+    pub fn load_all_vaccines(&self) -> HiveResult<Vec<VaccinePackage>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        let mut stmt = conn
+            .prepare("SELECT payload_json FROM vaccines")
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(serde_json::from_str(&r.map_err(|e| HiveError::Storage(e.to_string()))?)?);
+        }
+        Ok(out)
+    }
+
+    pub fn save_revocation(&self, rev: &VaccineRevocation) -> HiveResult<()> {
+        let json = serde_json::to_string(rev)?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        conn.execute(
+            "INSERT INTO revocations (vaccine_id, payload_json) VALUES (?1, ?2)
+                 ON CONFLICT(vaccine_id) DO UPDATE SET payload_json = excluded.payload_json",
+            params![rev.vaccine_id, json],
+        )
+        .map_err(|e| HiveError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn load_all_revocations(&self) -> HiveResult<Vec<VaccineRevocation>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        let mut stmt = conn
+            .prepare("SELECT payload_json FROM revocations")
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(serde_json::from_str(&r.map_err(|e| HiveError::Storage(e.to_string()))?)?);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_peer_record(
+        &self,
+        node_id: &str,
+        public_key_hex: &str,
+        reputation: f32,
+        trusted: bool,
+        shunned: bool,
+        endpoint: Option<&str>,
+    ) -> HiveResult<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        conn.execute(
+            "INSERT INTO peers (node_id, public_key_hex, reputation, trusted, shunned, endpoint)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(node_id) DO UPDATE SET
+               public_key_hex = CASE WHEN excluded.public_key_hex != '' THEN excluded.public_key_hex ELSE peers.public_key_hex END,
+               reputation = excluded.reputation,
+               trusted = excluded.trusted,
+               shunned = excluded.shunned,
+               endpoint = COALESCE(excluded.endpoint, peers.endpoint)",
+            params![
+                node_id,
+                public_key_hex,
+                reputation,
+                if trusted { 1 } else { 0 },
+                if shunned { 1 } else { 0 },
+                endpoint
+            ],
+        )
+        .map_err(|e| HiveError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn load_all_peers(&self) -> HiveResult<Vec<(String, String, f32, bool, bool, Option<String>)>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        let mut stmt = conn
+            .prepare("SELECT node_id, public_key_hex, reputation, trusted, shunned, endpoint FROM peers")
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, f32>(2)?,
+                    r.get::<_, i64>(3)? != 0,
+                    r.get::<_, i64>(4)? != 0,
+                    r.get::<_, Option<String>>(5)?,
+                ))
+            })
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| HiveError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    pub fn save_stigmergy(&self, stig: &StigmergyField) -> HiveResult<()> {
+        // Store compact topic pheromones + waggle board (avoiding tuple-key JSON issues)
+        let json = serde_json::json!({
+            "topic_pheromones": stig.topic_pheromones,
+            "edge_pheromones": stig.edge_pheromones.iter().map(|((a, b), v)| (format!("{a}|{b}"), *v)).collect::<std::collections::HashMap<String, f32>>(),
+        })
+        .to_string();
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        conn.execute(
+            "INSERT INTO stigmergy_state (id, payload_json) VALUES (1, ?1)
+             ON CONFLICT(id) DO UPDATE SET payload_json = excluded.payload_json",
+            params![json],
+        )
+        .map_err(|e| HiveError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn load_stigmergy(&self) -> HiveResult<Option<StigmergyField>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        let raw: Option<String> = conn
+            .query_row("SELECT payload_json FROM stigmergy_state WHERE id = 1", [], |r| r.get(0))
+            .optional()
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        let Some(json) = raw else { return Ok(None); };
+        let val: serde_json::Value = serde_json::from_str(&json)?;
+        let mut field = StigmergyField::default();
+        if let Some(obj) = val.get("topic_pheromones").and_then(|v| v.as_object()) {
+            for (k, v) in obj {
+                if let Some(f) = v.as_f64() {
+                    field.topic_pheromones.insert(k.clone(), f as f32);
+                }
+            }
+        }
+        if let Some(obj) = val.get("edge_pheromones").and_then(|v| v.as_object()) {
+            for (k, v) in obj {
+                if let (Some((a, b)), Some(f)) = (k.split_once('|'), v.as_f64()) {
+                    field.edge_pheromones.insert((a.to_string(), b.to_string()), f as f32);
+                }
+            }
+        }
+        Ok(Some(field))
     }
 }
 

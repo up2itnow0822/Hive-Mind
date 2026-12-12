@@ -1,10 +1,12 @@
+use std::collections::{HashMap, HashSet};
+
 use chrono::{DateTime, Utc};
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::security::{
-    DefensiveAntibody, ImmuneRegistry, PrivacySentry, PromptInjectionGuard, ProvenanceSigner,
+    compile_safe_regex, DefensiveAntibody, ImmuneRegistry, PrivacySentry, PromptInjectionGuard,
+    ProvenanceSigner,
 };
 use crate::types::{HiveError, HiveResult, TlpMarking};
 
@@ -170,6 +172,91 @@ impl VaccinePackage {
     }
 }
 
+/// Signed emergency revocation stripping a faulty or abused Vaccine across the hive.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VaccineRevocation {
+    pub vaccine_id: String,
+    pub revoked_by: String,
+    pub public_key_hex: String,
+    pub reason: String,
+    pub revoked_at: DateTime<Utc>,
+    pub signature_hex: String,
+}
+
+impl VaccineRevocation {
+    pub fn create(
+        vaccine_id: impl Into<String>,
+        reason: impl Into<String>,
+        signer: &ProvenanceSigner,
+    ) -> Self {
+        let vid = vaccine_id.into();
+        let rsn = reason.into();
+        let payload = format!("revoke:{vid}:{rsn}");
+        let sig = signer.sign(&payload);
+        Self {
+            vaccine_id: vid,
+            revoked_by: signer.node_id().to_string(),
+            public_key_hex: signer.public_key_hex().to_string(),
+            reason: rsn,
+            revoked_at: Utc::now(),
+            signature_hex: sig,
+        }
+    }
+
+    pub fn verify(&self, pinned_key: Option<&str>) -> bool {
+        if let Some(expected_pk) = pinned_key {
+            if expected_pk != self.public_key_hex {
+                return false;
+            }
+        }
+        let payload = format!("revoke:{}:{}", self.vaccine_id, self.reason);
+        ProvenanceSigner::verify_with_public_key(
+            &self.public_key_hex,
+            &self.revoked_by,
+            &payload,
+            &self.signature_hex,
+        )
+    }
+}
+
+/// Sybil-resistant Web-of-Trust quorum check: ensures at least `quorum_required` distinct
+/// pinned trusted peer keys cryptographically signed this VaccinePackage.
+pub fn verify_web_of_trust_quorum(
+    pkg: &VaccinePackage,
+    trusted_keys: &HashMap<String, String>,
+) -> Result<usize, String> {
+    let payload = pkg.canonical_signing_payload();
+    let mut trusted_signers = HashSet::new();
+    for att in &pkg.attestations {
+        let Some(pinned_pk) = trusted_keys.get(&att.node_id) else {
+            continue;
+        };
+        if pinned_pk != &att.public_key_hex {
+            return Err(format!(
+                "key mismatch for trusted peer '{}': potential impersonation",
+                att.node_id
+            ));
+        }
+        if !ProvenanceSigner::verify_with_public_key(
+            pinned_pk,
+            &att.node_id,
+            &payload,
+            &att.signature_hex,
+        ) {
+            return Err(format!("invalid signature from trusted peer '{}'", att.node_id));
+        }
+        trusted_signers.insert(att.node_id.clone());
+    }
+    if trusted_signers.len() < pkg.quorum_required {
+        return Err(format!(
+            "web-of-trust quorum not met: only {}/{} trusted peers signed",
+            trusted_signers.len(),
+            pkg.quorum_required
+        ));
+    }
+    Ok(trusted_signers.len())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VaccineDryRunReport {
     pub vaccine_id: String,
@@ -206,7 +293,7 @@ pub fn dry_run_verify_vaccine(
             ));
             continue;
         }
-        match Regex::new(trimmed) {
+        match compile_safe_regex(trimmed) {
             Ok(re) => compiled.push(re),
             Err(e) => invalid_regex_errors.push(format!("rule '{}': {e}", rule.rule_id)),
         }
