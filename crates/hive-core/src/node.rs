@@ -96,15 +96,38 @@ pub struct MitosisSplitResult {
     pub child_b_engram_ids: Vec<String>,
 }
 
+fn default_ingest_kind() -> MemoryKind {
+    MemoryKind::Fact
+}
+
+fn default_ingest_tier() -> MemoryTier {
+    MemoryTier::Short
+}
+
+fn default_ingest_privacy() -> PrivacyTier {
+    PrivacyTier::LocalOnly
+}
+
+fn default_ingest_importance() -> u8 {
+    5
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IngestRequest {
     pub content: String,
+    #[serde(default)]
     pub abstract_form: Option<String>,
+    #[serde(default = "default_ingest_kind")]
     pub kind: MemoryKind,
+    #[serde(default = "default_ingest_tier")]
     pub tier: MemoryTier,
+    #[serde(default = "default_ingest_privacy")]
     pub privacy_tier: PrivacyTier,
+    #[serde(default)]
     pub tags: Vec<String>,
+    #[serde(default = "default_ingest_importance")]
     pub importance: u8,
+    #[serde(default)]
     pub source_peer: Option<String>,
 }
 
@@ -342,6 +365,9 @@ impl HiveNode {
     /// Ingests a new memory as a signed virtual `EngramActor`, auto-linking semantic neighbors
     /// and flagging contradictions explicitly.
     pub fn ingest(&mut self, req: IngestRequest) -> HiveResult<EngramActor> {
+        if req.content.trim().is_empty() {
+            return Err(HiveError::InvalidTransition("content cannot be empty".into()));
+        }
         let id = uuid::Uuid::new_v4().to_string();
         let vec = self.embedder.embed(&req.content);
         let abstract_form = match req.abstract_form {

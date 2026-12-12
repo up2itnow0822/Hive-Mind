@@ -91,11 +91,18 @@ pub struct TierTransition {
     pub reason: String,
 }
 
+fn default_switch_reason() -> String {
+    "api_hard_switch".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HardSwitchRequest {
     pub target: MemoryTier,
+    #[serde(default)]
     pub lock: bool,
+    #[serde(default)]
     pub quarantine: bool,
+    #[serde(default = "default_switch_reason")]
     pub reason: String,
 }
 
