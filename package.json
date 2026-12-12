@@ -1,7 +1,17 @@
 {
   "name": "hive-mind",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "private": true,
+  "description": "HIVE MIND: Federated agent-memory platform where every memory is a self-evolving micro-actor",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/up2itnow0822/Hive-Mind.git"
+  },
+  "homepage": "https://github.com/up2itnow0822/Hive-Mind#readme",
+  "bugs": {
+    "url": "https://github.com/up2itnow0822/Hive-Mind/issues"
+  },
   "type": "module",
   "packageManager": "pnpm@12.23.0",
   "scripts": {

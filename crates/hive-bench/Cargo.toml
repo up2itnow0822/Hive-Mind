@@ -3,6 +3,9 @@ name = "hive-bench"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Empirical scale, multi-hop, FL, privacy, and immune benchmark suite for HIVE MIND"
 
 [dependencies]
 hive-core.workspace = true

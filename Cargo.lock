@@ -599,7 +599,7 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "hive-bench"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "hive-core",
  "rand 0.8.8",
@@ -609,7 +609,7 @@ dependencies = [
 
 [[package]]
 name = "hive-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "chrono",
  "ed25519-dalek",
@@ -630,7 +630,7 @@ dependencies = [
 
 [[package]]
 name = "hive-node"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "axum",
  "chrono",

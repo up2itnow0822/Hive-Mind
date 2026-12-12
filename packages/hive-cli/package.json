@@ -1,6 +1,13 @@
 {
   "name": "@hive-mind/cli",
-  "version": "0.1.0",
+  "version": "1.0.0",
+  "description": "CLI and live federation/forager/immune demo runner for HIVE MIND",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/up2itnow0822/Hive-Mind.git",
+    "directory": "packages/hive-cli"
+  },
   "type": "module",
   "bin": {
     "hive": "dist/index.js"
