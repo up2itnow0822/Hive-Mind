@@ -1,0 +1,61 @@
+# HIVE MIND — Agent & Contributor Contract
+
+## Architecture Overview
+
+HIVE MIND is a **Rust + TypeScript** federated agent-memory and swarm architecture where every memory is a lightweight virtual micro-actor (`EngramActor`):
+
+- **`crates/hive-core`** — Virtual micro-actor engine (`engram.rs`), hysteresis-guarded self-evolving memory tiers (`Temp` ↔ `Short` ↔ `Medium` ↔ `Long` ↔ `Perm` + `HardSwitch`, `tiers.rs`), homeostatic performance self-reconfigurator (`reconfig.rs`), stigmergy/pheromones/Waggle Dance/quorum sensing (`stigmergy.rs`), SIMD-friendly `f32`/`int8` embeddings + optional OpenAI/Ollama adapters (`embeddings.rs`), Guard-Cell security & Ed25519 peer cryptography (`security.rs`), quorum-signed Vaccine/Quick-Fix packages + STIX 2.1 / OSV / TAXII 2.1 / MISP collective defense (`vaccine.rs`, `taxii.rs`), hybrid RAM arena + SQLite WAL + `memory-system` bridge (`store.rs`), and 3-stage Federated Recall + Byzantine-robust FL (`federation.rs`, `node.rs`).
+- **`crates/hive-node` (`hived`)** — Async Tokio + Axum sovereign peer daemon with HTTP/JSON-RPC API, `/v1/events` WebSocket stream, peer-to-peer auctions, FL rounds, Guard-Bee forage quarantine gate, and live web visualizer UI (`/ui`).
+- **`crates/hive-bench`** — Native release benchmark validating scaling, self-reconfiguration, multi-hop associative lift, FL cold-start lift, Byzantine resilience, zero privacy leakage, and immune inoculation.
+- **`packages/hive-sdk`** — Typed Zod-validated TypeScript SDK for `hived`.
+- **`packages/hive-forager`** — Bounded concurrent Research Forager Bee swarm (`LiveHttpFetcher`, `MockWebNetwork`, pluggable `SearchProvider`s, Waggle Dance recruitment, Guard-Bee quarantine client).
+- **`packages/hive-mcp`** — Native Model Context Protocol (`stdio` JSON-RPC) server exposing HIVE MIND tools and resources to AI agents.
+- **`packages/hive-cli`** — CLI (`pnpm hive demo`, `status`, `ingest`, `recall`, `hard-switch`, `forage`).
+
+---
+
+## Critical Repository Invariants
+
+1. **SHA-256 Git Object Format:**
+   - `up2itnow0822/Hive-Mind` uses Git **SHA-256** object format (`--object-format=sha256`).
+   - Do **not** use `actions/checkout@v4` in `.github/workflows/` — it initializes a SHA-1 repo and fails to fetch 64-character SHA-256 refs. Always use native `git init --object-format=sha256` with ephemeral `http.extraHeader` auth (see `.github/workflows/ci.yml`).
+2. **Defensive-Only Security Boundary:**
+   - All security features are **strictly defensive** (Guard Cells, prompt-injection quarantine, Byzantine peer shunning, quorum-signed Vaccine/Quick-Fix packages with local sandbox dry-run, and privacy-scrubbed TLP-tagged STIX 2.1 / TAXII 2.1 / OSV / MISP reporting).
+   - Never add offensive cyber, intrusion, or hack-back ("return fire") capabilities.
+3. **Privacy-by-Default:**
+   - Newly ingested episodic/personal memories default to `PrivacyTier::LocalOnly`.
+   - Raw per-memory embeddings must never be transmitted across federated nodes (publish only DP-noised coarse routing centroids in `CoarseRoutingManifest`).
+   - External/foraged content must pass through the Rust Guard-Bee Quarantine Gate and land only in `Temp` or corroborated `Short` — never directly into `Medium`, `Long`, or `Perm`.
+
+---
+
+## Required Verification Before Pushing
+
+Run the full Rust + TypeScript verification suite locally before opening or updating a PR:
+
+```bash
+cargo test --workspace
+cargo build --workspace
+pnpm install --frozen-lockfile
+pnpm -r build
+pnpm -r test
+cargo run --release -p hive-bench
+pnpm hive demo
+```
+
+---
+
+## Branch Protection & PR Automerge Policy
+
+- **`main` is protected** by ruleset `main: PR + green CI + resolved threads`:
+  - Pull Request required (`merge` or `rebase` only — **no squash**, **no force-push**, **no deletion**).
+  - Required GitHub Actions check: `build`.
+  - All review threads must be resolved before merging.
+- **Standing Agent Automerge Approval:**
+  - The repository owner has granted standing approval for agents to merge PRs via the `pr-automerge` loop once all protection conditions are met:
+    1. Every check on the current head SHA (required `build` and non-required checks) is green.
+    2. Every review thread (AI or human) has been replied to and resolved (never resolve without replying; escalate rather than override human `CHANGES_REQUESTED` or open human questions).
+    3. `mergeStateStatus` is `CLEAN` and verified across a settle window.
+    4. Merge using a descriptive **merge commit** pinned to the verified head SHA (`--merge --match-head-commit <sha>`).
+- **Enabling Headless GitHub Actions Automerge (Optional):**
+  - Headless `.github/workflows/pr-automerge.yml` is intentionally not active yet because repository secrets `ANTHROPIC_API_KEY` and `AUTOMERGE_TOKEN` are not set. Once both secrets are added, copy `pr-automerge/assets/pr-automerge.yml` (replacing `actions/checkout@v4` with the SHA-256 checkout block from `.github/workflows/ci.yml`) and vendor the skill under `.github/skills/pr-automerge/`.
