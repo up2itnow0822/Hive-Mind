@@ -62,6 +62,7 @@ jobs:
 
       - name: Run 7-case fail-closed installer matrix & live CLI demo/tour assertions
         run: |
+          ruby -ryaml -e 'Dir.glob(".github/workflows/*.yml").each { |f| YAML.load_file(f) }; puts "Workflow YAML OK"'
           bash scripts/test-install.sh ./target/release/hived
           pnpm hive demo
           pnpm hive tour --auto

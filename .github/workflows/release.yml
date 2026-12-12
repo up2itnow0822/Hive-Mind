@@ -109,17 +109,17 @@ jobs:
             exit 1
           fi
           python3 - "$EVIDENCE_SRC" "$EXPECTED_VER" <<'PY'
-import json, sys
-path, expected = sys.argv[1], sys.argv[2]
-data = json.load(open(path))
-actual = data.get("environment", {}).get("crate_version")
-passed = data.get("all_thresholds_passed")
-if actual != expected:
-    raise SystemExit(f"Evidence crate_version mismatch: expected {expected}, got {actual}")
-if passed is not True:
-    raise SystemExit(f"Evidence all_thresholds_passed must be true, got {passed}")
-print(f"Verified mandatory release evidence: {path} (version={actual}, all_thresholds_passed=true)")
-PY
+          import json, sys
+          path, expected = sys.argv[1], sys.argv[2]
+          data = json.load(open(path))
+          actual = data.get("environment", {}).get("crate_version")
+          passed = data.get("all_thresholds_passed")
+          if actual != expected:
+              raise SystemExit(f"Evidence crate_version mismatch: expected {expected}, got {actual}")
+          if passed is not True:
+              raise SystemExit(f"Evidence all_thresholds_passed must be true, got {passed}")
+          print(f"Verified mandatory release evidence: {path} (version={actual}, all_thresholds_passed=true)")
+          PY
           cp "$EVIDENCE_SRC" "all-dist/evidence-${TAG}.json"
           cd all-dist
           sha256sum install.sh > install.sh.sha256
