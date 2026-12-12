@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 use crate::embeddings::{cosine_f32, normalize_l2, Embedder, LocalHashEmbedder, QuantizedVec};
 use crate::engram::{default_federated_policy, EngramActor, QueryContext};
 use crate::federation::{looks_contradictory, select_routing_peers, synthesize_federated_bids};
+use crate::hnsw::HnswIndex;
 use crate::reconfig::{HomeostaticController, IndexStrategy, MitosisProposal, TelemetrySample, TelemetrySummary};
 use crate::security::{
     DefensiveAntibody, DifferentialPrivacy, ImmuneRegistry, PrivacySentry, PromptInjectionGuard,
@@ -29,8 +30,67 @@ use crate::types::{
 };
 use crate::vaccine::{
     apply_verified_vaccine, dry_run_verify_vaccine, export_osv_advisory, export_stix21_bundle,
-    QuickFixAction, VaccineDryRunReport, VaccinePackage,
+    verify_web_of_trust_quorum, QuickFixAction, VaccineDryRunReport, VaccinePackage,
+    VaccineRevocation,
 };
+
+/// Pluggable Nurse-Bee sleep consolidator (default heuristic or local Ollama / cloud SLM).
+/// Takes >= 3 related episodic texts and distills `(procedural_summary, scrubbed_abstract)`.
+pub trait SleepConsolidator: Send + Sync {
+    fn consolidate_cluster(&self, episodes: &[String]) -> Option<(String, String)>;
+}
+
+/// Zero-dependency deterministic Nurse-Bee consolidator used when no external SLM is configured.
+pub struct HeuristicConsolidator;
+
+impl SleepConsolidator for HeuristicConsolidator {
+    fn consolidate_cluster(&self, episodes: &[String]) -> Option<(String, String)> {
+        if episodes.len() < 3 {
+            return None;
+        }
+        let mut token_freq: HashMap<String, usize> = HashMap::new();
+        for ep in episodes {
+            let unique: HashSet<String> = crate::embeddings::tokenize(ep).into_iter().collect();
+            for t in unique {
+                *token_freq.entry(t).or_insert(0) += 1;
+            }
+        }
+        let mut shared: Vec<(usize, String)> = token_freq
+            .into_iter()
+            .filter(|(_, c)| *c >= 2)
+            .map(|(k, c)| (c, k))
+            .collect();
+        shared.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let themes: Vec<String> = shared.into_iter().take(6).map(|(_, k)| k).collect();
+        if themes.is_empty() {
+            return None;
+        }
+        let lead = episodes[0].chars().take(160).collect::<String>();
+        let summary = format!(
+            "Consolidated procedure ({} episodes; themes: {}): {}",
+            episodes.len(),
+            themes.join(", "),
+            lead
+        );
+        let abstract_form = format!(
+            "Recurring operational pattern across {} episodes involving {}.",
+            episodes.len(),
+            themes.join(", ")
+        );
+        Some((summary, abstract_form))
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MitosisSplitResult {
+    pub parent_node_id: String,
+    pub child_a_domain: String,
+    pub child_b_domain: String,
+    pub child_a_count: usize,
+    pub child_b_count: usize,
+    pub child_a_engram_ids: Vec<String>,
+    pub child_b_engram_ids: Vec<String>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IngestRequest {
@@ -74,12 +134,11 @@ pub struct NodeStatus {
 pub struct HiveNode {
     pub node_id: String,
     embedder: Arc<dyn Embedder>,
+    consolidator: Arc<dyn SleepConsolidator>,
     store: Option<HiveStore>,
     pub engrams: HashMap<String, EngramActor>,
-    /// Coarse cluster index rebuilt lazily when `IndexStrategy::ClusteredPartition` is active.
-    cluster_centroids: Vec<Vec<f32>>,
-    cluster_buckets: Vec<Vec<String>>,
-    cluster_dirty: bool,
+    /// Incremental HNSW small-world ANN index for sub-millisecond O(log N) recall.
+    hnsw: HnswIndex,
 
     pub tier_policy: TierEvolutionPolicy,
     pub stigmergy: StigmergyField,
@@ -98,6 +157,7 @@ pub struct HiveNode {
     pub peer_public_keys: HashMap<String, String>,
     pub peer_reputation: HashMap<String, f32>,
     pub vaccines: HashMap<String, VaccinePackage>,
+    pub revocations: HashMap<String, VaccineRevocation>,
     pub events: Vec<HiveEvent>,
 }
 
@@ -109,21 +169,31 @@ impl HiveNode {
     pub fn with_embedder(node_id: impl Into<String>, embedder: Arc<dyn Embedder>) -> Self {
         let id = node_id.into();
         let signer = ProvenanceSigner::new(id.clone(), format!("hive-secret-{id}"));
+        Self::from_parts(id, embedder, Arc::new(HeuristicConsolidator), signer)
+    }
+
+    pub fn from_parts(
+        node_id: String,
+        embedder: Arc<dyn Embedder>,
+        consolidator: Arc<dyn SleepConsolidator>,
+        signer: ProvenanceSigner,
+    ) -> Self {
+        let mut immune = ImmuneRegistry::default();
+        immune.pin_trusted_peer(node_id.clone(), signer.public_key_hex().to_string());
         Self {
-            node_id: id,
+            node_id,
             embedder,
+            consolidator,
             store: None,
             engrams: HashMap::new(),
-            cluster_centroids: Vec::new(),
-            cluster_buckets: Vec::new(),
-            cluster_dirty: true,
+            hnsw: HnswIndex::default(),
             tier_policy: TierEvolutionPolicy::default(),
             stigmergy: StigmergyField::default(),
             controller: HomeostaticController::default(),
             sentry: PrivacySentry::default(),
             injection_guard: PromptInjectionGuard::default(),
             signer,
-            immune: ImmuneRegistry::default(),
+            immune,
             theta_fed: default_federated_policy(),
             fl_round: 0,
             accumulated_grad: [0.0; FEATURE_DIM],
@@ -132,8 +202,13 @@ impl HiveNode {
             peer_public_keys: HashMap::new(),
             peer_reputation: HashMap::new(),
             vaccines: HashMap::new(),
+            revocations: HashMap::new(),
             events: Vec::new(),
         }
+    }
+
+    pub fn set_consolidator(&mut self, consolidator: Arc<dyn SleepConsolidator>) {
+        self.consolidator = consolidator;
     }
 
     pub fn open_persistent(node_id: impl Into<String>, db_path: impl AsRef<Path>) -> HiveResult<Self> {
@@ -145,17 +220,85 @@ impl HiveNode {
         db_path: impl AsRef<Path>,
         embedder: Arc<dyn Embedder>,
     ) -> HiveResult<Self> {
-        let mut node = Self::with_embedder(node_id, embedder);
+        Self::open_persistent_full(
+            node_id,
+            db_path,
+            None::<&Path>,
+            embedder,
+            Arc::new(HeuristicConsolidator),
+        )
+    }
+
+    /// Opens a persistent sovereign `HiveNode` with optional OS-protected `0600` Ed25519 keyfile,
+    /// full SQLite WAL restore (engrams, FL state, antibodies, vaccines, revocations, peers, stigmergy),
+    /// and custom embedder + Nurse-Bee consolidator.
+    pub fn open_persistent_full(
+        node_id: impl Into<String>,
+        db_path: impl AsRef<Path>,
+        key_path: Option<impl AsRef<Path>>,
+        embedder: Arc<dyn Embedder>,
+        consolidator: Arc<dyn SleepConsolidator>,
+    ) -> HiveResult<Self> {
+        let id = node_id.into();
+        let signer = match key_path {
+            Some(kp) => ProvenanceSigner::load_or_generate(id.clone(), kp)?,
+            None => {
+                // Default sibling `.key` file beside the SQLite database for automatic key persistence
+                let derived_kp = db_path.as_ref().with_extension("ed25519.key");
+                ProvenanceSigner::load_or_generate(id.clone(), derived_kp)?
+            }
+        };
+        let mut node = Self::from_parts(id, embedder, consolidator, signer);
         let store = HiveStore::open(db_path)?;
+
         for actor in store.load_all_engrams()? {
+            if actor.is_active && !actor.quarantined {
+                node.hnsw.insert(actor.id.clone(), actor.quantized.clone());
+            }
             node.engrams.insert(actor.id.clone(), actor);
         }
         if let Some((round, theta)) = store.load_fl_state()? {
             node.fl_round = round;
             node.theta_fed = theta;
         }
+        // Load revocations FIRST so revoked vaccines/antibodies are never re-activated on restart
+        for rev in store.load_all_revocations()? {
+            node.immune.revoked_vaccines.insert(rev.vaccine_id.clone());
+            node.revocations.insert(rev.vaccine_id.clone(), rev);
+        }
+        for ab in store.load_all_antibodies()? {
+            let linked_vac = ab.antibody_id.strip_prefix("ab-").unwrap_or(&ab.antibody_id);
+            if node.immune.is_vaccine_revoked(linked_vac) {
+                continue;
+            }
+            let _ = node.immune.record_antibody(ab, &mut node.injection_guard);
+        }
+        for vac in store.load_all_vaccines()? {
+            if !node.immune.is_vaccine_revoked(&vac.vaccine_id) {
+                for rule in &vac.rules {
+                    let _ = node
+                        .injection_guard
+                        .add_dynamic_rule(rule.rule_id.clone(), &rule.pattern_regex);
+                }
+            }
+            node.vaccines.insert(vac.vaccine_id.clone(), vac);
+        }
+        for (pid, pk, rep, trusted, shunned, _ep) in store.load_all_peers()? {
+            if !pk.is_empty() {
+                node.peer_public_keys.insert(pid.clone(), pk.clone());
+                if trusted {
+                    node.immune.pin_trusted_peer(pid.clone(), pk);
+                }
+            }
+            node.peer_reputation.insert(pid.clone(), rep);
+            if shunned {
+                node.immune.shun_peer(pid);
+            }
+        }
+        if let Some(stig) = store.load_stigmergy()? {
+            node.stigmergy = stig;
+        }
         node.store = Some(store);
-        node.cluster_dirty = true;
         Ok(node)
     }
 
@@ -236,8 +379,10 @@ impl HiveNode {
             tier: actor.tier,
             kind: actor.kind,
         });
+        if actor.is_active && !actor.quarantined {
+            self.hnsw.insert(actor.id.clone(), actor.quantized.clone());
+        }
         self.engrams.insert(actor.id.clone(), actor.clone());
-        self.cluster_dirty = true;
         Ok(actor)
     }
 
@@ -264,8 +409,10 @@ impl HiveNode {
             vec,
             sig,
         );
+        if actor.is_active && !actor.quarantined {
+            self.hnsw.insert(id.clone(), actor.quantized.clone());
+        }
         self.engrams.insert(id.clone(), actor);
-        self.cluster_dirty = true;
         id
     }
 
@@ -299,9 +446,6 @@ impl HiveNode {
         let active_engrams = self.active_count();
 
         let profile = self.controller.resolve_for_sla(query.sla);
-        if profile.index_strategy == IndexStrategy::ClusteredPartition && self.cluster_dirty {
-            self.rebuild_cluster_partitions();
-        }
 
         let query_vec = self.embedder.embed(&query.query_text);
         let query_qvec = QuantizedVec::from_f32(&query_vec);
@@ -530,35 +674,22 @@ impl HiveNode {
         let external = !caller_zone.is_local();
 
         match strategy {
-            IndexStrategy::ClusteredPartition if !self.cluster_centroids.is_empty() => {
-                // Probe top-3 closest coarse partitions instead of scanning every engram
-                let mut c_scores: Vec<(f32, usize)> = self
-                    .cluster_centroids
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, c)| (cosine_f32(query_vec, c), idx))
-                    .collect();
-                c_scores.sort_by(|a, b| b.0.total_cmp(&a.0));
-                let probe_count = (self.cluster_centroids.len() / 4).clamp(2, 6);
-                let mut seen = HashSet::new();
-                for (_, bucket_idx) in c_scores.into_iter().take(probe_count) {
-                    if let Some(ids) = self.cluster_buckets.get(bucket_idx) {
-                        for id in ids {
-                            if !seen.insert(id.as_str()) {
-                                continue;
-                            }
-                            if let Some(e) = self.engrams.get(id) {
-                                if !e.is_active || e.quarantined {
-                                    continue;
-                                }
-                                if external && e.privacy_tier == PrivacyTier::LocalOnly {
-                                    continue;
-                                }
-                                let s = e.quantized.dot(query_qvec) + 0.12 * e.q_value;
-                                scored.push((s, e.id.clone()));
-                            }
-                        }
-                    }
+            IndexStrategy::ClusteredPartition if !self.hnsw.is_empty() => {
+                // O(log N) incremental HNSW ANN lookup — zero cold rebuild spikes!
+                let engrams_ref = &self.engrams;
+                let hits = self.hnsw.search(query_qvec, k_wake * 2, |id| {
+                    engrams_ref
+                        .get(id)
+                        .map(|e| {
+                            e.is_active
+                                && !e.quarantined
+                                && (!external || e.privacy_tier != PrivacyTier::LocalOnly)
+                        })
+                        .unwrap_or(false)
+                });
+                for (sim, id) in hits {
+                    let q = self.engrams.get(&id).map(|e| e.q_value).unwrap_or(0.0);
+                    scored.push((sim + 0.12 * q, id));
                 }
             }
             IndexStrategy::QuantizedInt8 | IndexStrategy::ClusteredPartition => {
@@ -589,68 +720,6 @@ impl HiveNode {
 
         scored.sort_by(|a, b| b.0.total_cmp(&a.0));
         scored.into_iter().take(k_wake).map(|(_, id)| id).collect()
-    }
-
-    fn rebuild_cluster_partitions(&mut self) {
-        let active_ids: Vec<String> = self
-            .engrams
-            .values()
-            .filter(|e| e.is_active && !e.quarantined)
-            .map(|e| e.id.clone())
-            .collect();
-        let n = active_ids.len();
-        if n == 0 {
-            self.cluster_centroids.clear();
-            self.cluster_buckets.clear();
-            self.cluster_dirty = false;
-            return;
-        }
-        let k = ((n as f64).sqrt().round() as usize).clamp(8, 32).min(n);
-        let step = (n / k).max(1);
-        let mut centroids: Vec<Vec<f32>> = (0..k)
-            .map(|i| self.engrams[&active_ids[(i * step).min(n - 1)]].embedding.clone())
-            .collect();
-        let dim = centroids[0].len();
-        let mut buckets: Vec<Vec<String>> = vec![Vec::new(); k];
-
-        // 2 fast Lloyd iterations for clean coarse partitions
-        for iter in 0..2 {
-            for b in &mut buckets {
-                b.clear();
-            }
-            let mut sums = vec![vec![0.0_f32; dim]; k];
-            let mut counts = vec![0usize; k];
-            for id in &active_ids {
-                let emb = &self.engrams[id].embedding;
-                let best = centroids
-                    .iter()
-                    .enumerate()
-                    .map(|(ci, c)| (cosine_f32(emb, c), ci))
-                    .max_by(|a, b| a.0.total_cmp(&b.0))
-                    .map(|(_, ci)| ci)
-                    .unwrap_or(0);
-                buckets[best].push(id.clone());
-                counts[best] += 1;
-                for d in 0..dim {
-                    sums[best][d] += emb[d];
-                }
-            }
-            if iter == 0 {
-                for ci in 0..k {
-                    if counts[ci] > 0 {
-                        let inv = 1.0 / (counts[ci] as f32);
-                        for d in 0..dim {
-                            sums[ci][d] *= inv;
-                        }
-                        normalize_l2(&mut sums[ci]);
-                        centroids[ci] = sums[ci].clone();
-                    }
-                }
-            }
-        }
-        self.cluster_centroids = centroids;
-        self.cluster_buckets = buckets;
-        self.cluster_dirty = false;
     }
 
     /// 3-Stage In-Process Federated Recall across sovereign peer nodes (also mirrors HTTP flow).
@@ -836,9 +905,11 @@ impl HiveNode {
             .get_mut(engram_id)
             .ok_or_else(|| HiveError::NotFound(engram_id.to_string()))?;
         let trans = actor.hard_switch(req, now)?;
+        let active_for_hnsw = actor.is_active && !actor.quarantined;
         if let Some(store) = &self.store {
             store.upsert_engram(actor)?;
         }
+        self.hnsw.set_active(engram_id, active_for_hnsw);
         self.events.push(HiveEvent::TierTransition {
             engram_id: engram_id.to_string(),
             from: trans.from,
@@ -1061,13 +1132,15 @@ impl HiveNode {
         // Evaporate obsolete pheromone trails
         self.stigmergy.evaporate(0.12);
 
-        // Persist updated states
+        // Nurse-Bee Consolidation: cluster >= 3 similar Short/Medium episodes into a distilled Long Procedural cell
+        let consolidated_procedural_cells = self.consolidate_episodic_clusters()?;
+
+        // Persist updated states (engrams + stigmergy pheromones)
         if let Some(store) = &self.store {
-            for id in &ids {
-                if let Some(a) = self.engrams.get(id) {
-                    store.upsert_engram(a)?;
-                }
+            for a in self.engrams.values() {
+                store.upsert_engram(a)?;
             }
+            store.save_stigmergy(&self.stigmergy)?;
         }
 
         let mitosis_proposal = self.check_mitosis_candidate();
@@ -1075,8 +1148,126 @@ impl HiveNode {
             tier_transitions: transitions,
             archived_with_autophagy,
             trophallaxis_enrichments,
-            consolidated_procedural_cells: 0,
+            consolidated_procedural_cells,
             mitosis_proposal,
+        })
+    }
+
+    fn consolidate_episodic_clusters(&mut self) -> HiveResult<usize> {
+        let candidates: Vec<(String, String, Vec<f32>, Vec<String>)> = self
+            .engrams
+            .values()
+            .filter(|e| {
+                e.is_active
+                    && !e.quarantined
+                    && (e.tier == MemoryTier::Short || e.tier == MemoryTier::Medium)
+                    && matches!(e.kind, MemoryKind::Episodic | MemoryKind::Event | MemoryKind::Fact | MemoryKind::Insight)
+                    && !e.tags.iter().any(|t| t == "consolidated:source")
+            })
+            .take(120)
+            .map(|e| (e.id.clone(), e.content.clone(), e.embedding.clone(), e.tags.clone()))
+            .collect();
+
+        let mut used = HashSet::new();
+        let mut created = 0usize;
+        for i in 0..candidates.len() {
+            if created >= 3 || used.contains(&candidates[i].0) {
+                break;
+            }
+            let mut cluster_idx = vec![i];
+            for j in (i + 1)..candidates.len() {
+                if used.contains(&candidates[j].0) {
+                    continue;
+                }
+                if cosine_f32(&candidates[i].2, &candidates[j].2) >= 0.38 {
+                    cluster_idx.push(j);
+                    if cluster_idx.len() >= 5 {
+                        break;
+                    }
+                }
+            }
+            if cluster_idx.len() < 3 {
+                continue;
+            }
+
+            let texts: Vec<String> = cluster_idx.iter().map(|&idx| candidates[idx].1.clone()).collect();
+            let Some((summary, abstract_form)) = self.consolidator.consolidate_cluster(&texts) else {
+                continue;
+            };
+            let mut merged_tags: Vec<String> = vec!["consolidated:procedural".into()];
+            for &idx in &cluster_idx {
+                for t in &candidates[idx].3 {
+                    if !merged_tags.contains(t) && merged_tags.len() < 10 {
+                        merged_tags.push(t.clone());
+                    }
+                }
+            }
+            let (clean_abs, _) = self.sentry.scrub(&abstract_form);
+            let proc_cell = self.ingest(IngestRequest {
+                content: summary,
+                abstract_form: Some(clean_abs),
+                kind: MemoryKind::Procedural,
+                tier: MemoryTier::Long,
+                privacy_tier: PrivacyTier::AbstractOnly,
+                tags: merged_tags,
+                importance: 8,
+                source_peer: Some(format!("nurse-bee:{}", self.node_id)),
+            })?;
+            for &idx in &cluster_idx {
+                let src_id = &candidates[idx].0;
+                used.insert(src_id.clone());
+                let _ = self.link_engrams(&proc_cell.id, src_id, EdgeType::DerivedFrom, 0.9);
+                if let Some(src) = self.engrams.get_mut(src_id) {
+                    src.tags.push("consolidated:source".into());
+                }
+            }
+            created += 1;
+        }
+        Ok(created)
+    }
+
+    /// Executes Live Mitosis, partitioning active engrams into two orthogonal domain child exports.
+    pub fn execute_mitosis_split(&self) -> HiveResult<MitosisSplitResult> {
+        let mut tag_counts: HashMap<String, usize> = HashMap::new();
+        for e in self.engrams.values().filter(|e| e.is_active && !e.quarantined) {
+            for t in &e.tags {
+                if !t.starts_with("source:") && !t.starts_with("consolidated:") {
+                    *tag_counts.entry(t.clone()).or_insert(0) += 1;
+                }
+            }
+        }
+        let mut ranked: Vec<(usize, String)> = tag_counts.into_iter().map(|(k, v)| (v, k)).collect();
+        ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        if ranked.len() < 2 {
+            return Err(HiveError::InvalidTransition(
+                "mitosis requires at least 2 distinct active topic tags".to_string(),
+            ));
+        }
+        let dom_a = ranked[0].1.clone();
+        let dom_b = ranked[1].1.clone();
+        let mut ids_a = Vec::new();
+        let mut ids_b = Vec::new();
+        for e in self.engrams.values().filter(|e| e.is_active && !e.quarantined) {
+            let in_a = e.tags.iter().any(|t| t == &dom_a);
+            let in_b = e.tags.iter().any(|t| t == &dom_b);
+            if in_a && !in_b {
+                ids_a.push(e.id.clone());
+            } else if in_b && !in_a {
+                ids_b.push(e.id.clone());
+            } else if ids_a.len() <= ids_b.len() {
+                ids_a.push(e.id.clone());
+            } else {
+                ids_b.push(e.id.clone());
+            }
+        }
+        Ok(MitosisSplitResult {
+            parent_node_id: self.node_id.clone(),
+            child_a_domain: dom_a,
+            child_b_domain: dom_b,
+            child_a_count: ids_a.len(),
+            child_b_count: ids_b.len(),
+            child_a_engram_ids: ids_a,
+            child_b_engram_ids: ids_b,
         })
     }
 
@@ -1176,8 +1367,80 @@ impl HiveNode {
             self.peer_public_keys
                 .insert(pid.clone(), manifest.public_key_hex.clone());
         }
-        self.peer_reputation.entry(pid.clone()).or_insert(0.65);
+        let rep = *self.peer_reputation.entry(pid.clone()).or_insert(0.65);
+        let trusted = self.immune.trusted_peer_keys.contains_key(&pid);
+        let shunned = self.immune.is_peer_shunned(&pid);
+        if let Some(store) = &self.store {
+            let _ = store.upsert_peer_record(
+                &pid,
+                &manifest.public_key_hex,
+                rep,
+                trusted,
+                shunned,
+                manifest.endpoint.as_deref(),
+            );
+        }
         self.peer_manifests.insert(pid, manifest);
+    }
+
+    /// Explicitly pins a peer's Ed25519 public key into this node's Web-of-Trust quorum set.
+    pub fn pin_trusted_peer(&mut self, peer_id: impl Into<String>, public_key_hex: impl Into<String>) -> HiveResult<()> {
+        let pid = peer_id.into();
+        let pk = public_key_hex.into();
+        self.peer_public_keys.insert(pid.clone(), pk.clone());
+        self.immune.pin_trusted_peer(pid.clone(), pk.clone());
+        let rep = *self.peer_reputation.entry(pid.clone()).or_insert(0.85);
+        if let Some(store) = &self.store {
+            let ep = self.peer_manifests.get(&pid).and_then(|m| m.endpoint.as_deref());
+            store.upsert_peer_record(&pid, &pk, rep, true, false, ep)?;
+        }
+        Ok(())
+    }
+
+    /// Verifies a VaccinePackage against this node's Web-of-Trust (defending against Sybil attacks).
+    pub fn verify_vaccine_web_of_trust(&self, pkg: &VaccinePackage) -> HiveResult<usize> {
+        if self.immune.is_vaccine_revoked(&pkg.vaccine_id) {
+            return Err(HiveError::Security(format!(
+                "vaccine {} has been revoked",
+                pkg.vaccine_id
+            )));
+        }
+        verify_web_of_trust_quorum(pkg, &self.immune.trusted_peer_keys).map_err(HiveError::Security)
+    }
+
+    /// Creates and locally applies a signed emergency Vaccine Revocation, removing its Guard rules.
+    pub fn revoke_vaccine(&mut self, vaccine_id: &str, reason: impl Into<String>) -> HiveResult<(VaccineRevocation, usize)> {
+        let rev = VaccineRevocation::create(vaccine_id, reason, &self.signer);
+        let removed = self.receive_revocation(rev.clone())?;
+        Ok((rev, removed))
+    }
+
+    /// Verifies and applies an incoming Vaccine Revocation from a trusted peer.
+    pub fn receive_revocation(&mut self, rev: VaccineRevocation) -> HiveResult<usize> {
+        let pinned = self.immune.trusted_peer_keys.get(&rev.revoked_by).map(|s| s.as_str());
+        if pinned.is_none() && rev.revoked_by != self.node_id {
+            return Err(HiveError::Security(format!(
+                "revocation rejected: '{}' is not in Web-of-Trust",
+                rev.revoked_by
+            )));
+        }
+        if !rev.verify(pinned) {
+            return Err(HiveError::Security("invalid Ed25519 revocation signature".into()));
+        }
+        let removed = self
+            .immune
+            .revoke_vaccine(&rev.vaccine_id, &mut self.injection_guard);
+        if let Some(pkg) = self.vaccines.get_mut(&rev.vaccine_id) {
+            for r in &pkg.rules {
+                self.injection_guard.remove_dynamic_rule(&r.rule_id);
+            }
+            pkg.human_approved_for_public_export = false;
+        }
+        if let Some(store) = &self.store {
+            store.save_revocation(&rev)?;
+        }
+        self.revocations.insert(rev.vaccine_id.clone(), rev);
+        Ok(removed)
     }
 
     /// Produces a DP-clipped & noised micro-policy delta packet (< 2 KB) for an FL round.
@@ -1720,5 +1983,83 @@ mod tests {
 
         let stix = node_b.export_vaccine_stix21(&vac.vaccine_id).unwrap();
         assert_eq!(stix["spec_version"], "2.1");
+    }
+
+    #[test]
+    fn phase3_persistence_consolidation_revocation_and_web_of_trust_work() {
+        let dir = std::env::temp_dir().join(format!("hive_p3_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("node.db");
+
+        let pub_key_before;
+        let vac_id;
+        {
+            let mut node = HiveNode::open_persistent("persist-alpha", &db_path).unwrap();
+            pub_key_before = node.signer.public_key_hex().to_string();
+
+            // 3 related episodes trigger Nurse-Bee consolidation during sleep
+            for i in 1..=3 {
+                node.ingest(IngestRequest {
+                    content: format!(
+                        "Kubernetes ingress timeout #{i} resolved by increasing nginx proxy_read_timeout"
+                    ),
+                    abstract_form: None,
+                    kind: MemoryKind::Episodic,
+                    tier: MemoryTier::Short,
+                    privacy_tier: PrivacyTier::LocalOnly,
+                    tags: vec!["k8s".into(), "nginx".into()],
+                    importance: 6,
+                    source_peer: None,
+                })
+                .unwrap();
+            }
+            let sleep = node.run_sleep_cycle(now_unix_secs()).unwrap();
+            assert_eq!(sleep.consolidated_procedural_cells, 1);
+
+            // Web-of-Trust blocks Sybil stranger, accepts pinned peer
+            let peer_trusted = ProvenanceSigner::new("peer-trusted", b"trusted-seed");
+            let sybil_stranger = ProvenanceSigner::new("sybil-99", b"evil-seed");
+            node.pin_trusted_peer("peer-trusted", peer_trusted.public_key_hex())
+                .unwrap();
+
+            let mut vac = node.create_vaccine(
+                "Test Revocable Rule",
+                "Test vaccine revocation flow",
+                "prompt-injection",
+                r"REVOCABLE_TOKEN_\d+",
+                vec![],
+                TlpMarking::TlpGreen,
+                2,
+            );
+            vac_id = vac.vaccine_id.clone();
+
+            // Sybil attestation must fail Web-of-Trust
+            let mut sybil_vac = vac.clone();
+            sybil_vac.attest_with_signer(&sybil_stranger);
+            assert!(node.verify_vaccine_web_of_trust(&sybil_vac).is_err());
+
+            // Pinned trusted peer passes Web-of-Trust
+            vac.attest_with_signer(&peer_trusted);
+            assert_eq!(node.verify_vaccine_web_of_trust(&vac).unwrap(), 2);
+
+            let (rep, added) = node
+                .dry_run_and_apply_vaccine(vac, &["REVOCABLE_TOKEN_1".into()], true)
+                .unwrap();
+            assert!(rep.passed && added == 1);
+            assert!(node.injection_guard.scan("REVOCABLE_TOKEN_5").is_malicious);
+
+            // Revoke the vaccine and confirm the rule is stripped immediately
+            let (_rev, _) = node.revoke_vaccine(&vac_id, "false positive in staging").unwrap();
+            assert!(!node.injection_guard.scan("REVOCABLE_TOKEN_5").is_malicious);
+        }
+
+        // Reopen from SQLite + .ed25519.key and confirm identity, consolidated cell, and revocation persisted
+        let reloaded = HiveNode::open_persistent("persist-alpha", &db_path).unwrap();
+        assert_eq!(reloaded.signer.public_key_hex(), pub_key_before);
+        assert!(reloaded.engrams.len() >= 4);
+        assert!(reloaded.immune.is_vaccine_revoked(&vac_id));
+        assert!(!reloaded.injection_guard.scan("REVOCABLE_TOKEN_5").is_malicious);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

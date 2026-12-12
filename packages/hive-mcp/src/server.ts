@@ -141,6 +141,25 @@ export const MCP_TOOLS = [
       required: ["title", "summary", "threat_category", "pattern_regex"],
     },
   },
+  {
+    name: "hive_revoke_vaccine",
+    description:
+      "Broadcast a signed emergency Vaccine Revocation, immediately removing its dynamic Guard-Cell regex rules locally and across peers.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        vaccine_id: { type: "string" },
+        reason: { type: "string" },
+      },
+      required: ["vaccine_id", "reason"],
+    },
+  },
+  {
+    name: "hive_mitosis_split",
+    description:
+      "Execute Live Mitosis to partition active engrams into two orthogonal specialized child domain clusters.",
+    inputSchema: { type: "object", properties: {} },
+  },
 ] as const;
 
 export const MCP_RESOURCES = [
@@ -372,6 +391,15 @@ export class HiveMcpServer {
         else if (fmt === "misp") exported = await this.client.exportMisp(res.vaccine.vaccine_id);
         return { ...res, exported };
       }
+
+      case "hive_revoke_vaccine":
+        return this.client.revokeVaccine(
+          String(args.vaccine_id ?? ""),
+          String(args.reason ?? "mcp_revoked")
+        );
+
+      case "hive_mitosis_split":
+        return this.client.mitosisSplit();
 
       default:
         throw new Error(`Unknown MCP tool: ${name}`);

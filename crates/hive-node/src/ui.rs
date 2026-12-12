@@ -1,7 +1,8 @@
 use axum::response::Html;
 
 /// Embedded zero-build Live Hive Visualizer UI served directly from `hived` at `GET /ui`.
-/// Connects to `/v1/status`, `/v1/engrams`, `/v1/immune/antibodies`, and live `/v1/events` WebSocket.
+/// Includes an interactive HTML5 Canvas force-directed Swarm Graph, live Recall Auction console,
+/// 1-click Perm/Quarantine Hard-Switch controls, Homeostatic telemetry, and live `/v1/events` WS feed.
 pub async fn visualizer_html() -> Html<&'static str> {
     Html(HIVE_UI_HTML)
 }
@@ -14,9 +15,9 @@ const HIVE_UI_HTML: &str = r#"<!doctype html>
   <title>HIVE MIND — Live Sovereign Swarm Visualizer</title>
   <style>
     :root {
-      --bg: #0b0f17;
-      --card: #121826;
-      --border: #1f2a40;
+      --bg: #080c14;
+      --card: #101726;
+      --border: #1e2b45;
       --text: #e6edf7;
       --muted: #8a9bb5;
       --accent: #f59e0b;
@@ -29,31 +30,29 @@ const HIVE_UI_HTML: &str = r#"<!doctype html>
     * { box-sizing: border-box; }
     body {
       margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
-      background: radial-gradient(circle at top right, #162038, var(--bg) 55%);
+      background: radial-gradient(circle at top right, #16223d, var(--bg) 55%);
       color: var(--text); min-height: 100vh; padding: 20px;
     }
     header {
       display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
-      gap: 12px; padding-bottom: 16px; border-bottom: 1px solid var(--border); margin-bottom: 18px;
+      gap: 12px; padding-bottom: 14px; border-bottom: 1px solid var(--border); margin-bottom: 16px;
     }
     h1 { margin: 0; font-size: 1.35rem; letter-spacing: 0.06em; display: flex; align-items: center; gap: 10px; }
     .pill {
       font-size: 0.72rem; padding: 3px 8px; border-radius: 999px; border: 1px solid var(--border);
-      background: #182235; color: var(--muted); font-family: ui-monospace, monospace;
+      background: #162035; color: var(--muted); font-family: ui-monospace, monospace;
     }
     .pill.live { border-color: var(--green); color: var(--green); }
-    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; margin-bottom: 18px; }
-    .card {
-      background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 14px;
-    }
-    .stat-label { font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); }
-    .stat-val { font-size: 1.45rem; font-weight: 700; margin-top: 4px; font-family: ui-monospace, monospace; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 10px; margin-bottom: 16px; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 14px; }
+    .stat-label { font-size: 0.7rem; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); }
+    .stat-val { font-size: 1.35rem; font-weight: 700; margin-top: 4px; font-family: ui-monospace, monospace; }
     .two-col { display: grid; grid-template-columns: 1.45fr 1fr; gap: 16px; }
     @media (max-width: 960px) { .two-col { grid-template-columns: 1fr; } }
-    h2 { margin: 0 0 10px 0; font-size: 0.95rem; letter-spacing: 0.04em; color: #cbd5e1; }
+    h2 { margin: 0 0 10px 0; font-size: 0.92rem; letter-spacing: 0.04em; color: #cbd5e1; display: flex; justify-content: space-between; align-items: center; }
     .tiers { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
     .tier-badge {
-      padding: 4px 10px; border-radius: 8px; font-size: 0.75rem; font-weight: 600;
+      padding: 3px 9px; border-radius: 8px; font-size: 0.72rem; font-weight: 600;
       font-family: ui-monospace, monospace; border: 1px solid var(--border);
     }
     .tier-perm { background: rgba(245,158,11,0.16); color: #fbbf24; border-color: rgba(245,158,11,0.4); }
@@ -64,8 +63,8 @@ const HIVE_UI_HTML: &str = r#"<!doctype html>
     .tier-archived { background: rgba(239,68,68,0.12); color: #f87171; }
     .row { display: flex; gap: 8px; margin-bottom: 10px; }
     input, select, button {
-      background: #0d1320; color: var(--text); border: 1px solid var(--border);
-      border-radius: 8px; padding: 8px 10px; font-size: 0.85rem;
+      background: #0c1220; color: var(--text); border: 1px solid var(--border);
+      border-radius: 8px; padding: 8px 10px; font-size: 0.84rem;
     }
     input { flex: 1; }
     button {
@@ -74,17 +73,21 @@ const HIVE_UI_HTML: &str = r#"<!doctype html>
     }
     button.sec { background: #1e293b; color: var(--text); border: 1px solid var(--border); font-weight: 500; padding: 4px 8px; font-size: 0.72rem; }
     button.danger { background: rgba(239,68,68,0.16); color: #fca5a5; border: 1px solid rgba(239,68,68,0.4); }
-    table { width: 100%; border-collapse: collapse; font-size: 0.8rem; }
-    th, td { text-align: left; padding: 7px 6px; border-bottom: 1px solid #1b2436; vertical-align: top; }
-    th { color: var(--muted); font-size: 0.7rem; text-transform: uppercase; }
-    .feed {
-      max-height: 360px; overflow-y: auto; font-family: ui-monospace, monospace;
-      font-size: 0.75rem; display: flex; flex-direction: column; gap: 6px;
+    canvas#swarmGraph {
+      width: 100%; height: 290px; background: radial-gradient(circle at center, #0e182e, #070b13);
+      border: 1px solid var(--border); border-radius: 10px; display: block; cursor: pointer;
     }
-    .event-item { padding: 7px 9px; border-radius: 8px; background: #0e1524; border-left: 3px solid var(--teal); }
+    table { width: 100%; border-collapse: collapse; font-size: 0.78rem; }
+    th, td { text-align: left; padding: 6px 5px; border-bottom: 1px solid #1a2436; vertical-align: top; }
+    th { color: var(--muted); font-size: 0.68rem; text-transform: uppercase; }
+    .feed {
+      max-height: 290px; overflow-y: auto; font-family: ui-monospace, monospace;
+      font-size: 0.74rem; display: flex; flex-direction: column; gap: 6px;
+    }
+    .event-item { padding: 7px 9px; border-radius: 8px; background: #0d1424; border-left: 3px solid var(--teal); }
     .event-item.threat { border-left-color: var(--red); }
     .event-item.reconfig { border-left-color: var(--accent); }
-    .qbar { width: 54px; height: 6px; background: #1e293b; border-radius: 99px; overflow: hidden; display: inline-block; vertical-align: middle; margin-right: 4px; }
+    .qbar { width: 48px; height: 6px; background: #1e293b; border-radius: 99px; overflow: hidden; display: inline-block; vertical-align: middle; margin-right: 4px; }
     .qfill { height: 100%; background: var(--teal); }
   </style>
 </head>
@@ -93,14 +96,14 @@ const HIVE_UI_HTML: &str = r#"<!doctype html>
     <h1>HIVE MIND <span id="nodeId" class="pill">connecting...</span> <span id="pubKey" class="pill">ed25519: ...</span></h1>
     <div style="display:flex;gap:8px;align-items:center;">
       <span id="wsState" class="pill">WS: connecting</span>
-      <button class="sec" onclick="triggerSleep()">Run Sleep Cycle</button>
+      <button class="sec" onclick="triggerSleep()">Run Nurse-Bee Sleep</button>
       <button class="sec" onclick="refreshAll()">Refresh</button>
     </div>
   </header>
 
   <section class="grid">
     <div class="card"><div class="stat-label">Active Engrams</div><div id="statActive" class="stat-val">-</div></div>
-    <div class="card"><div class="stat-label">Index Strategy</div><div id="statIndex" class="stat-val" style="font-size:1.05rem;">-</div></div>
+    <div class="card"><div class="stat-label">Index Strategy</div><div id="statIndex" class="stat-val" style="font-size:1rem;">-</div></div>
     <div class="card"><div class="stat-label">p95 Latency</div><div id="statP95" class="stat-val">-</div></div>
     <div class="card"><div class="stat-label">Wake Budget (K)</div><div id="statK" class="stat-val">-</div></div>
     <div class="card"><div class="stat-label">FL Round</div><div id="statFl" class="stat-val">-</div></div>
@@ -108,30 +111,53 @@ const HIVE_UI_HTML: &str = r#"<!doctype html>
   </section>
 
   <div class="two-col">
-    <div class="card">
-      <h2>Micro-Actor Recall Auction Console</h2>
-      <div class="row">
-        <input id="recallInput" placeholder="Query the hive (e.g. federated agent memory backoff)..." />
-        <select id="slaSelect">
-          <option value="reflex">Reflex (10ms)</option>
-          <option value="standard" selected>Standard (50ms)</option>
-          <option value="deep">Deep (250ms)</option>
-        </select>
-        <button onclick="runRecall()">Recall</button>
+    <div style="display:flex;flex-direction:column;gap:16px;">
+      <div class="card">
+        <h2>Live Force-Directed Swarm Graph <span id="graphMeta" class="pill">0 nodes · 0 edges</span></h2>
+        <canvas id="swarmGraph" width="760" height="290"></canvas>
+        <div id="selectedNode" style="margin-top:8px;font-size:0.78rem;color:var(--muted);">Click any engram node to inspect or hard-switch its tier.</div>
       </div>
-      <div id="recallResults" style="margin-bottom:14px;font-size:0.8rem;color:var(--muted);"></div>
 
-      <h2>Memory Tier Distribution & Active Engrams</h2>
-      <div id="tierBadges" class="tiers"></div>
-      <div style="max-height:360px;overflow-y:auto;">
-        <table>
-          <thead><tr><th>Tier</th><th>Content</th><th>Q</th><th>Privacy</th><th>Hard Switch</th></tr></thead>
-          <tbody id="engramRows"></tbody>
-        </table>
+      <div class="card">
+        <h2>Micro-Actor Recall Auction Console</h2>
+        <div class="row">
+          <input id="recallInput" placeholder="Query the hive (e.g. federated agent memory backoff)..." />
+          <select id="slaSelect">
+            <option value="reflex">Reflex (10ms)</option>
+            <option value="standard" selected>Standard (50ms)</option>
+            <option value="deep">Deep (250ms)</option>
+          </select>
+          <button onclick="runRecall()">Recall</button>
+        </div>
+        <div id="recallResults" style="margin-bottom:12px;font-size:0.79rem;color:var(--muted);"></div>
+
+        <h2>Memory Tier Distribution & Active Engrams</h2>
+        <div id="tierBadges" class="tiers"></div>
+        <div style="max-height:280px;overflow-y:auto;">
+          <table>
+            <thead><tr><th>Tier</th><th>Content</th><th>Q</th><th>Privacy</th><th>Hard Switch</th></tr></thead>
+            <tbody id="engramRows"></tbody>
+          </table>
+        </div>
       </div>
     </div>
 
     <div style="display:flex;flex-direction:column;gap:16px;">
+      <div class="card">
+        <h2>Quick Ingest (Create Micro-Actor)</h2>
+        <div class="row">
+          <input id="ingestInput" placeholder="Store a new memory..." />
+          <select id="ingestTier">
+            <option value="short" selected>Short</option>
+            <option value="temp">Temp</option>
+            <option value="medium">Medium</option>
+            <option value="long">Long</option>
+            <option value="perm">Perm</option>
+          </select>
+          <button onclick="quickIngest()">Store</button>
+        </div>
+      </div>
+
       <div class="card">
         <h2>Live WebSocket Swarm Feed (/v1/events)</h2>
         <div id="eventFeed" class="feed">
@@ -141,7 +167,7 @@ const HIVE_UI_HTML: &str = r#"<!doctype html>
 
       <div class="card">
         <h2>Digital Immune Antibodies</h2>
-        <div id="antibodyFeed" class="feed" style="max-height:220px;">
+        <div id="antibodyFeed" class="feed" style="max-height:200px;">
           <div class="event-item">No defensive antibodies recorded yet.</div>
         </div>
       </div>
@@ -150,12 +176,17 @@ const HIVE_UI_HTML: &str = r#"<!doctype html>
 
 <script>
 const esc = (s) => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const TIER_COLORS = { perm:'#fbbf24', long:'#c084fc', medium:'#60a5fa', short:'#2dd4bf', temp:'#94a3b8', archived:'#f87171' };
+let graphNodes = [];
+let graphEdges = [];
+let pulseIds = new Set();
 
 async function refreshAll() {
-  const [st, engs, abs] = await Promise.all([
+  const [st, engs, abs, gr] = await Promise.all([
     fetch('/v1/status').then(r => r.json()),
     fetch('/v1/engrams').then(r => r.json()),
     fetch('/v1/immune/antibodies').then(r => r.json()),
+    fetch('/v1/graph').then(r => r.json()),
   ]);
   document.getElementById('nodeId').textContent = st.node_id;
   document.getElementById('pubKey').textContent = 'ed25519:' + (st.public_key_hex || '').slice(0, 12);
@@ -174,7 +205,7 @@ async function refreshAll() {
   document.getElementById('engramRows').innerHTML = engs.slice(0, 50).map(e => `
     <tr>
       <td><span class="tier-badge tier-${esc(e.tier)}">${esc(e.tier)}</span></td>
-      <td>${esc(e.content.slice(0, 110))}${e.quarantined ? ' <strong style="color:#f87171">[QUARANTINED]</strong>' : ''}</td>
+      <td>${esc(e.content.slice(0, 95))}${e.quarantined ? ' <strong style="color:#f87171">[QUARANTINED]</strong>' : ''}</td>
       <td><span class="qbar"><span class="qfill" style="width:${Math.round(e.q_value*100)}%"></span></span>${e.q_value.toFixed(2)}</td>
       <td><span class="pill">${esc(e.privacy_tier)}</span></td>
       <td style="white-space:nowrap;">
@@ -188,6 +219,110 @@ async function refreshAll() {
   abEl.innerHTML = abs.length === 0
     ? '<div class="event-item">No defensive antibodies recorded yet.</div>'
     : abs.map(a => `<div class="event-item threat"><strong>${esc(a.threat_category)}</strong> [${esc(a.tlp)}]<br/>id=${esc(a.antibody_id)} attestors=${(a.attesting_nodes||[]).length}</div>`).join('');
+
+  syncGraph(gr.nodes || [], gr.edges || []);
+}
+
+function syncGraph(nodes, edges) {
+  const prev = new Map(graphNodes.map(n => [n.id, n]));
+  const canvas = document.getElementById('swarmGraph');
+  const w = canvas.width, h = canvas.height;
+  graphNodes = nodes.slice(0, 80).map((n, i) => {
+    const old = prev.get(n.id);
+    const angle = (i / Math.max(1, nodes.length)) * Math.PI * 2;
+    return {
+      ...n,
+      x: old ? old.x : w/2 + Math.cos(angle) * (70 + (i % 4) * 32),
+      y: old ? old.y : h/2 + Math.sin(angle) * (50 + (i % 3) * 28),
+      vx: old ? old.vx : 0,
+      vy: old ? old.vy : 0,
+    };
+  });
+  graphEdges = edges;
+  document.getElementById('graphMeta').textContent = `${graphNodes.length} nodes · ${graphEdges.length} edges`;
+}
+
+function stepAndDrawGraph() {
+  const canvas = document.getElementById('swarmGraph');
+  const ctx = canvas.getContext('2d');
+  const w = canvas.width, h = canvas.height;
+  ctx.clearRect(0, 0, w, h);
+
+  const byId = new Map(graphNodes.map(n => [n.id, n]));
+  // Repulsion + gentle center gravity
+  for (let i = 0; i < graphNodes.length; i++) {
+    const a = graphNodes[i];
+    a.vx += (w/2 - a.x) * 0.0018;
+    a.vy += (h/2 - a.y) * 0.0018;
+    for (let j = i + 1; j < graphNodes.length; j++) {
+      const b = graphNodes[j];
+      const dx = a.x - b.x, dy = a.y - b.y;
+      const dist2 = dx*dx + dy*dy + 24;
+      const f = 140 / dist2;
+      a.vx += dx * f * 0.06; a.vy += dy * f * 0.06;
+      b.vx -= dx * f * 0.06; b.vy -= dy * f * 0.06;
+    }
+  }
+  // Edge attraction & drawing
+  for (const e of graphEdges) {
+    const s = byId.get(e.source), t = byId.get(e.target);
+    if (!s || !t) continue;
+    const dx = t.x - s.x, dy = t.y - s.y;
+    s.vx += dx * 0.003; s.vy += dy * 0.003;
+    t.vx -= dx * 0.003; t.vy -= dy * 0.003;
+    ctx.beginPath();
+    ctx.moveTo(s.x, s.y); ctx.lineTo(t.x, t.y);
+    ctx.strokeStyle = e.edge_type === 'contradicts'
+      ? 'rgba(239,68,68,0.65)'
+      : e.pheromone > 0.1
+        ? 'rgba(245,158,11,0.65)'
+        : 'rgba(100,116,139,0.28)';
+    ctx.lineWidth = Math.min(3.5, 1 + (e.pheromone || 0));
+    ctx.stroke();
+  }
+  // Integrate & draw nodes
+  for (const n of graphNodes) {
+    n.vx *= 0.85; n.vy *= 0.85;
+    n.x = Math.max(16, Math.min(w - 16, n.x + n.vx));
+    n.y = Math.max(16, Math.min(h - 16, n.y + n.vy));
+    const r = 4 + Math.round((n.q_value || 0.5) * 6);
+    const col = TIER_COLORS[n.tier] || '#94a3b8';
+    if (pulseIds.has(n.id)) {
+      ctx.beginPath(); ctx.arc(n.x, n.y, r + 6, 0, Math.PI*2);
+      ctx.fillStyle = 'rgba(245,158,11,0.28)'; ctx.fill();
+    }
+    ctx.beginPath(); ctx.arc(n.x, n.y, r, 0, Math.PI*2);
+    ctx.fillStyle = col; ctx.fill();
+    ctx.strokeStyle = '#080c14'; ctx.lineWidth = 1.5; ctx.stroke();
+  }
+  requestAnimationFrame(stepAndDrawGraph);
+}
+
+document.getElementById('swarmGraph').addEventListener('click', (ev) => {
+  const rect = ev.target.getBoundingClientRect();
+  const x = (ev.clientX - rect.left) * (ev.target.width / rect.width);
+  const y = (ev.clientY - rect.top) * (ev.target.height / rect.height);
+  const hit = graphNodes.find(n => Math.hypot(n.x - x, n.y - y) <= 14);
+  if (hit) {
+    document.getElementById('selectedNode').innerHTML =
+      `<span class="tier-badge tier-${esc(hit.tier)}">${esc(hit.tier)}</span> ` +
+      `<strong>Q=${hit.q_value.toFixed(2)}</strong> · ${esc(hit.label)} ` +
+      `<button class="sec" onclick="hardSwitch('${esc(hit.id)}','perm',false)">Pin Perm</button> ` +
+      `<button class="sec danger" onclick="hardSwitch('${esc(hit.id)}','temp',true)">Quarantine</button>`;
+  }
+});
+
+async function quickIngest() {
+  const el = document.getElementById('ingestInput');
+  const content = el.value.trim();
+  if (!content) return;
+  const tier = document.getElementById('ingestTier').value;
+  await fetch('/v1/ingest', {
+    method: 'POST', headers: {'content-type':'application/json'},
+    body: JSON.stringify({ content, kind: 'fact', tier, privacy_tier: 'local_only', tags: [], importance: tier === 'perm' ? 10 : 6 })
+  });
+  el.value = '';
+  refreshAll();
 }
 
 async function runRecall() {
@@ -201,9 +336,11 @@ async function runRecall() {
       session_id: 'ui-console', caller_zone: 'local', sla, top_k: 6, include_peers: true
     })
   }).then(r => r.json());
+  pulseIds = new Set(res.winners.map(w => w.engram_id));
+  setTimeout(() => { pulseIds.clear(); }, 4500);
   document.getElementById('recallResults').innerHTML =
     `<div>Auction: <strong>${res.winners.length}</strong> winners · woken=${res.woken_local_actors} · peers=${res.peers_queried} · ${res.latency_ms.toFixed(2)}ms (${esc(res.index_strategy)})</div>` +
-    res.winners.map(w => `<div style="margin-top:6px;padding:6px;background:#0e1524;border-radius:6px;">
+    res.winners.map(w => `<div style="margin-top:6px;padding:6px;background:#0d1424;border-radius:6px;">
       <span class="tier-badge tier-${esc(w.tier)}">${esc(w.tier)}</span>
       <strong>bid=${w.bid_score.toFixed(3)}</strong> (hop=${w.hop_depth}, origin=${esc(w.origin_node)}): ${esc(w.content)}
     </div>`).join('');
@@ -219,7 +356,12 @@ async function hardSwitch(id, target, quarantine) {
 }
 
 async function triggerSleep() {
-  await fetch('/v1/sleep', { method: 'POST' });
+  const res = await fetch('/v1/sleep', { method: 'POST' }).then(r => r.json());
+  const feed = document.getElementById('eventFeed');
+  const el = document.createElement('div');
+  el.className = 'event-item reconfig';
+  el.textContent = `[sleep] transitions=${res.tier_transitions.length} consolidated=${res.consolidated_procedural_cells} autophagy=${res.archived_with_autophagy}`;
+  feed.prepend(el);
   refreshAll();
 }
 
@@ -244,6 +386,7 @@ function connectWs() {
 
 refreshAll();
 connectWs();
+requestAnimationFrame(stepAndDrawGraph);
 </script>
 </body>
 </html>
