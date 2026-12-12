@@ -14,8 +14,16 @@ jobs:
     name: build
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - name: Checkout repository (SHA-256)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "https://github.com/${{ github.repository }}.git"
+          AUTH_B64=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          git -c "http.https://github.com/.extraHeader=AUTHORIZATION: basic ${AUTH_B64}" \
+            fetch --no-tags --depth=1 origin "${{ github.ref }}"
+          git checkout --detach FETCH_HEAD
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
