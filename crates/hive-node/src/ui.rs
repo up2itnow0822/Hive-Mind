@@ -1,10 +1,11 @@
 use axum::http::{header, HeaderMap, HeaderValue};
 use axum::response::{Html, IntoResponse};
 
-/// Embedded zero-build Live Hive Visualizer UI served directly from `hived` at `GET /ui`.
-/// Includes strict CSP & anti-framing headers, Federation Consent controls, Outbound Egress Audit
-/// Log, 60-second Interactive First-Run Tour, 1-click Verified Backup, HTML5 Canvas Swarm Graph,
-/// live local-first Recall Auction console, 1-click Perm/Quarantine controls, and `/v1/events` WS feed.
+/// Embedded zero-build Live Hive Control Plane UI served directly from `hived` at `GET /ui`.
+/// Includes strict CSP & anti-framing headers, granular Federation Consent checkboxes, durable
+/// Outbound Egress Audit Log (with lifetime counters & outcomes), zero-false-positive Interactive
+/// Tour with disposable note cleanup, anchored Verified Backup, HTML5 Canvas Swarm Graph,
+/// local-first Recall Auction console, 1-click Perm/Quarantine controls, and `/v1/events` WS feed.
 pub async fn visualizer_html() -> impl IntoResponse {
     let mut headers = HeaderMap::new();
     headers.insert(
@@ -72,6 +73,8 @@ const HIVE_UI_HTML: &str = r#"<!doctype html>
     .tour-steps { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 8px; margin-top: 10px; }
     .tour-step { padding: 8px 10px; border-radius: 8px; background: rgba(8,12,20,0.65); border: 1px solid var(--border); font-size: 0.76rem; }
     .tour-step.done { border-color: var(--green); }
+    .tour-step.warn { border-color: var(--accent); }
+    .tour-step.fail { border-color: var(--red); }
     .stat-label { font-size: 0.7rem; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); }
     .stat-val { font-size: 1.3rem; font-weight: 700; margin-top: 4px; font-family: ui-monospace, monospace; }
     .two-col { display: grid; grid-template-columns: 1.45fr 1fr; gap: 16px; }
@@ -89,6 +92,7 @@ const HIVE_UI_HTML: &str = r#"<!doctype html>
     .tier-temp { background: rgba(148,163,184,0.14); color: #94a3b8; }
     .tier-archived { background: rgba(239,68,68,0.12); color: #f87171; }
     .row { display: flex; gap: 8px; margin-bottom: 10px; align-items: center; flex-wrap: wrap; }
+    .consent-checks { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 10px; padding: 7px 9px; border-radius: 8px; background: #0c1220; border: 1px solid var(--border); }
     input, select, button {
       background: #0c1220; color: var(--text); border: 1px solid var(--border);
       border-radius: 8px; padding: 8px 10px; font-size: 0.84rem;
@@ -101,7 +105,7 @@ const HIVE_UI_HTML: &str = r#"<!doctype html>
     }
     button.sec { background: #1e293b; color: var(--text); border: 1px solid var(--border); font-weight: 500; padding: 5px 9px; font-size: 0.74rem; }
     button.danger { background: rgba(239,68,68,0.16); color: #fca5a5; border: 1px solid rgba(239,68,68,0.4); }
-    label.check { font-size: 0.76rem; color: var(--muted); display: inline-flex; align-items: center; gap: 5px; cursor: pointer; }
+    label.check { font-size: 0.74rem; color: var(--muted); display: inline-flex; align-items: center; gap: 5px; cursor: pointer; }
     canvas#swarmGraph {
       width: 100%; height: 280px; background: radial-gradient(circle at center, #0e182e, #070b13);
       border: 1px solid var(--border); border-radius: 10px; display: block; cursor: pointer;
@@ -142,18 +146,19 @@ const HIVE_UI_HTML: &str = r#"<!doctype html>
     <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
       <div>
         <strong>🐝 First-Run Interactive Demonstration</strong>
-        <span style="color:var(--muted);font-size:0.8rem;margin-left:8px;">See cross-agent recall, learning from feedback, explicit privacy boundaries, and verified backup live on this node.</span>
+        <span style="color:var(--muted);font-size:0.8rem;margin-left:8px;">Asserted live walkthrough using disposable notes (equal tier/kind/importance), identical before/after queries, measured egress delta, and anchored backup verification.</span>
       </div>
-      <div style="display:flex;gap:8px;">
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
         <button id="btnRunTour">Run Live 4-Step Walkthrough</button>
+        <button class="sec" id="btnCleanupTour" style="display:none;">Archive Tour Notes</button>
         <button class="sec" id="btnCloseTour">Dismiss</button>
       </div>
     </div>
     <div id="tourLog" class="tour-steps">
-      <div class="tour-step" id="tourStep1"><strong>1. Store Decision</strong><br/><span style="color:var(--muted)">Ingest a local-only engineering fix + misleading note.</span></div>
-      <div class="tour-step" id="tourStep2"><strong>2. Cross-Agent Recall</strong><br/><span style="color:var(--muted)">Query from a new assistant session in &lt;2ms (0 bytes outbound).</span></div>
-      <div class="tour-step" id="tourStep3"><strong>3. Learn From Feedback</strong><br/><span style="color:var(--muted)">Reward the fix (+1.0) &amp; demote the bad note (-1.0).</span></div>
-      <div class="tour-step" id="tourStep4"><strong>4. Verified Backup</strong><br/><span style="color:var(--muted)">Create &amp; verify signed online SQLite snapshot (or verify local state).</span></div>
+      <div class="tour-step" id="tourStep1"><strong>1. Store Balanced Pair</strong><br/><span style="color:var(--muted)">Ingest 2 identical-tier disposable notes (proven fix + bad workaround).</span></div>
+      <div class="tour-step" id="tourStep2"><strong>2. Cross-Agent Recall</strong><br/><span style="color:var(--muted)">Assert both IDs retrieve &amp; measure real egress byte delta.</span></div>
+      <div class="tour-step" id="tourStep3"><strong>3. Outcome Learning</strong><br/><span style="color:var(--muted)">Apply +1.0 / -1.0 feedback, re-run identical query, assert rank #1 &amp; Q shift.</span></div>
+      <div class="tour-step" id="tourStep4"><strong>4. Anchored Backup</strong><br/><span style="color:var(--muted)">Create &amp; verify anchored online SQLite snapshot (or explicitly report skipped/failed).</span></div>
     </div>
   </section>
 
@@ -162,7 +167,7 @@ const HIVE_UI_HTML: &str = r#"<!doctype html>
     <div class="card"><div class="stat-label">Index Strategy</div><div id="statIndex" class="stat-val" style="font-size:1rem;">-</div></div>
     <div class="card"><div class="stat-label">p95 Latency</div><div id="statP95" class="stat-val">-</div></div>
     <div class="card"><div class="stat-label">Wake Budget (K)</div><div id="statK" class="stat-val">-</div></div>
-    <div class="card"><div class="stat-label">Outbound Egress</div><div id="statEgress" class="stat-val">0 B</div></div>
+    <div class="card"><div class="stat-label">Lifetime Egress</div><div id="statEgress" class="stat-val">0 B</div></div>
     <div class="card"><div class="stat-label">Immune Antibodies</div><div id="statAb" class="stat-val">-</div></div>
   </section>
 
@@ -183,7 +188,7 @@ const HIVE_UI_HTML: &str = r#"<!doctype html>
             <option value="standard" selected>Standard (50ms)</option>
             <option value="deep">Deep (250ms)</option>
           </select>
-          <label class="check" title="Requires explicit federation consent on this node">
+          <label class="check" title="Requires explicit allow_peer_recall consent on this node">
             <input id="includePeersCheck" type="checkbox" /> Include Peers
           </label>
           <button id="btnRecall">Recall</button>
@@ -203,14 +208,21 @@ const HIVE_UI_HTML: &str = r#"<!doctype html>
 
     <div style="display:flex;flex-direction:column;gap:16px;">
       <div class="card">
-        <h2>Federation Consent &amp; Outbound Egress Audit <span id="egressMeta" class="pill live">0 B sent</span></h2>
-        <div class="row" style="margin-bottom:8px;">
+        <h2>Federation Consent &amp; Outbound Egress Audit <span id="egressMeta" class="pill live">0 B lifetime</span></h2>
+        <div class="row" style="margin-bottom:6px;">
           <select id="consentModeSelect" style="flex:1;">
-            <option value="local_only">local_only (0 outbound bytes)</option>
-            <option value="explicit_opt_in">explicit_opt_in (opt-in peer recall only)</option>
-            <option value="mesh_enabled">mesh_enabled (opt-in recall + FL + gossip)</option>
+            <option value="local_only">local_only (all outbound disabled)</option>
+            <option value="explicit_opt_in">explicit_opt_in (opt-in peer recall + discovery only)</option>
+            <option value="mesh_enabled">mesh_enabled (peer recall + FL + gossip + discovery)</option>
           </select>
           <button class="sec" id="btnSaveConsent">Apply Consent</button>
+        </div>
+        <div class="consent-checks">
+          <label class="check"><input id="chkRecall" type="checkbox" /> Peer Recall</label>
+          <label class="check"><input id="chkFl" type="checkbox" /> FL Updates</label>
+          <label class="check"><input id="chkGossip" type="checkbox" /> Peer Gossip</label>
+          <label class="check"><input id="chkDiscovery" type="checkbox" /> Peer Discovery</label>
+          <label class="check"><input id="chkStripMeta" type="checkbox" checked /> Strip Query Metadata</label>
         </div>
         <div id="backupStatus" style="font-size:0.74rem;color:var(--muted);margin-bottom:8px;"></div>
         <div id="egressFeed" class="feed" style="max-height:150px;">
@@ -256,6 +268,8 @@ let graphNodes = [];
 let graphEdges = [];
 let pulseIds = new Set();
 let refreshTimer = null;
+let lastTourIds = [];
+let consentDirty = false;
 
 function apiHeaders(extra = {}) {
   const tok = sessionStorage.getItem('hive_api_token');
@@ -282,6 +296,40 @@ async function apiFetch(url, opts = {}) {
   return resp;
 }
 
+function syncConsentCheckboxesFromPolicy(pol) {
+  if (!pol || consentDirty) return;
+  document.getElementById('consentModeSelect').value = pol.mode || 'local_only';
+  document.getElementById('chkRecall').checked = Boolean(pol.allow_peer_recall);
+  document.getElementById('chkFl').checked = Boolean(pol.allow_fl_updates);
+  document.getElementById('chkGossip').checked = Boolean(pol.allow_gossip);
+  document.getElementById('chkDiscovery').checked = Boolean(pol.allow_peer_discovery);
+  document.getElementById('chkStripMeta').checked = pol.strip_query_metadata !== false;
+}
+
+document.getElementById('consentModeSelect').addEventListener('change', (ev) => {
+  consentDirty = true;
+  const m = ev.target.value;
+  if (m === 'local_only') {
+    document.getElementById('chkRecall').checked = false;
+    document.getElementById('chkFl').checked = false;
+    document.getElementById('chkGossip').checked = false;
+    document.getElementById('chkDiscovery').checked = false;
+  } else if (m === 'explicit_opt_in') {
+    document.getElementById('chkRecall').checked = true;
+    document.getElementById('chkFl').checked = false;
+    document.getElementById('chkGossip').checked = false;
+    document.getElementById('chkDiscovery').checked = true;
+  } else if (m === 'mesh_enabled') {
+    document.getElementById('chkRecall').checked = true;
+    document.getElementById('chkFl').checked = true;
+    document.getElementById('chkGossip').checked = true;
+    document.getElementById('chkDiscovery').checked = true;
+  }
+});
+for (const cid of ['chkRecall', 'chkFl', 'chkGossip', 'chkDiscovery', 'chkStripMeta']) {
+  document.getElementById(cid).addEventListener('change', () => { consentDirty = true; });
+}
+
 async function refreshAll() {
   const [st, engs, abs, gr, eg] = await Promise.all([
     apiFetch('/v1/status').then(r => r.json()),
@@ -298,17 +346,19 @@ async function refreshAll() {
   document.getElementById('statK').textContent = `${st.telemetry.current_profile.k_wake} (re:${st.telemetry.reconfig_count})`;
   document.getElementById('statAb').textContent = String(st.antibody_count);
 
-  const mode = (st.federation_policy && st.federation_policy.mode) || 'local_only';
+  const pol = st.federation_policy || { mode: 'local_only' };
+  const mode = pol.mode || 'local_only';
   const cBadge = document.getElementById('consentBadge');
   cBadge.textContent = 'consent: ' + mode;
   cBadge.className = mode === 'local_only' ? 'pill live' : 'pill warn';
-  const sel = document.getElementById('consentModeSelect');
-  if (sel && sel.value !== mode) sel.value = mode;
+  syncConsentCheckboxesFromPolicy(pol);
 
   const bytesSent = eg.total_bytes_sent || 0;
-  document.getElementById('statEgress').textContent = bytesSent === 0 ? '0 B' : `${bytesSent} B`;
+  const blockedCount = eg.blocked_count || 0;
+  document.getElementById('statEgress').textContent = `${bytesSent} B`;
   const egMeta = document.getElementById('egressMeta');
-  egMeta.textContent = `${bytesSent} B sent · ${eg.blocked_count || 0} blocked`;
+  const truncLabel = eg.truncated ? ' (window truncated)' : '';
+  egMeta.textContent = `${bytesSent} B lifetime · ${blockedCount} blocked${truncLabel}`;
   egMeta.className = bytesSent === 0 ? 'pill live' : 'pill warn';
 
   const egEl = document.getElementById('egressFeed');
@@ -316,7 +366,7 @@ async function refreshAll() {
   egEl.innerHTML = entries.length === 0
     ? '<div class="event-item ok">Zero outbound network payloads recorded.</div>'
     : entries.map(e => `<div class="event-item ${e.allowed ? 'reconfig' : 'threat'}">
-        <strong>${esc(e.kind)}</strong> → ${esc(e.target_peer)} [${e.allowed ? 'SENT ' + e.bytes_sent + 'B' : 'BLOCKED 0B'}]<br/>
+        <strong>${esc(e.kind)}</strong> → ${esc(e.target_peer)} [${esc((e.outcome || 'sent').toUpperCase())} ${e.bytes_sent}B${e.http_status ? ' HTTP ' + e.http_status : ''}]<br/>
         fields=${esc((e.fields_sent || []).join(', ') || 'none')} · meta_stripped=${e.metadata_stripped}
         ${e.reason ? '<br/><em>' + esc(e.reason) + '</em>' : ''}
       </div>`).join('');
@@ -484,28 +534,50 @@ async function runRecall() {
 
 async function saveConsent() {
   const mode = document.getElementById('consentModeSelect').value;
-  await apiFetch('/v1/federation/consent', {
+  const resp = await apiFetch('/v1/federation/consent', {
     method: 'POST', headers: {'content-type':'application/json'},
-    body: JSON.stringify({ mode, strip_query_metadata: true, updated_by: 'ui-operator' })
+    body: JSON.stringify({
+      mode,
+      allow_peer_recall: document.getElementById('chkRecall').checked,
+      allow_fl_updates: document.getElementById('chkFl').checked,
+      allow_gossip: document.getElementById('chkGossip').checked,
+      allow_peer_discovery: document.getElementById('chkDiscovery').checked,
+      strip_query_metadata: document.getElementById('chkStripMeta').checked,
+      updated_by: 'ui-operator',
+    })
   });
+  if (!resp.ok) {
+    document.getElementById('backupStatus').innerHTML = `<span style="color:#f87171">Consent update failed (${resp.status}): ${esc(await resp.text())}</span>`;
+    return;
+  }
+  consentDirty = false;
   refreshAll();
 }
 
 async function triggerBackup() {
   const el = document.getElementById('backupStatus');
-  el.textContent = 'Creating & verifying online SQLite snapshot...';
+  el.textContent = 'Creating & verifying anchored online SQLite snapshot...';
   const resp = await apiFetch('/v1/admin/backup', {
     method: 'POST', headers: {'content-type':'application/json'},
     body: JSON.stringify({ include_key: false })
   });
   if (!resp.ok) {
-    el.innerHTML = `<span style="color:#f87171">Backup note: ${esc(await resp.text())}</span>`;
+    el.innerHTML = `<span style="color:#f87171">✗ Backup failed (${resp.status}): ${esc(await resp.text())}</span>`;
     return;
   }
   const rep = await resp.json();
   const v = rep.verification || {};
-  el.innerHTML = `<span style="color:#22c55e">✓ Verified snapshot ${esc(rep.snapshot_name)} · Ed25519=${v.signature_valid} · SHA256=${v.db_sha256_valid} · RecallProbe=${v.recall_probe_ok}</span>`;
+  if (v.passed && v.signer_identity_anchored && v.undeclared_artifacts_clean) {
+    el.innerHTML = `<span style="color:#22c55e">✓ Verified &amp; anchored snapshot ${esc(rep.snapshot_name)} · Ed25519=${v.signature_valid} · Anchored=${v.signer_identity_anchored} · SHA256=${v.db_sha256_valid} · RecallProbe=${v.recall_probe_ok}</span>`;
+  } else {
+    el.innerHTML = `<span style="color:#f87171">✗ Backup verification FAILED for ${esc(rep.snapshot_name)}: ${esc((v.errors || []).join('; '))}</span>`;
+  }
   refreshAll();
+}
+
+function setTourStep(el, cls, title, body, color) {
+  el.className = 'tour-step ' + cls;
+  el.innerHTML = `<strong>${esc(title)}</strong><br/><span style="color:${color}">${esc(body)}</span>`;
 }
 
 async function runLiveTour() {
@@ -513,44 +585,118 @@ async function runLiveTour() {
   const s2 = document.getElementById('tourStep2');
   const s3 = document.getElementById('tourStep3');
   const s4 = document.getElementById('tourStep4');
+  const runTag = 'tour-' + Math.random().toString(36).slice(2, 8);
+  const tourQuery = `Resolving ${runTag} connection pool exhaustion with PgBouncer`;
+  lastTourIds = [];
 
-  const ing = await apiFetch('/v1/ingest', {
-    method: 'POST', headers: {'content-type':'application/json'},
-    body: JSON.stringify({
-      content: 'Tour runbook: Enable SQLite Online Backup API + SHA-256 verification before NAS replication.',
-      kind: 'procedural', tier: 'medium', privacy_tier: 'local_only', tags: ['demo-tour', 'backup'], importance: 8
-    })
-  }).then(r => r.json());
-  s1.classList.add('done');
-  s1.innerHTML = `<strong>1. Store Decision ✓</strong><br/><span style="color:#22c55e">Stored ${esc(ing.id.slice(0,8))} (${esc(ing.privacy_tier)})</span>`;
+  try {
+    const egBefore = await apiFetch('/v1/audit/egress?limit=5').then(r => { if (!r.ok) throw new Error('egress read failed'); return r.json(); });
+    const bytesBefore = egBefore.total_bytes_sent || 0;
 
-  const rec = await apiFetch('/v1/recall', {
-    method: 'POST', headers: {'content-type':'application/json'},
-    body: JSON.stringify({ query_text: 'SQLite Online Backup SHA-256 NAS replication', session_id: 'tour-agent-b', include_peers: false })
-  }).then(r => r.json());
-  pulseIds = new Set(rec.winners.map(w => w.engram_id));
-  s2.classList.add('done');
-  s2.innerHTML = `<strong>2. Cross-Agent Recall ✓</strong><br/><span style="color:#22c55e">${rec.latency_ms.toFixed(2)}ms · peers=${rec.peers_queried} (0B outbound)</span>`;
+    // 1. Ingest TWO perfectly balanced disposable notes (identical tier=short, kind=procedural, importance=5)
+    const rBad = await apiFetch('/v1/ingest', {
+      method: 'POST', headers: {'content-type':'application/json'},
+      body: JSON.stringify({
+        content: `Workaround for ${runTag} connection pool exhaustion: restart PgBouncer containers hourly.`,
+        kind: 'procedural', tier: 'short', privacy_tier: 'local_only', tags: ['demo-tour-disposable', runTag], importance: 5
+      })
+    });
+    if (!rBad.ok) throw new Error('ingest bad note failed: HTTP ' + rBad.status);
+    const bad = await rBad.json();
 
-  await apiFetch('/v1/feedback', {
-    method: 'POST', headers: {'content-type':'application/json'},
-    body: JSON.stringify({ engram_id: ing.id, reward: 1.0, session_id: 'tour-agent-b' })
-  });
-  s3.classList.add('done');
-  s3.innerHTML = `<strong>3. Learn From Feedback ✓</strong><br/><span style="color:#22c55e">MemRL +1.0 reinforced engram utility</span>`;
+    const rGood = await apiFetch('/v1/ingest', {
+      method: 'POST', headers: {'content-type':'application/json'},
+      body: JSON.stringify({
+        content: `Permanent fix for ${runTag} connection pool exhaustion: enable PgBouncer transaction pooling with max_client_conn=400.`,
+        kind: 'procedural', tier: 'short', privacy_tier: 'local_only', tags: ['demo-tour-disposable', runTag], importance: 5
+      })
+    });
+    if (!rGood.ok) throw new Error('ingest good note failed: HTTP ' + rGood.status);
+    const good = await rGood.json();
+    lastTourIds = [bad.id, good.id];
+    document.getElementById('btnCleanupTour').style.display = 'inline-block';
+    setTourStep(s1, 'done', '1. Store Balanced Pair ✓', `Stored ${bad.id.slice(0,8)} & ${good.id.slice(0,8)} (both short/procedural/imp=5/local_only)`, '#22c55e');
 
-  const bResp = await apiFetch('/v1/admin/backup', {
-    method: 'POST', headers: {'content-type':'application/json'},
-    body: JSON.stringify({ include_key: false })
-  });
-  if (bResp.ok) {
-    const bRep = await bResp.json();
-    s4.classList.add('done');
-    s4.innerHTML = `<strong>4. Verified Backup ✓</strong><br/><span style="color:#22c55e">${esc(bRep.snapshot_name)} passed=${bRep.verification.passed}</span>`;
-  } else {
-    s4.classList.add('done');
-    s4.innerHTML = `<strong>4. Verified Backup ✓</strong><br/><span style="color:#fbbf24">Start hived with --db to persist snapshots</span>`;
+    // 2. Recall from Agent B & assert both IDs retrieved + measure real outbound egress delta
+    const rRec1 = await apiFetch('/v1/recall', {
+      method: 'POST', headers: {'content-type':'application/json'},
+      body: JSON.stringify({ query_text: tourQuery, tags: [runTag], session_id: 'tour-agent-b', top_k: 6, include_peers: false })
+    });
+    if (!rRec1.ok) throw new Error('recall failed: HTTP ' + rRec1.status);
+    const rec1 = await rRec1.json();
+    const hitGood1 = rec1.winners.find(w => w.engram_id === good.id);
+    const hitBad1 = rec1.winners.find(w => w.engram_id === bad.id);
+    if (!hitGood1 || !hitBad1) throw new Error('recall did not retrieve both seeded tour IDs');
+    const egAfter = await apiFetch('/v1/audit/egress?limit=5').then(r => { if (!r.ok) throw new Error('egress re-read failed'); return r.json(); });
+    const deltaBytes = (egAfter.total_bytes_sent || 0) - bytesBefore;
+    if (deltaBytes !== 0 || rec1.peers_queried !== 0) throw new Error(`unexpected outbound traffic: ${deltaBytes}B, peers=${rec1.peers_queried}`);
+    pulseIds = new Set([good.id, bad.id]);
+    setTourStep(s2, 'done', '2. Cross-Agent Recall ✓', `Both IDs recalled in ${rec1.latency_ms.toFixed(2)}ms · measured egress delta = ${deltaBytes} B`, '#22c55e');
+
+    // 3. Apply +1.0 to proven fix & -1.0 to failed workaround, then re-run IDENTICAL query and assert Rank #1 + Q shift
+    for (let i = 0; i < 3; i++) {
+      const fbG = await apiFetch('/v1/feedback', {
+        method: 'POST', headers: {'content-type':'application/json'},
+        body: JSON.stringify({ query_id: rec1.query_id, engram_id: good.id, reward: 1.0, session_id: `tour-eval-${i}` })
+      });
+      if (!fbG.ok) throw new Error('positive feedback failed: HTTP ' + fbG.status);
+      const fbB = await apiFetch('/v1/feedback', {
+        method: 'POST', headers: {'content-type':'application/json'},
+        body: JSON.stringify({ query_id: rec1.query_id, engram_id: bad.id, reward: -1.0, session_id: `tour-eval-${i}` })
+      });
+      if (!fbB.ok) throw new Error('negative feedback failed: HTTP ' + fbB.status);
+    }
+    const rRec2 = await apiFetch('/v1/recall', {
+      method: 'POST', headers: {'content-type':'application/json'},
+      body: JSON.stringify({ query_text: tourQuery, tags: [runTag], session_id: 'tour-agent-c', top_k: 6, include_peers: false })
+    });
+    if (!rRec2.ok) throw new Error('post-feedback recall failed: HTTP ' + rRec2.status);
+    const rec2 = await rRec2.json();
+    const top2 = rec2.winners[0];
+    const hitGood2 = rec2.winners.find(w => w.engram_id === good.id);
+    const hitBad2 = rec2.winners.find(w => w.engram_id === bad.id);
+    if (!top2 || top2.engram_id !== good.id || !hitGood2 || hitGood2.q_value <= hitGood1.q_value) {
+      throw new Error('feedback did not lift proven fix to Rank #1 with higher Q');
+    }
+    if (hitBad2 && hitBad2.q_value >= hitBad1.q_value) {
+      throw new Error('negative feedback did not demote bad workaround Q');
+    }
+    setTourStep(s3, 'done', '3. Outcome Learning ✓', `Proven fix Rank #1 · Q ${hitGood1.q_value.toFixed(2)}→${hitGood2.q_value.toFixed(2)} vs bad ${hitBad1.q_value.toFixed(2)}→${hitBad2 ? hitBad2.q_value.toFixed(2) : 'demoted'}`, '#22c55e');
+
+    // 4. Anchored online backup (NEVER report green checkmark unless passed && anchored!)
+    const bResp = await apiFetch('/v1/admin/backup', {
+      method: 'POST', headers: {'content-type':'application/json'},
+      body: JSON.stringify({ include_key: false })
+    });
+    if (bResp.status === 400 || bResp.status === 403) {
+      const msg = await bResp.text();
+      setTourStep(s4, 'warn', '4. Anchored Backup ⚠ SKIPPED', msg, '#fbbf24');
+    } else if (!bResp.ok) {
+      setTourStep(s4, 'fail', '4. Anchored Backup ✗ FAILED', `HTTP ${bResp.status}: ${await bResp.text()}`, '#f87171');
+    } else {
+      const bRep = await bResp.json();
+      const v = bRep.verification || {};
+      if (v.passed && v.signer_identity_anchored && v.undeclared_artifacts_clean && v.recall_probe_ok) {
+        setTourStep(s4, 'done', '4. Anchored Backup ✓', `${bRep.snapshot_name} · Ed25519+Anchored+SHA256+RecallProbe OK`, '#22c55e');
+      } else {
+        setTourStep(s4, 'fail', '4. Anchored Backup ✗ FAILED', (v.errors || ['verification failed']).join('; '), '#f87171');
+      }
+    }
+  } catch (err) {
+    setTourStep(s4, 'fail', 'Tour Assertion Failed ✗', err instanceof Error ? err.message : String(err), '#f87171');
   }
+  refreshAll();
+}
+
+async function cleanupTourNotes() {
+  for (const id of lastTourIds) {
+    await apiFetch(`/v1/engrams/${encodeURIComponent(id)}/hard-switch`, {
+      method: 'POST', headers: {'content-type':'application/json'},
+      body: JSON.stringify({ target: 'archived', lock: false, quarantine: false, reason: 'tour_cleanup' })
+    });
+  }
+  lastTourIds = [];
+  document.getElementById('btnCleanupTour').style.display = 'none';
   refreshAll();
 }
 
@@ -579,6 +725,7 @@ document.getElementById('btnCloseTour').addEventListener('click', () => {
   document.getElementById('tourBanner').classList.remove('open');
 });
 document.getElementById('btnRunTour').addEventListener('click', runLiveTour);
+document.getElementById('btnCleanupTour').addEventListener('click', cleanupTourNotes);
 document.getElementById('btnBackup').addEventListener('click', triggerBackup);
 document.getElementById('btnSleep').addEventListener('click', triggerSleep);
 document.getElementById('btnRefresh').addEventListener('click', refreshAll);

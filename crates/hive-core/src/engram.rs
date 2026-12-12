@@ -12,18 +12,18 @@ use crate::types::{
 /// Tuned as a sensible cold-start prior; refined continuously via MemRL + Federated Learning.
 pub fn default_federated_policy() -> [f32; FEATURE_DIM] {
     [
-        2.45,  // 0: semantic vector cosine similarity
-        1.25,  // 1: lexical / tag overlap
-        1.75,  // 2: MemRL learned Q utility
-        0.45,  // 3: recency decay
-        2.15,  // 4: incoming spreading activation + stigmergy pheromone
-        0.75,  // 5: normalized importance
-        0.55,  // 6: provenance trust
-        -1.50, // 7: contradiction penalty
+        4.50,  // 0: semantic vector cosine similarity (primary relevance signal)
+        2.40,  // 1: lexical / tag overlap
+        1.80,  // 2: MemRL learned Q utility (relevance-gated in compute_bid)
+        0.35,  // 3: recency decay (relevance-gated)
+        2.35,  // 4: incoming spreading activation + stigmergy pheromone
+        0.45,  // 5: normalized importance (relevance-gated)
+        0.40,  // 6: provenance trust (relevance-gated)
+        -1.65, // 7: contradiction penalty
         -0.55, // 8: redundancy penalty
         -0.45, // 9: cross-boundary privacy friction
-        0.95,  // 10: memory kind alignment
-        -3.05, // 11: calibrated bias term (keeps cold-start bids in high-sensitivity linear sigmoid band)
+        0.75,  // 10: memory kind alignment (relevance-gated when unmatched)
+        -4.20, // 11: calibrated bias term (keeps bids in sensitive sigmoid band)
     ]
 }
 
@@ -215,9 +215,13 @@ impl EngramActor {
                 .count() as f32;
             (hits / (q.query_tags.len() as f32)).clamp(0.0, 1.0)
         };
-        let sim_lex = (content_lex * 0.7 + tag_lex * 0.3).clamp(0.0, 1.0);
-        // Gate topic pheromone by query relevance so hot tags from unrelated prior tasks never hijack fresh queries
-        let topic_pheromone = if tag_lex > 0.0 || sim_vec >= 0.22 || content_lex >= 0.15 {
+        let sim_lex = if q.query_tags.is_empty() {
+            content_lex.clamp(0.0, 1.0)
+        } else {
+            (content_lex * 0.65 + tag_lex * 0.35).clamp(0.0, 1.0)
+        };
+        // Gate topic pheromone strictly by strong query relevance so unrelated reinforced tags never hijack fresh queries
+        let topic_pheromone = if tag_lex > 0.0 || sim_vec >= 0.35 || content_lex >= 0.25 {
             stigmergy.topic_boost(&self.tags)
         } else {
             0.0
@@ -254,14 +258,28 @@ impl EngramActor {
         ]
     }
 
-    /// Computes this micro-agent's bid in [0, 1] using `(theta_fed + local_delta) . x`.
+    /// Computes this micro-agent's bid in [0, 1] using relevance-gated `(theta_fed + local_delta) . x`.
+    /// Query-independent priors (Q utility, recency, importance, provenance, kind, and per-engram bias)
+    /// are modulated by query relevance (`sim_vec`, `sim_lex`, or incoming causal activation) so reinforced
+    /// memories from unrelated topics cannot hijack fresh queries, while still deciding rank decisively
+    /// among relevant competing memories.
     pub fn compute_bid(&self, features: &[f32; FEATURE_DIM], theta_fed: &[f32; FEATURE_DIM]) -> f32 {
         if !self.is_active || self.quarantined {
             return 0.0;
         }
+        let relevance = (features[0] + 0.65 * features[1] + 0.75 * features[4]).clamp(0.0, 1.5);
+        let rel_gate = (relevance / 0.35).clamp(0.08, 1.0);
         let mut logit = 0.0_f32;
         for i in 0..FEATURE_DIM {
-            logit += (theta_fed[i] + self.local_delta[i]) * features[i];
+            let term = match i {
+                // Query-independent priors & per-engram bias are relevance-gated
+                2 | 3 | 5 | 6 | 10 => (theta_fed[i] + self.local_delta[i]) * features[i] * rel_gate,
+                // Global bias stays unscaled; only personalized local_delta bias is relevance-gated
+                11 => (theta_fed[11] + self.local_delta[11] * rel_gate) * features[11],
+                // Primary relevance, activation, contradiction, redundancy, and privacy apply directly
+                _ => (theta_fed[i] + self.local_delta[i]) * features[i],
+            };
+            logit += term;
         }
         sigmoid(logit)
     }
@@ -492,5 +510,87 @@ mod tests {
         let f_after = actor.extract_features(&qctx, 0.0, 0.0, 0.0, &policy, &stig, false);
         let b_after = actor.compute_bid(&f_after, &theta);
         assert!(b_after > b_before + 0.05, "before={b_before} after={b_after}");
+    }
+
+    #[test]
+    fn reinforced_unrelated_memory_does_not_hijack_fresh_query() {
+        let emb = LocalHashEmbedder::default();
+        let policy = TierEvolutionPolicy::default();
+        let stig = StigmergyField::default();
+        let theta = default_federated_policy();
+
+        let unrelated_text = "Standardize JavaScript monorepo installs on pnpm with frozen lockfiles";
+        let mut reinforced = EngramActor::new(
+            "e-unrelated".into(),
+            "node-a".into(),
+            MemoryKind::Procedural,
+            MemoryTier::Perm,
+            PrivacyTier::LocalOnly,
+            unrelated_text.into(),
+            None,
+            vec!["pnpm".into()],
+            10,
+            emb.embed(unrelated_text),
+            "sig1".into(),
+        );
+        // Heavily reinforce the unrelated memory on its own topic
+        let uvec = emb.embed("Which JavaScript package manager is standard");
+        let uq = QuantizedVec::from_f32(&uvec);
+        let uctx = QueryContext {
+            query_text: "Which JavaScript package manager is standard",
+            query_vec: &uvec,
+            query_qvec: &uq,
+            desired_kind: None,
+            query_tags: &[],
+            caller_zone: &TrustZone::Local,
+            now: now_unix_secs(),
+        };
+        for _ in 0..5 {
+            let f = reinforced.extract_features(&uctx, 0.0, 0.0, 0.0, &policy, &stig, false);
+            let b = reinforced.compute_bid(&f, &theta);
+            reinforced.apply_feedback(&f, b, 1.0, 0.25, 0.15);
+        }
+
+        // Fresh unreinforced memory genuinely matching a totally different query
+        let relevant_text = "Postgres 16 cutover uses logical replication slot slot_ledger_v4 on port 5439";
+        let relevant = EngramActor::new(
+            "e-relevant".into(),
+            "node-a".into(),
+            MemoryKind::Fact,
+            MemoryTier::Long,
+            PrivacyTier::LocalOnly,
+            relevant_text.into(),
+            None,
+            vec!["postgres".into()],
+            7,
+            emb.embed(relevant_text),
+            "sig2".into(),
+        );
+
+        let q_text = "Which port and replication slot did Postgres 16 cutover use?";
+        let qvec = emb.embed(q_text);
+        let qq = QuantizedVec::from_f32(&qvec);
+        let qctx = QueryContext {
+            query_text: q_text,
+            query_vec: &qvec,
+            query_qvec: &qq,
+            desired_kind: None,
+            query_tags: &[],
+            caller_zone: &TrustZone::Local,
+            now: now_unix_secs(),
+        };
+
+        let rel_bid = relevant.compute_bid(
+            &relevant.extract_features(&qctx, 0.0, 0.0, 0.0, &policy, &stig, false),
+            &theta,
+        );
+        let unrel_bid = reinforced.compute_bid(
+            &reinforced.extract_features(&qctx, 0.0, 0.0, 0.0, &policy, &stig, false),
+            &theta,
+        );
+        assert!(
+            rel_bid > unrel_bid + 0.10,
+            "relevant memory ({rel_bid:.3}) must decisively outrank unrelated reinforced memory ({unrel_bid:.3})"
+        );
     }
 }

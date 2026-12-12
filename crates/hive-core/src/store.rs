@@ -7,8 +7,8 @@ use crate::engram::EngramActor;
 use crate::security::DefensiveAntibody;
 use crate::stigmergy::StigmergyField;
 use crate::types::{
-    EgressAuditEntry, FederationPolicy, HiveError, HiveResult, MemoryKind, MemoryTier,
-    PrivacyTier, FEATURE_DIM,
+    EgressAuditEntry, EgressLifetimeStats, FederationPolicy, HiveError, HiveResult, MemoryKind,
+    MemoryTier, PrivacyTier, FEATURE_DIM,
 };
 use crate::vaccine::{VaccinePackage, VaccineRevocation};
 
@@ -98,7 +98,17 @@ impl HiveStore {
                      timestamp INTEGER NOT NULL,
                      payload_json TEXT NOT NULL
                  );
-                 CREATE INDEX IF NOT EXISTS idx_egress_audit_ts ON egress_audit(timestamp DESC);",
+                 CREATE INDEX IF NOT EXISTS idx_egress_audit_ts ON egress_audit(timestamp DESC);
+
+                 CREATE TABLE IF NOT EXISTS egress_lifetime_stats (
+                     id INTEGER PRIMARY KEY CHECK (id = 1),
+                     total_events INTEGER NOT NULL DEFAULT 0,
+                     allowed_events INTEGER NOT NULL DEFAULT 0,
+                     blocked_events INTEGER NOT NULL DEFAULT 0,
+                     total_bytes_sent INTEGER NOT NULL DEFAULT 0
+                 );
+                 INSERT OR IGNORE INTO egress_lifetime_stats (id, total_events, allowed_events, blocked_events, total_bytes_sent)
+                 VALUES (1, 0, 0, 0, 0);",
         )
         .map_err(|e| HiveError::Storage(e.to_string()))
     }
@@ -471,25 +481,99 @@ impl HiveStore {
 
     pub fn append_egress_audit(&self, entry: &EgressAuditEntry) -> HiveResult<()> {
         let json = serde_json::to_string(entry)?;
-        let conn = self
+        let mut conn = self
             .conn
             .lock()
             .map_err(|e| HiveError::Storage(e.to_string()))?;
-        conn.execute(
+        let tx = conn
+            .transaction()
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        tx.execute(
             "INSERT INTO egress_audit (id, timestamp, payload_json) VALUES (?1, ?2, ?3)
              ON CONFLICT(id) DO UPDATE SET timestamp = excluded.timestamp, payload_json = excluded.payload_json",
             params![entry.id, entry.timestamp, json],
         )
         .map_err(|e| HiveError::Storage(e.to_string()))?;
-        // Retain latest 5,000 audit entries so the log stays bounded on disk
-        conn.execute(
+        let inc_allowed: i64 = if entry.allowed { 1 } else { 0 };
+        let inc_blocked: i64 = if entry.allowed { 0 } else { 1 };
+        let inc_bytes: i64 = if entry.allowed { entry.bytes_sent as i64 } else { 0 };
+        tx.execute(
+            "UPDATE egress_lifetime_stats
+             SET total_events = total_events + 1,
+                 allowed_events = allowed_events + ?1,
+                 blocked_events = blocked_events + ?2,
+                 total_bytes_sent = total_bytes_sent + ?3
+             WHERE id = 1",
+            params![inc_allowed, inc_blocked, inc_bytes],
+        )
+        .map_err(|e| HiveError::Storage(e.to_string()))?;
+        // Retain latest 5,000 detail rows while preserving monotonic lifetime totals above
+        tx.execute(
             "DELETE FROM egress_audit WHERE id NOT IN (
                  SELECT id FROM egress_audit ORDER BY timestamp DESC, rowid DESC LIMIT 5000
              )",
             [],
         )
         .map_err(|e| HiveError::Storage(e.to_string()))?;
+        tx.commit().map_err(|e| HiveError::Storage(e.to_string()))?;
         Ok(())
+    }
+
+    pub fn update_egress_audit_outcome(
+        &self,
+        id: &str,
+        outcome: &str,
+        http_status: Option<u16>,
+    ) -> HiveResult<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        let existing: Option<String> = conn
+            .query_row(
+                "SELECT payload_json FROM egress_audit WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        let Some(raw) = existing else {
+            return Ok(());
+        };
+        let mut entry: EgressAuditEntry = serde_json::from_str(&raw)?;
+        entry.outcome = outcome.to_string();
+        entry.http_status = http_status;
+        let updated = serde_json::to_string(&entry)?;
+        conn.execute(
+            "UPDATE egress_audit SET payload_json = ?1 WHERE id = ?2",
+            params![updated, id],
+        )
+        .map_err(|e| HiveError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn load_egress_lifetime_stats(&self) -> HiveResult<EgressLifetimeStats> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        let row = conn
+            .query_row(
+                "SELECT total_events, allowed_events, blocked_events, total_bytes_sent
+                 FROM egress_lifetime_stats WHERE id = 1",
+                [],
+                |r| {
+                    Ok(EgressLifetimeStats {
+                        total_events: r.get::<_, i64>(0)?.max(0) as u64,
+                        allowed_events: r.get::<_, i64>(1)?.max(0) as u64,
+                        blocked_events: r.get::<_, i64>(2)?.max(0) as u64,
+                        total_bytes_sent: r.get::<_, i64>(3)?.max(0) as u64,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        Ok(row.unwrap_or_default())
     }
 
     pub fn load_recent_egress_audit(&self, limit: usize) -> HiveResult<Vec<EgressAuditEntry>> {

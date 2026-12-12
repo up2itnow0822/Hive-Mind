@@ -20,14 +20,15 @@ use hive_core::federation::{
     FederatedLearningAggregator, FlRoundResult,
 };
 use hive_core::{
-    create_verified_backup_from_node, dry_run_verify_vaccine, list_backups, now_unix_secs,
-    validate_outbound_url, verify_backup, BackupCreateReport, BackupSummary,
-    BackupVerificationReport, CoarseRoutingManifest, DefensiveAntibody, EdgeType, EgressAuditEntry,
-    FederationMode, FederationPolicy, FeedbackEvent, ForageAdmissionReport, ForageCandidate,
-    HardSwitchRequest, HiveEvent, HiveNode, IngestRequest, MispPushRequest, MitosisSplitResult,
-    NodeStatus, PolicyUpdatePacket, ProvenanceSigner, QueryPacket, QuickFixAction, RecallBid,
-    RecallCoalition, SleepCycleReport, TaxiiPushRequest, TlpMarking, TrustZone, VaccineAttestation,
-    VaccineDryRunReport, VaccinePackage, VaccineRevocation, FEATURE_DIM,
+    create_verified_backup_from_node, describe_wire_query_fields, dry_run_verify_vaccine,
+    list_backups, now_unix_secs, validate_outbound_url, verify_backup_anchored,
+    BackupCreateReport, BackupSummary, BackupVerificationReport, CoarseRoutingManifest,
+    DefensiveAntibody, EdgeType, EgressAuditEntry, FederationMode, FederationPolicy,
+    FeedbackEvent, ForageAdmissionReport, ForageCandidate, HardSwitchRequest, HiveEvent, HiveNode,
+    IngestRequest, MispPushRequest, MitosisSplitResult, NodeStatus, PolicyUpdatePacket,
+    ProvenanceSigner, QueryPacket, QuickFixAction, RecallBid, RecallCoalition, SleepCycleReport,
+    TaxiiPushRequest, TlpMarking, TrustZone, VaccineAttestation, VaccineDryRunReport,
+    VaccinePackage, VaccineRevocation, FEATURE_DIM,
 };
 
 use crate::gossip::signed_post_json;
@@ -408,7 +409,11 @@ pub fn build_router(state: AppState) -> Router {
 }
 
 async fn health() -> impl IntoResponse {
-    Json(serde_json::json!({ "ok": true, "service": "hived" }))
+    Json(serde_json::json!({
+        "ok": true,
+        "service": "hived",
+        "version": env!("CARGO_PKG_VERSION")
+    }))
 }
 
 async fn status(State(state): State<AppState>) -> Json<NodeStatus> {
@@ -542,7 +547,7 @@ async fn recall(
                 "Outbound peer recall blocked: node federation mode is '{}' (allow_peer_recall=false). Grant explicit consent via POST /v1/federation/consent or --federation-mode explicit-opt-in.",
                 pol.mode.as_str()
             );
-            node.record_egress(EgressAuditEntry {
+            let _ = node.record_egress(EgressAuditEntry {
                 id: uuid::Uuid::new_v4().to_string(),
                 timestamp: now_unix_secs(),
                 direction: "outbound".into(),
@@ -554,6 +559,8 @@ async fn recall(
                 payload_preview: query.query_text.clone(),
                 metadata_stripped: pol.strip_query_metadata,
                 allowed: false,
+                outcome: "blocked".into(),
+                http_status: None,
                 reason: Some(reason.clone()),
             });
             local_res.federation_blocked_reason = Some(reason);
@@ -601,61 +608,73 @@ async fn recall(
         top_k: query.top_k,
         include_peers: false,
     };
-    let outbound_bytes = serde_json::to_vec(&remote_query).map(|v| v.len()).unwrap_or(0);
-    let mut fields_sent = vec![
-        "scrubbed_query_text".to_string(),
-        "sla".to_string(),
-        "top_k".to_string(),
-    ];
-    if !strip_meta {
-        if remote_query.desired_kind.is_some() {
-            fields_sent.push("desired_kind".to_string());
-        }
-        if !remote_query.tags.is_empty() {
-            fields_sent.push("tags".to_string());
-        }
-        fields_sent.push("session_id".to_string());
-    }
+    let outbound_val = serde_json::to_value(&remote_query).unwrap_or(serde_json::Value::Null);
+    let outbound_bytes = serde_json::to_vec(&outbound_val).map(|v| v.len()).unwrap_or(0);
+    let fields_sent = describe_wire_query_fields(&outbound_val, strip_meta);
 
-    // Fan-out parallel async Ed25519-signed HTTP auctions across selected sovereign peers
-    let mut handles = Vec::new();
-    let mut audited_targets: Vec<(String, String)> = Vec::new();
-    for pid in peer_targets {
-        if let Some(url) = endpoints.get(&pid).cloned() {
-            audited_targets.push((pid.clone(), url.clone()));
-            let st_clone = state.clone();
-            let rq = remote_query.clone();
-            let expected_pid = pid.clone();
-            handles.push(tokio::spawn(async move {
-                let coalition = match signed_post_json(&st_clone, &url, "/v1/federation/auction", &rq).await {
-                    Ok(resp) if resp.status().is_success() => {
-                        resp.json::<RecallCoalition>().await.ok()
-                    }
-                    _ => None,
-                };
-                (expected_pid, coalition)
-            }));
-        }
-    }
-
-    if !audited_targets.is_empty() {
+    // 1. Durably record pre-send audit intent BEFORE spawning any outbound peer HTTP call (fail closed!)
+    let mut prepared_targets: Vec<(String, String, String)> = Vec::new();
+    {
         let mut node = state.node.write().await;
-        for (pid, url) in audited_targets {
-            node.record_egress(EgressAuditEntry {
-                id: uuid::Uuid::new_v4().to_string(),
-                timestamp: now_unix_secs(),
-                direction: "outbound".into(),
-                kind: "peer_recall".into(),
-                target_peer: pid,
-                endpoint: format!("{}/v1/federation/auction", url.trim_end_matches('/')),
-                bytes_sent: outbound_bytes,
-                fields_sent: fields_sent.clone(),
-                payload_preview: sanitized_q.clone(),
-                metadata_stripped: strip_meta,
-                allowed: true,
-                reason: None,
-            });
+        for pid in peer_targets {
+            if let Some(url) = endpoints.get(&pid).cloned() {
+                let target_ep = format!("{}/v1/federation/auction", url.trim_end_matches('/'));
+                match node.record_egress(EgressAuditEntry {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    timestamp: now_unix_secs(),
+                    direction: "outbound".into(),
+                    kind: "peer_recall".into(),
+                    target_peer: pid.clone(),
+                    endpoint: target_ep,
+                    bytes_sent: outbound_bytes,
+                    fields_sent: fields_sent.clone(),
+                    payload_preview: sanitized_q.clone(),
+                    metadata_stripped: strip_meta,
+                    allowed: true,
+                    outcome: "pending".into(),
+                    http_status: None,
+                    reason: None,
+                }) {
+                    Ok(audit_id) => prepared_targets.push((pid, url, audit_id)),
+                    Err(err) => {
+                        let mut blocked_res = local_res;
+                        blocked_res.federation_blocked_reason = Some(format!(
+                            "Outbound peer recall aborted: durable egress audit write failed ({err})"
+                        ));
+                        return Json(blocked_res);
+                    }
+                }
+            }
         }
+    }
+    state.flush_events().await;
+
+    // 2. Fan-out parallel async Ed25519-signed HTTP auctions strictly AFTER durable pre-send audit
+    let mut handles = Vec::new();
+    for (pid, url, audit_id) in prepared_targets {
+        let st_clone = state.clone();
+        let rq = remote_query.clone();
+        let expected_pid = pid.clone();
+        handles.push(tokio::spawn(async move {
+            let (outcome, http_status, coalition) =
+                match signed_post_json(&st_clone, &url, "/v1/federation/auction", &rq).await {
+                    Ok(resp) => {
+                        let code = resp.status().as_u16();
+                        if resp.status().is_success() {
+                            ("sent", Some(code), resp.json::<RecallCoalition>().await.ok())
+                        } else {
+                            ("http_error", Some(code), None)
+                        }
+                    }
+                    Err(_) => ("network_error", None, None),
+                };
+            let _ = st_clone
+                .node
+                .write()
+                .await
+                .update_egress_outcome(&audit_id, outcome, http_status);
+            (expected_pid, coalition)
+        }));
     }
 
     let mut raw_remote_bids: Vec<RecallBid> = Vec::new();
@@ -788,6 +807,7 @@ struct UpdateConsentReq {
     allow_peer_recall: Option<bool>,
     allow_fl_updates: Option<bool>,
     allow_gossip: Option<bool>,
+    allow_peer_discovery: Option<bool>,
     strip_query_metadata: Option<bool>,
     updated_by: Option<String>,
 }
@@ -814,11 +834,28 @@ async fn update_federation_consent(
         if let Some(v) = req.allow_gossip {
             policy.allow_gossip = v;
         }
+        if let Some(v) = req.allow_peer_discovery {
+            policy.allow_peer_discovery = v;
+        }
         if let Some(v) = req.strip_query_metadata {
             policy.strip_query_metadata = v;
         }
         if let Some(by) = req.updated_by {
             policy.updated_by = by;
+        }
+        // If any outbound permission was explicitly turned on while mode was still local_only, promote mode to explicit_opt_in
+        if req.mode.is_none()
+            && policy.mode == FederationMode::LocalOnly
+            && (policy.allow_peer_recall
+                || policy.allow_fl_updates
+                || policy.allow_gossip
+                || policy.allow_peer_discovery)
+        {
+            policy.mode = if policy.allow_gossip {
+                FederationMode::MeshEnabled
+            } else {
+                FederationMode::ExplicitOptIn
+            };
         }
         node.set_federation_policy(policy)
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
@@ -839,17 +876,18 @@ async fn get_egress_audit(
     let limit = q.limit.unwrap_or(50).clamp(1, 500);
     let node = state.node.read().await;
     let entries = node.recent_egress_audit(limit);
-    let total_bytes_allowed: usize = entries
-        .iter()
-        .filter(|e| e.allowed)
-        .map(|e| e.bytes_sent)
-        .sum();
-    let blocked_count = entries.iter().filter(|e| !e.allowed).count();
+    let lifetime = node.egress_lifetime_stats();
+    let window_count = entries.len();
+    let truncated = (lifetime.total_events as usize) > window_count;
     Json(serde_json::json!({
         "federation_policy": node.federation_policy,
-        "count": entries.len(),
-        "blocked_count": blocked_count,
-        "total_bytes_sent": total_bytes_allowed,
+        "count": window_count,
+        "window_count": window_count,
+        "window_limit": limit,
+        "truncated": truncated,
+        "blocked_count": lifetime.blocked_events,
+        "total_bytes_sent": lifetime.total_bytes_sent,
+        "lifetime": lifetime,
         "entries": entries,
     }))
 }
@@ -870,13 +908,79 @@ async fn register_peer(
         Some(m) => m,
         None => {
             let url = format!("{}/v1/federation/manifest", req.endpoint.trim_end_matches('/'));
-            state
-                .http
-                .get(&url)
-                .send()
+            // Enforce consent & durable pre-send audit before making any outbound manifest fetch!
+            let audit_id = {
+                let mut node = state.node.write().await;
+                if !node.federation_policy.allow_peer_discovery {
+                    let reason = format!(
+                        "Outbound peer manifest fetch blocked: federation mode is '{}' (allow_peer_discovery=false). Grant consent via POST /v1/federation/consent or supply an offline manifest.",
+                        node.federation_policy.mode.as_str()
+                    );
+                    let _ = node.record_egress(EgressAuditEntry {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        timestamp: now_unix_secs(),
+                        direction: "outbound".into(),
+                        kind: "peer_discovery".into(),
+                        target_peer: req.endpoint.clone(),
+                        endpoint: url.clone(),
+                        bytes_sent: 0,
+                        fields_sent: Vec::new(),
+                        payload_preview: format!("blocked manifest GET {}", req.endpoint),
+                        metadata_stripped: true,
+                        allowed: false,
+                        outcome: "blocked".into(),
+                        http_status: None,
+                        reason: Some(reason.clone()),
+                    });
+                    return Err((StatusCode::FORBIDDEN, reason));
+                }
+                node.record_egress(EgressAuditEntry {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    timestamp: now_unix_secs(),
+                    direction: "outbound".into(),
+                    kind: "peer_discovery".into(),
+                    target_peer: req.endpoint.clone(),
+                    endpoint: url.clone(),
+                    bytes_sent: url.len(),
+                    fields_sent: vec!["http_get_manifest".into()],
+                    payload_preview: format!("GET {url}"),
+                    metadata_stripped: true,
+                    allowed: true,
+                    outcome: "pending".into(),
+                    http_status: None,
+                    reason: None,
+                })
+                .map_err(|e| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("refusing outbound peer discovery: durable egress audit failed ({e})"),
+                    )
+                })?
+            };
+            state.flush_events().await;
+            let resp = match state.http.get(&url).send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    let _ = state
+                        .node
+                        .write()
+                        .await
+                        .update_egress_outcome(&audit_id, "network_error", None);
+                    return Err((StatusCode::BAD_GATEWAY, e.to_string()));
+                }
+            };
+            let code = resp.status().as_u16();
+            let outcome = if resp.status().is_success() {
+                "sent"
+            } else {
+                "http_error"
+            };
+            let _ = state
+                .node
+                .write()
                 .await
-                .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?
-                .json::<CoarseRoutingManifest>()
+                .update_egress_outcome(&audit_id, outcome, Some(code));
+            resp.json::<CoarseRoutingManifest>()
                 .await
                 .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?
         }
@@ -1006,32 +1110,51 @@ async fn run_fl_round(State(state): State<AppState>) -> Json<FlRoundResult> {
     let fl_req_bytes = serde_json::to_vec(&fl_req).map(|v| v.len()).unwrap_or(0);
     if allow_fl {
         for (pid, ep) in &peer_eps {
-            if let Ok(resp) = signed_post_json(&state, ep, "/v1/federation/fl-update", &fl_req).await {
-                if resp.status().is_success() {
-                    if let Ok(pkt) = resp.json::<PolicyUpdatePacket>().await {
-                        updates.push(pkt);
+            let audit_id = {
+                let mut node = state.node.write().await;
+                node.record_egress(EgressAuditEntry {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    timestamp: now_unix_secs(),
+                    direction: "outbound".into(),
+                    kind: "fl_update".into(),
+                    target_peer: pid.clone(),
+                    endpoint: format!("{}/v1/federation/fl-update", ep.trim_end_matches('/')),
+                    bytes_sent: fl_req_bytes,
+                    fields_sent: vec!["clip_norm".into(), "dp_sigma".into(), "round".into()],
+                    payload_preview: format!("FL round #{next_round} DP gradient request"),
+                    metadata_stripped: true,
+                    allowed: true,
+                    outcome: "pending".into(),
+                    http_status: None,
+                    reason: None,
+                })
+            };
+            let Ok(audit_id) = audit_id else {
+                continue;
+            };
+            let (outcome, status) = match signed_post_json(&state, ep, "/v1/federation/fl-update", &fl_req).await {
+                Ok(resp) => {
+                    let code = resp.status().as_u16();
+                    if resp.status().is_success() {
+                        if let Ok(pkt) = resp.json::<PolicyUpdatePacket>().await {
+                            updates.push(pkt);
+                        }
+                        ("sent", Some(code))
+                    } else {
+                        ("http_error", Some(code))
                     }
                 }
-            }
-            let mut node = state.node.write().await;
-            node.record_egress(EgressAuditEntry {
-                id: uuid::Uuid::new_v4().to_string(),
-                timestamp: now_unix_secs(),
-                direction: "outbound".into(),
-                kind: "fl_update".into(),
-                target_peer: pid.clone(),
-                endpoint: format!("{}/v1/federation/fl-update", ep.trim_end_matches('/')),
-                bytes_sent: fl_req_bytes,
-                fields_sent: vec!["round".into(), "clip_norm".into(), "dp_sigma".into()],
-                payload_preview: format!("FL round #{next_round} DP gradient request"),
-                metadata_stripped: true,
-                allowed: true,
-                reason: None,
-            });
+                Err(_) => ("network_error", None),
+            };
+            let _ = state
+                .node
+                .write()
+                .await
+                .update_egress_outcome(&audit_id, outcome, status);
         }
     } else if !peer_eps.is_empty() {
         let mut node = state.node.write().await;
-        node.record_egress(EgressAuditEntry {
+        let _ = node.record_egress(EgressAuditEntry {
             id: uuid::Uuid::new_v4().to_string(),
             timestamp: now_unix_secs(),
             direction: "outbound".into(),
@@ -1040,9 +1163,11 @@ async fn run_fl_round(State(state): State<AppState>) -> Json<FlRoundResult> {
             endpoint: "/v1/federation/fl-update".into(),
             bytes_sent: 0,
             fields_sent: Vec::new(),
-            payload_preview: format!("FL round #{next_round} blocked (local_only mode)"),
+            payload_preview: format!("FL round #{next_round} blocked (allow_fl_updates=false)"),
             metadata_stripped: true,
             allowed: false,
+            outcome: "blocked".into(),
+            http_status: None,
             reason: Some("Federation policy disallows outbound FL updates".into()),
         });
     }
@@ -1071,22 +1196,39 @@ async fn run_fl_round(State(state): State<AppState>) -> Json<FlRoundResult> {
         });
         let apply_bytes = serde_json::to_vec(&apply_payload).map(|v| v.len()).unwrap_or(0);
         for (pid, ep) in &peer_eps {
-            let _ = signed_post_json(&state, ep, "/v1/federation/apply-policy", &apply_payload).await;
-            let mut node = state.node.write().await;
-            node.record_egress(EgressAuditEntry {
-                id: uuid::Uuid::new_v4().to_string(),
-                timestamp: now_unix_secs(),
-                direction: "outbound".into(),
-                kind: "fl_policy_broadcast".into(),
-                target_peer: pid.clone(),
-                endpoint: format!("{}/v1/federation/apply-policy", ep.trim_end_matches('/')),
-                bytes_sent: apply_bytes,
-                fields_sent: vec!["round".into(), "theta_fed".into(), "blend".into()],
-                payload_preview: format!("FL round #{} global policy weights ({FEATURE_DIM} floats)", res.round),
-                metadata_stripped: true,
-                allowed: true,
-                reason: None,
-            });
+            let audit_id = {
+                let mut node = state.node.write().await;
+                node.record_egress(EgressAuditEntry {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    timestamp: now_unix_secs(),
+                    direction: "outbound".into(),
+                    kind: "fl_policy_broadcast".into(),
+                    target_peer: pid.clone(),
+                    endpoint: format!("{}/v1/federation/apply-policy", ep.trim_end_matches('/')),
+                    bytes_sent: apply_bytes,
+                    fields_sent: vec!["blend".into(), "round".into(), "theta_fed".into()],
+                    payload_preview: format!("FL round #{} global policy weights ({FEATURE_DIM} floats)", res.round),
+                    metadata_stripped: true,
+                    allowed: true,
+                    outcome: "pending".into(),
+                    http_status: None,
+                    reason: None,
+                })
+            };
+            let Ok(audit_id) = audit_id else {
+                continue;
+            };
+            let (outcome, status) =
+                match signed_post_json(&state, ep, "/v1/federation/apply-policy", &apply_payload).await {
+                    Ok(r) if r.status().is_success() => ("sent", Some(r.status().as_u16())),
+                    Ok(r) => ("http_error", Some(r.status().as_u16())),
+                    Err(_) => ("network_error", None),
+                };
+            let _ = state
+                .node
+                .write()
+                .await
+                .update_egress_outcome(&audit_id, outcome, status);
         }
         state.flush_events().await;
     }
@@ -1186,17 +1328,98 @@ async fn create_and_verify_vaccine(
     };
 
     // Request real Ed25519 co-signatures from registered sovereign peers when requested or quorum > 1
+    // Strictly gated on allow_gossip + fail-closed durable pre-send egress audit.
     if (req.request_peer_quorum || pkg.quorum_required > 1) && !pkg.has_quorum() {
-        let eps: Vec<String> = state.peer_endpoints.read().await.values().cloned().collect();
-        for ep in eps {
-            if pkg.has_quorum() {
-                break;
+        let allow_gossip = state.node.read().await.federation_policy.allow_gossip;
+        let peers: Vec<(String, String)> = state
+            .peer_endpoints
+            .read()
+            .await
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        if !allow_gossip {
+            if !peers.is_empty() {
+                let mut node = state.node.write().await;
+                let _ = node.record_egress(EgressAuditEntry {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    timestamp: now_unix_secs(),
+                    direction: "outbound".into(),
+                    kind: "immune_attestation".into(),
+                    target_peer: "all_peers".into(),
+                    endpoint: "/v1/immune/vaccines/attest".into(),
+                    bytes_sent: 0,
+                    fields_sent: Vec::new(),
+                    payload_preview: format!(
+                        "blocked peer vaccine attestation {} (allow_gossip=false)",
+                        pkg.vaccine_id
+                    ),
+                    metadata_stripped: true,
+                    allowed: false,
+                    outcome: "blocked".into(),
+                    http_status: None,
+                    reason: Some("Federation policy disallows outbound gossip/attestation".into()),
+                });
             }
-            if let Ok(resp) = signed_post_json(&state, &ep, "/v1/immune/vaccines/attest", &pkg).await {
-                if resp.status().is_success() {
-                    if let Ok(att) = resp.json::<VaccineAttestation>().await {
-                        let _ = pkg.attach_verified_attestation(att);
-                    }
+        } else {
+            let pkg_bytes = serde_json::to_vec(&pkg).map(|v| v.len()).unwrap_or(0);
+            for (pid, ep) in peers {
+                if pkg.has_quorum() {
+                    break;
+                }
+                let endpoint = format!("{}/v1/immune/vaccines/attest", ep.trim_end_matches('/'));
+                let audit_id = {
+                    let mut node = state.node.write().await;
+                    node.record_egress(EgressAuditEntry {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        timestamp: now_unix_secs(),
+                        direction: "outbound".into(),
+                        kind: "immune_attestation".into(),
+                        target_peer: pid.clone(),
+                        endpoint,
+                        bytes_sent: pkg_bytes,
+                        fields_sent: vec![
+                            "attestations".into(),
+                            "origin_node".into(),
+                            "pattern_regex".into(),
+                            "quorum_required".into(),
+                            "signature_hex".into(),
+                            "summary".into(),
+                            "threat_category".into(),
+                            "title".into(),
+                            "tlp".into(),
+                            "vaccine_id".into(),
+                        ],
+                        payload_preview: format!("vaccine attestation request {}", pkg.vaccine_id),
+                        metadata_stripped: true,
+                        allowed: true,
+                        outcome: "pending".into(),
+                        http_status: None,
+                        reason: None,
+                    })
+                };
+                let Ok(audit_id) = audit_id else {
+                    continue;
+                };
+                let (outcome, status, att_opt) =
+                    match signed_post_json(&state, &ep, "/v1/immune/vaccines/attest", &pkg).await {
+                        Ok(resp) => {
+                            let code = resp.status().as_u16();
+                            if resp.status().is_success() {
+                                ("sent", Some(code), resp.json::<VaccineAttestation>().await.ok())
+                            } else {
+                                ("http_error", Some(code), None)
+                            }
+                        }
+                        Err(_) => ("network_error", None, None),
+                    };
+                let _ = state
+                    .node
+                    .write()
+                    .await
+                    .update_egress_outcome(&audit_id, outcome, status);
+                if let Some(att) = att_opt {
+                    let _ = pkg.attach_verified_attestation(att);
                 }
             }
         }
@@ -1324,14 +1547,8 @@ async fn push_taxii(
         builder = builder.basic_auth(user, req.password.as_deref());
     }
 
-    let resp = builder
-        .send()
-        .await
-        .map_err(|e| (StatusCode::BAD_GATEWAY, format!("TAXII push failed: {e}")))?;
-    let status_code = resp.status().as_u16();
-    let body = resp.text().await.unwrap_or_default();
     let env_bytes = serde_json::to_vec(&envelope).map(|v| v.len()).unwrap_or(0);
-    {
+    let audit_id = {
         let mut node = state.node.write().await;
         node.record_egress(EgressAuditEntry {
             id: uuid::Uuid::new_v4().to_string(),
@@ -1341,13 +1558,45 @@ async fn push_taxii(
             target_peer: "taxii-2.1".into(),
             endpoint: req.collection_objects_url.clone(),
             bytes_sent: env_bytes,
-            fields_sent: vec!["stix_2.1_bundle".into(), "tlp_marking".into()],
-            payload_preview: format!("TAXII 2.1 push for vaccine {id} (HTTP {status_code})"),
+            fields_sent: vec!["objects".into(), "stix_2.1_bundle".into(), "tlp_marking".into()],
+            payload_preview: format!("TAXII 2.1 push for vaccine {id}"),
             metadata_stripped: true,
             allowed: true,
+            outcome: "pending".into(),
+            http_status: None,
             reason: None,
-        });
-    }
+        })
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("refusing TAXII push: durable egress audit failed ({e})"),
+            )
+        })?
+    };
+
+    let resp = match builder.send().await {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = state
+                .node
+                .write()
+                .await
+                .update_egress_outcome(&audit_id, "network_error", None);
+            return Err((StatusCode::BAD_GATEWAY, format!("TAXII push failed: {e}")));
+        }
+    };
+    let status_code = resp.status().as_u16();
+    let outcome = if (200..300).contains(&status_code) {
+        "sent"
+    } else {
+        "http_error"
+    };
+    let _ = state
+        .node
+        .write()
+        .await
+        .update_egress_outcome(&audit_id, outcome, Some(status_code));
+    let body = resp.text().await.unwrap_or_default();
     state.flush_events().await;
     Ok(Json(serde_json::json!({
         "pushed": (200..300).contains(&status_code),
@@ -1371,7 +1620,34 @@ async fn push_misp(
     };
 
     let target_url = format!("{}/events/add", req.misp_base_url.trim_end_matches('/'));
-    let resp = state
+    let ev_bytes = serde_json::to_vec(&event).map(|v| v.len()).unwrap_or(0);
+    let audit_id = {
+        let mut node = state.node.write().await;
+        node.record_egress(EgressAuditEntry {
+            id: uuid::Uuid::new_v4().to_string(),
+            timestamp: now_unix_secs(),
+            direction: "outbound".into(),
+            kind: "misp_push".into(),
+            target_peer: "misp".into(),
+            endpoint: target_url.clone(),
+            bytes_sent: ev_bytes,
+            fields_sent: vec!["Event".into(), "misp_event".into(), "tlp_marking".into()],
+            payload_preview: format!("MISP event push for vaccine {id}"),
+            metadata_stripped: true,
+            allowed: true,
+            outcome: "pending".into(),
+            http_status: None,
+            reason: None,
+        })
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("refusing MISP push: durable egress audit failed ({e})"),
+            )
+        })?
+    };
+
+    let resp = match state
         .http
         .post(&target_url)
         .header("Accept", "application/json")
@@ -1380,27 +1656,29 @@ async fn push_misp(
         .json(&event)
         .send()
         .await
-        .map_err(|e| (StatusCode::BAD_GATEWAY, format!("MISP push failed: {e}")))?;
-    let status_code = resp.status().as_u16();
-    let body = resp.text().await.unwrap_or_default();
-    let ev_bytes = serde_json::to_vec(&event).map(|v| v.len()).unwrap_or(0);
     {
-        let mut node = state.node.write().await;
-        node.record_egress(EgressAuditEntry {
-            id: uuid::Uuid::new_v4().to_string(),
-            timestamp: now_unix_secs(),
-            direction: "outbound".into(),
-            kind: "misp_push".into(),
-            target_peer: "misp".into(),
-            endpoint: target_url,
-            bytes_sent: ev_bytes,
-            fields_sent: vec!["misp_event".into(), "tlp_marking".into()],
-            payload_preview: format!("MISP event push for vaccine {id} (HTTP {status_code})"),
-            metadata_stripped: true,
-            allowed: true,
-            reason: None,
-        });
-    }
+        Ok(r) => r,
+        Err(e) => {
+            let _ = state
+                .node
+                .write()
+                .await
+                .update_egress_outcome(&audit_id, "network_error", None);
+            return Err((StatusCode::BAD_GATEWAY, format!("MISP push failed: {e}")));
+        }
+    };
+    let status_code = resp.status().as_u16();
+    let outcome = if (200..300).contains(&status_code) {
+        "sent"
+    } else {
+        "http_error"
+    };
+    let _ = state
+        .node
+        .write()
+        .await
+        .update_egress_outcome(&audit_id, outcome, Some(status_code));
+    let body = resp.text().await.unwrap_or_default();
     state.flush_events().await;
     Ok(Json(serde_json::json!({
         "pushed": (200..300).contains(&status_code),
@@ -1504,6 +1782,8 @@ async fn list_admin_backups(
 #[derive(Deserialize)]
 struct VerifyBackupReq {
     snapshot_name: String,
+    #[serde(default)]
+    expected_pubkey_hex: Option<String>,
 }
 
 async fn verify_admin_backup(
@@ -1538,7 +1818,12 @@ async fn verify_admin_backup(
             "snapshot path escapes configured --backup-dir".to_string(),
         ));
     }
-    let report = verify_backup(&candidate)
+    // Anchor verification to this node's own Ed25519 identity unless operator supplies another explicit key
+    let expected_pk = match req.expected_pubkey_hex {
+        Some(pk) if !pk.trim().is_empty() => pk,
+        _ => state.node.read().await.signer.public_key_hex().to_string(),
+    };
+    let report = verify_backup_anchored(&candidate, Some(&expected_pk))
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     Ok(Json(report))
 }
@@ -1594,14 +1879,89 @@ async fn revoke_vaccine(
         node.revoke_vaccine(&id, req.reason)
             .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
     };
-    // Broadcast signed revocation to known peers asynchronously
-    let eps: Vec<String> = state.peer_endpoints.read().await.values().cloned().collect();
-    for ep in eps {
-        let st_clone = state.clone();
-        let rev_clone = rev.clone();
-        tokio::spawn(async move {
-            let _ = signed_post_json(&st_clone, &ep, "/v1/immune/revocations", &rev_clone).await;
-        });
+    // Broadcast signed revocation to known peers only when allow_gossip is enabled,
+    // with fail-closed durable pre-send egress audit before spawning any outbound HTTP POST.
+    let allow_gossip = state.node.read().await.federation_policy.allow_gossip;
+    let peers: Vec<(String, String)> = state
+        .peer_endpoints
+        .read()
+        .await
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    if !allow_gossip {
+        if !peers.is_empty() {
+            let mut node = state.node.write().await;
+            let _ = node.record_egress(EgressAuditEntry {
+                id: uuid::Uuid::new_v4().to_string(),
+                timestamp: now_unix_secs(),
+                direction: "outbound".into(),
+                kind: "immune_revocation_broadcast".into(),
+                target_peer: "all_peers".into(),
+                endpoint: "/v1/immune/revocations".into(),
+                bytes_sent: 0,
+                fields_sent: Vec::new(),
+                payload_preview: format!(
+                    "blocked revocation broadcast {} (allow_gossip=false)",
+                    rev.vaccine_id
+                ),
+                metadata_stripped: true,
+                allowed: false,
+                outcome: "blocked".into(),
+                http_status: None,
+                reason: Some("Federation policy disallows outbound gossip broadcasts".into()),
+            });
+        }
+    } else {
+        let rev_bytes = serde_json::to_vec(&rev).map(|v| v.len()).unwrap_or(0);
+        for (pid, ep) in peers {
+            let endpoint = format!("{}/v1/immune/revocations", ep.trim_end_matches('/'));
+            let audit_id = {
+                let mut node = state.node.write().await;
+                node.record_egress(EgressAuditEntry {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    timestamp: now_unix_secs(),
+                    direction: "outbound".into(),
+                    kind: "immune_revocation_broadcast".into(),
+                    target_peer: pid.clone(),
+                    endpoint,
+                    bytes_sent: rev_bytes,
+                    fields_sent: vec![
+                        "origin_node".into(),
+                        "public_key_hex".into(),
+                        "reason".into(),
+                        "revoked_at".into(),
+                        "signature_hex".into(),
+                        "vaccine_id".into(),
+                    ],
+                    payload_preview: format!("revocation broadcast {}", rev.vaccine_id),
+                    metadata_stripped: true,
+                    allowed: true,
+                    outcome: "pending".into(),
+                    http_status: None,
+                    reason: None,
+                })
+            };
+            let Ok(audit_id) = audit_id else {
+                continue;
+            };
+            let st_clone = state.clone();
+            let rev_clone = rev.clone();
+            tokio::spawn(async move {
+                let (outcome, status) =
+                    match signed_post_json(&st_clone, &ep, "/v1/immune/revocations", &rev_clone).await
+                    {
+                        Ok(r) if r.status().is_success() => ("sent", Some(r.status().as_u16())),
+                        Ok(r) => ("http_error", Some(r.status().as_u16())),
+                        Err(_) => ("network_error", None),
+                    };
+                let _ = st_clone
+                    .node
+                    .write()
+                    .await
+                    .update_egress_outcome(&audit_id, outcome, status);
+            });
+        }
     }
     Ok(Json(serde_json::json!({
         "revoked": true,
@@ -1877,7 +2237,37 @@ mod tests {
         assert_eq!(send_signed().await.unwrap().status(), StatusCode::OK);
         assert_eq!(send_signed().await.unwrap().status(), StatusCode::UNAUTHORIZED);
 
-        // 4. Real 2-node cryptographic Ed25519 quorum vaccine co-signing!
+        // 4a. Without gossip consent, 2-node peer vaccine attestation is blocked (cannot reach quorum 2)
+        let r_blocked_vac = client
+            .post(format!("{b1}/v1/immune/vaccines"))
+            .bearer_auth("top-secret-operator-tok")
+            .json(&serde_json::json!({
+                "title": "Blocked Quorum Rule",
+                "summary": "Should not co-sign while local_only",
+                "threat_category": "prompt-injection",
+                "pattern_regex": "BLOCKED_TRAP_[0-9]+",
+                "tlp": "TLP_CLEAR",
+                "quorum_required": 2,
+                "request_peer_quorum": true,
+                "malicious_samples": ["BLOCKED_TRAP_99"],
+                "apply_if_passed": true,
+                "human_approved_for_public_export": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_blocked_vac.status(), StatusCode::FORBIDDEN);
+
+        // 4b. Explicitly grant mesh consent, then real 2-node cryptographic Ed25519 quorum vaccine co-signing succeeds!
+        let consent_ok = client
+            .post(format!("{b1}/v1/federation/consent"))
+            .bearer_auth("top-secret-operator-tok")
+            .json(&serde_json::json!({ "mode": "mesh_enabled", "updated_by": "quorum-test" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(consent_ok.status(), StatusCode::OK);
+
         let vac: serde_json::Value = client
             .post(format!("{b1}/v1/immune/vaccines"))
             .bearer_auth("top-secret-operator-tok")
@@ -2018,7 +2408,19 @@ mod tests {
         let client = reqwest::Client::new();
         let base = format!("http://{addr}");
 
-        // 1. Default consent is local_only; requesting include_peers=true is blocked & audited
+        // 0. Health check reports hived service identity & matching crate version
+        let health: serde_json::Value = client
+            .get(format!("{base}/health"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(health["service"], "hived");
+        assert_eq!(health["version"], env!("CARGO_PKG_VERSION"));
+
+        // 1. Default consent is local_only; requesting include_peers=true AND remote peer discovery are blocked & audited
         let consent: serde_json::Value = client
             .get(format!("{base}/v1/federation/consent"))
             .send()
@@ -2029,7 +2431,18 @@ mod tests {
             .unwrap();
         assert_eq!(consent["mode"], "local_only");
         assert_eq!(consent["allow_peer_recall"], false);
+        assert_eq!(consent["allow_fl_updates"], false);
+        assert_eq!(consent["allow_gossip"], false);
+        assert_eq!(consent["allow_peer_discovery"], false);
         assert_eq!(consent["strip_query_metadata"], true);
+
+        let blocked_disc = client
+            .post(format!("{base}/v1/federation/peers"))
+            .json(&serde_json::json!({ "endpoint": "http://127.0.0.1:7799" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(blocked_disc.status(), StatusCode::FORBIDDEN);
 
         client
             .post(format!("{base}/v1/ingest"))
@@ -2064,10 +2477,12 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert_eq!(egress["blocked_count"], 1);
+        assert_eq!(egress["blocked_count"], 2);
         assert_eq!(egress["total_bytes_sent"], 0);
+        assert_eq!(egress["lifetime"]["blocked_events"], 2);
+        assert_eq!(egress["lifetime"]["total_bytes_sent"], 0);
 
-        // 2. Grant explicit_opt_in consent via API
+        // 2. Grant explicit_opt_in consent via API — FL & gossip MUST stay disabled!
         let updated: serde_json::Value = client
             .post(format!("{base}/v1/federation/consent"))
             .json(&serde_json::json!({
@@ -2082,9 +2497,42 @@ mod tests {
             .unwrap();
         assert_eq!(updated["mode"], "explicit_opt_in");
         assert_eq!(updated["allow_peer_recall"], true);
+        assert_eq!(updated["allow_fl_updates"], false);
         assert_eq!(updated["allow_gossip"], false);
+        assert_eq!(updated["allow_peer_discovery"], true);
 
-        // 3. Create & verify online SQLite backup via API
+        // 2b. Revoking consent immediately re-blocks peer recall
+        let revoked: serde_json::Value = client
+            .post(format!("{base}/v1/federation/consent"))
+            .json(&serde_json::json!({
+                "mode": "local_only",
+                "updated_by": "api-test-revoke"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(revoked["mode"], "local_only");
+        assert_eq!(revoked["allow_peer_recall"], false);
+
+        let reblocked: serde_json::Value = client
+            .post(format!("{base}/v1/recall"))
+            .json(&serde_json::json!({
+                "query_text": "production failover snapshot",
+                "include_peers": true
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(reblocked["peers_queried"], 0);
+        assert!(reblocked["federation_blocked_reason"].as_str().is_some());
+
+        // 3. Create & verify online SQLite backup via API (with anchored identity!)
         let bkp: serde_json::Value = client
             .post(format!("{base}/v1/admin/backup"))
             .json(&serde_json::json!({ "include_key": true }))
@@ -2095,6 +2543,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(bkp["verification"]["passed"], true);
+        assert_eq!(bkp["verification"]["signer_identity_anchored"], true);
+        assert_eq!(bkp["verification"]["undeclared_artifacts_clean"], true);
         assert_eq!(bkp["verification"]["recall_probe_ok"], true);
         let snap_name = bkp["snapshot_name"].as_str().unwrap();
 
@@ -2119,6 +2569,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rev["passed"], true);
+        assert_eq!(rev["signer_identity_anchored"], true);
 
         let trav = client
             .post(format!("{base}/v1/admin/backup/verify"))
