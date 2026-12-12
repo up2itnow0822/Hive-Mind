@@ -1,0 +1,203 @@
+import {
+  CreateVaccineInput,
+  FeedbackInput,
+  ForageAdmissionReport,
+  ForageAdmissionReportSchema,
+  ForageCandidate,
+  HardSwitchRequest,
+  IngestRequest,
+  IngestRequestSchema,
+  MemoryKind,
+  NodeStatus,
+  NodeStatusSchema,
+  RecallCoalition,
+  RecallCoalitionSchema,
+  SlaBudget,
+} from "./types.js";
+
+export class HiveClient {
+  public readonly baseUrl: string;
+
+  constructor(baseUrl = "http://127.0.0.1:7701") {
+    this.baseUrl = baseUrl.replace(/\/+$/, "");
+  }
+
+  private async requestJson<T>(path: string, init?: RequestInit): Promise<T> {
+    const resp = await fetch(`${this.baseUrl}${path}`, {
+      ...init,
+      headers: {
+        "content-type": "application/json",
+        ...(init?.headers ?? {}),
+      },
+    });
+    if (!resp.ok) {
+      const body = await resp.text();
+      throw new Error(`hived ${init?.method ?? "GET"} ${path} failed (${resp.status}): ${body}`);
+    }
+    return (await resp.json()) as T;
+  }
+
+  async health(): Promise<{ ok: boolean; service: string }> {
+    return this.requestJson("/health");
+  }
+
+  async status(): Promise<NodeStatus> {
+    const raw = await this.requestJson<unknown>("/v1/status");
+    return NodeStatusSchema.parse(raw);
+  }
+
+  async listEngrams(): Promise<Array<Record<string, unknown>>> {
+    return this.requestJson("/v1/engrams");
+  }
+
+  async ingest(input: IngestRequest): Promise<{
+    id: string;
+    tier: string;
+    privacy_tier: string;
+    q_value: number;
+    edge_count: number;
+  }> {
+    const parsed = IngestRequestSchema.parse(input);
+    return this.requestJson("/v1/ingest", {
+      method: "POST",
+      body: JSON.stringify(parsed),
+    });
+  }
+
+  async link(
+    fromId: string,
+    toId: string,
+    edgeType: "associates" | "causes" | "refines" | "contradicts" | "co_useful" | "derived_from" | "shortcut",
+    weight = 0.8
+  ): Promise<{ linked: boolean }> {
+    return this.requestJson("/v1/link", {
+      method: "POST",
+      body: JSON.stringify({
+        from_id: fromId,
+        to_id: toId,
+        edge_type: edgeType,
+        weight,
+      }),
+    });
+  }
+
+  async recall(opts: {
+    queryText: string;
+    sessionId?: string;
+    tags?: string[];
+    desiredKind?: MemoryKind;
+    sla?: SlaBudget;
+    topK?: number;
+    includePeers?: boolean;
+  }): Promise<RecallCoalition> {
+    const payload = {
+      query_id: crypto.randomUUID(),
+      query_text: opts.queryText,
+      desired_kind: opts.desiredKind ?? null,
+      tags: opts.tags ?? [],
+      session_id: opts.sessionId ?? "default-session",
+      caller_zone: "local",
+      sla: opts.sla ?? "standard",
+      top_k: opts.topK ?? 8,
+      include_peers: opts.includePeers ?? true,
+    };
+    const raw = await this.requestJson<unknown>("/v1/recall", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    return RecallCoalitionSchema.parse(raw);
+  }
+
+  async feedback(ev: FeedbackInput): Promise<{ applied: boolean; tier_transition: unknown }> {
+    return this.requestJson("/v1/feedback", {
+      method: "POST",
+      body: JSON.stringify({
+        query_id: ev.query_id,
+        engram_id: ev.engram_id,
+        origin_node: ev.origin_node,
+        reward: ev.reward,
+        session_id: ev.session_id,
+        co_recalled_ids: ev.co_recalled_ids ?? [],
+        features: ev.features ?? null,
+        bid_score: ev.bid_score ?? null,
+      }),
+    });
+  }
+
+  async hardSwitchTier(
+    engramId: string,
+    req: HardSwitchRequest
+  ): Promise<{ transition: { from: string; to: string; hard_switch: boolean; reason: string } }> {
+    return this.requestJson(`/v1/engrams/${encodeURIComponent(engramId)}/hard-switch`, {
+      method: "POST",
+      body: JSON.stringify(req),
+    });
+  }
+
+  async runSleep(): Promise<Record<string, unknown>> {
+    return this.requestJson("/v1/sleep", { method: "POST" });
+  }
+
+  async admitForageBatch(candidates: ForageCandidate[]): Promise<ForageAdmissionReport> {
+    const raw = await this.requestJson<unknown>("/v1/forage/admit", {
+      method: "POST",
+      body: JSON.stringify({ candidates }),
+    });
+    return ForageAdmissionReportSchema.parse(raw);
+  }
+
+  async registerPeer(endpoint: string): Promise<Record<string, unknown>> {
+    return this.requestJson("/v1/federation/peers", {
+      method: "POST",
+      body: JSON.stringify({ endpoint }),
+    });
+  }
+
+  async runFlRound(): Promise<{
+    round: number;
+    participants: number;
+    accepted_nodes: string[];
+    rejected_outliers: string[];
+    new_theta: number[];
+  }> {
+    return this.requestJson("/v1/federation/fl-round", { method: "POST" });
+  }
+
+  async listAntibodies(): Promise<Array<Record<string, unknown>>> {
+    return this.requestJson("/v1/immune/antibodies");
+  }
+
+  async createVaccine(input: CreateVaccineInput): Promise<{
+    vaccine: { vaccine_id: string; [key: string]: unknown };
+    dry_run: { passed: boolean; benign_false_positives: number; reason: string };
+    rules_added: number;
+  }> {
+    return this.requestJson("/v1/immune/vaccines", {
+      method: "POST",
+      body: JSON.stringify(input),
+    });
+  }
+
+  async exportStix(vaccineId: string): Promise<Record<string, unknown>> {
+    return this.requestJson(`/v1/immune/vaccines/${encodeURIComponent(vaccineId)}/stix`);
+  }
+
+  async exportOsv(vaccineId: string): Promise<Record<string, unknown>> {
+    return this.requestJson(`/v1/immune/vaccines/${encodeURIComponent(vaccineId)}/osv`);
+  }
+
+  async importMemoryMd(markdown: string): Promise<{ imported: number }> {
+    return this.requestJson("/v1/bridge/import-memory-md", {
+      method: "POST",
+      body: JSON.stringify({ markdown }),
+    });
+  }
+
+  async exportMemoryMd(): Promise<string> {
+    const resp = await fetch(`${this.baseUrl}/v1/bridge/export-memory-md`);
+    if (!resp.ok) {
+      throw new Error(`export-memory-md failed (${resp.status})`);
+    }
+    return await resp.text();
+  }
+}

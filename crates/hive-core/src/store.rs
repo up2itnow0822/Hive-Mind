@@ -1,0 +1,379 @@
+use std::path::Path;
+use std::sync::Mutex;
+
+use rusqlite::{params, Connection, OptionalExtension};
+
+use crate::engram::EngramActor;
+use crate::security::DefensiveAntibody;
+use crate::types::{HiveError, HiveResult, MemoryKind, MemoryTier, PrivacyTier, FEATURE_DIM};
+use crate::vaccine::VaccinePackage;
+
+/// Persistent SQLite storage (WAL mode) backing a sovereign `HiveNode`'s hot RAM arena.
+pub struct HiveStore {
+    conn: Mutex<Connection>,
+}
+
+impl HiveStore {
+    pub fn open(path: impl AsRef<Path>) -> HiveResult<Self> {
+        let conn = Connection::open(path).map_err(|e| HiveError::Storage(e.to_string()))?;
+        let store = Self {
+            conn: Mutex::new(conn),
+        };
+        store.init_schema()?;
+        Ok(store)
+    }
+
+    pub fn open_in_memory() -> HiveResult<Self> {
+        let conn = Connection::open_in_memory().map_err(|e| HiveError::Storage(e.to_string()))?;
+        let store = Self {
+            conn: Mutex::new(conn),
+        };
+        store.init_schema()?;
+        Ok(store)
+    }
+
+    fn init_schema(&self) -> HiveResult<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+                 PRAGMA synchronous=NORMAL;
+                 CREATE TABLE IF NOT EXISTS engrams (
+                     id TEXT PRIMARY KEY,
+                     payload_json TEXT NOT NULL,
+                     tier TEXT NOT NULL,
+                     is_active INTEGER NOT NULL DEFAULT 1,
+                     updated_at INTEGER NOT NULL
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_engrams_tier_active ON engrams(tier, is_active);
+
+                 CREATE TABLE IF NOT EXISTS fl_state (
+                     id INTEGER PRIMARY KEY CHECK (id = 1),
+                     round INTEGER NOT NULL,
+                     theta_json TEXT NOT NULL
+                 );
+
+                 CREATE TABLE IF NOT EXISTS antibodies (
+                     id TEXT PRIMARY KEY,
+                     payload_json TEXT NOT NULL
+                 );
+
+                 CREATE TABLE IF NOT EXISTS vaccines (
+                     id TEXT PRIMARY KEY,
+                     payload_json TEXT NOT NULL
+                 );",
+        )
+        .map_err(|e| HiveError::Storage(e.to_string()))
+    }
+
+    pub fn upsert_engram(&self, actor: &EngramActor) -> HiveResult<()> {
+        let json = serde_json::to_string(actor)?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        conn.execute(
+            "INSERT INTO engrams (id, payload_json, tier, is_active, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(id) DO UPDATE SET
+                   payload_json = excluded.payload_json,
+                   tier = excluded.tier,
+                   is_active = excluded.is_active,
+                   updated_at = excluded.updated_at",
+            params![
+                actor.id,
+                json,
+                actor.tier.as_str(),
+                if actor.is_active { 1 } else { 0 },
+                actor.last_activated_at
+            ],
+        )
+        .map_err(|e| HiveError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn load_all_engrams(&self) -> HiveResult<Vec<EngramActor>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        let mut stmt = conn
+            .prepare("SELECT payload_json FROM engrams")
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for r in rows {
+            let s = r.map_err(|e| HiveError::Storage(e.to_string()))?;
+            let actor: EngramActor = serde_json::from_str(&s)?;
+            out.push(actor);
+        }
+        Ok(out)
+    }
+
+    pub fn save_fl_state(&self, round: u64, theta: &[f32; FEATURE_DIM]) -> HiveResult<()> {
+        let json = serde_json::to_string(theta)?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        conn.execute(
+            "INSERT INTO fl_state (id, round, theta_json) VALUES (1, ?1, ?2)
+                 ON CONFLICT(id) DO UPDATE SET round = excluded.round, theta_json = excluded.theta_json",
+            params![round as i64, json],
+        )
+        .map_err(|e| HiveError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn load_fl_state(&self) -> HiveResult<Option<(u64, [f32; FEATURE_DIM])>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        let row: Option<(i64, String)> = conn
+            .query_row(
+                "SELECT round, theta_json FROM fl_state WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        match row {
+            Some((round, json)) => {
+                let theta: [f32; FEATURE_DIM] = serde_json::from_str(&json)?;
+                Ok(Some((round.max(0) as u64, theta)))
+            }
+            None => Ok(None),
+        }
+    }
+
+    pub fn save_antibody(&self, ab: &DefensiveAntibody) -> HiveResult<()> {
+        let json = serde_json::to_string(ab)?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        conn.execute(
+            "INSERT INTO antibodies (id, payload_json) VALUES (?1, ?2)
+                 ON CONFLICT(id) DO UPDATE SET payload_json = excluded.payload_json",
+            params![ab.antibody_id, json],
+        )
+        .map_err(|e| HiveError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn save_vaccine(&self, pkg: &VaccinePackage) -> HiveResult<()> {
+        let json = serde_json::to_string(pkg)?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        conn.execute(
+            "INSERT INTO vaccines (id, payload_json) VALUES (?1, ?2)
+                 ON CONFLICT(id) DO UPDATE SET payload_json = excluded.payload_json",
+            params![pkg.vaccine_id, json],
+        )
+        .map_err(|e| HiveError::Storage(e.to_string()))?;
+        Ok(())
+    }
+}
+
+/// Non-destructive entry extracted from an existing `memory-system` SQLite `memory_entries` DB
+/// or `MEMORY.md` file.
+#[derive(Debug, Clone)]
+pub struct ImportedMemoryEntry {
+    pub content: String,
+    pub kind: MemoryKind,
+    pub tier: MemoryTier,
+    pub privacy_tier: PrivacyTier,
+    pub importance: u8,
+    pub is_active: bool,
+    pub tags: Vec<String>,
+}
+
+/// Reads entries from a `memory-system` SQLite database (`data/memory.db`, `memory_entries` table).
+pub fn read_memory_system_db(path: impl AsRef<Path>) -> HiveResult<Vec<ImportedMemoryEntry>> {
+    let conn = Connection::open(path).map_err(|e| HiveError::Storage(e.to_string()))?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT content, COALESCE(entry_type, 'fact'), COALESCE(importance, 5), COALESCE(is_active, 1)
+             FROM memory_entries",
+        )
+        .map_err(|e| HiveError::Storage(e.to_string()))?;
+    let rows = stmt
+        .query_map([], |row| {
+            let content: String = row.get(0)?;
+            let entry_type: String = row.get(1)?;
+            let importance: i64 = row.get(2)?;
+            let is_active: i64 = row.get(3)?;
+            Ok((content, entry_type, importance, is_active))
+        })
+        .map_err(|e| HiveError::Storage(e.to_string()))?;
+
+    let mut out = Vec::new();
+    for r in rows {
+        let (content, entry_type, imp_raw, active_raw) =
+            r.map_err(|e| HiveError::Storage(e.to_string()))?;
+        let importance = imp_raw.clamp(1, 10) as u8;
+        let is_active = active_raw != 0;
+        let tier = if !is_active {
+            MemoryTier::Archived
+        } else if importance == 10 {
+            MemoryTier::Perm
+        } else if importance >= 7 {
+            MemoryTier::Long
+        } else if importance >= 4 {
+            MemoryTier::Medium
+        } else {
+            MemoryTier::Short
+        };
+        out.push(ImportedMemoryEntry {
+            content,
+            kind: MemoryKind::from_str_lossy(&entry_type),
+            tier,
+            // Strict default: imported personal entries stay LocalOnly unless explicitly promoted
+            privacy_tier: PrivacyTier::LocalOnly,
+            importance,
+            is_active,
+            tags: vec!["imported:memory-system".into(), entry_type],
+        });
+    }
+    Ok(out)
+}
+
+/// Parses curated bullet points from a `memory-system` `MEMORY.md` file into `Perm`/`Long` entries.
+pub fn parse_memory_md(markdown: &str) -> Vec<ImportedMemoryEntry> {
+    let mut section = "fact".to_string();
+    let mut out = Vec::new();
+    for line in markdown.lines() {
+        let trimmed = line.trim();
+        if let Some(heading) = trimmed.strip_prefix("## ") {
+            section = heading.trim().to_ascii_lowercase();
+            continue;
+        }
+        if let Some(bullet) = trimmed.strip_prefix("- ") {
+            let text = bullet.trim();
+            if text.is_empty() || (text.starts_with('(') && text.ends_with(')')) {
+                continue;
+            }
+            let kind = if section.contains("preference") {
+                MemoryKind::Preference
+            } else if section.contains("learned") || section.contains("behavior") {
+                MemoryKind::Insight
+            } else if section.contains("project") {
+                MemoryKind::Task
+            } else {
+                MemoryKind::Fact
+            };
+            out.push(ImportedMemoryEntry {
+                content: text.to_string(),
+                kind,
+                tier: MemoryTier::Perm,
+                privacy_tier: PrivacyTier::LocalOnly,
+                importance: 10,
+                is_active: true,
+                tags: vec!["imported:MEMORY.md".into(), section.clone()],
+            });
+        }
+    }
+    out
+}
+
+/// Renders `Perm` and top `Long` engrams back into clean `MEMORY.md` format.
+pub fn render_memory_md(engrams: &[&EngramActor]) -> String {
+    let mut prefs = Vec::new();
+    let mut facts = Vec::new();
+    let mut learned = Vec::new();
+    let mut tasks = Vec::new();
+
+    for e in engrams {
+        if !e.is_active || e.quarantined {
+            continue;
+        }
+        if e.tier != MemoryTier::Perm && e.tier != MemoryTier::Long {
+            continue;
+        }
+        match e.kind {
+            MemoryKind::Preference => prefs.push(e.content.as_str()),
+            MemoryKind::Insight | MemoryKind::Procedural => learned.push(e.content.as_str()),
+            MemoryKind::Task => tasks.push(e.content.as_str()),
+            _ => facts.push(e.content.as_str()),
+        }
+    }
+
+    let fmt_list = |items: &[&str]| -> String {
+        if items.is_empty() {
+            "- (None yet)".to_string()
+        } else {
+            items
+                .iter()
+                .map(|s| format!("- {s}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+    };
+
+    format!(
+        "# Persistent Memory (Synced from HIVE MIND)\n\n\
+         > Curated `Perm` and `Long` engrams mirrored from sovereign HiveNode.\n\n\
+         ## User Preferences\n\n{}\n\n\
+         ## Key Facts\n\n{}\n\n\
+         ## Learned Behaviors\n\n{}\n\n\
+         ## Current Projects\n\n{}\n",
+        fmt_list(&prefs),
+        fmt_list(&facts),
+        fmt_list(&learned),
+        fmt_list(&tasks),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memory_system_db_and_markdown_bridge_work() {
+        let dir = std::env::temp_dir().join(format!("hive_bridge_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("memory.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute(
+                "CREATE TABLE memory_entries (
+                    id INTEGER PRIMARY KEY,
+                    content TEXT NOT NULL,
+                    entry_type TEXT DEFAULT 'fact',
+                    importance INTEGER DEFAULT 5,
+                    is_active INTEGER DEFAULT 1
+                )",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO memory_entries (content, entry_type, importance, is_active) VALUES
+                 ('Prefers Rust and TypeScript', 'preference', 10, 1),
+                 ('Old archived note', 'fact', 3, 0)",
+                [],
+            )
+            .unwrap();
+        }
+        let entries = read_memory_system_db(&db_path).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].tier, MemoryTier::Perm);
+        assert_eq!(entries[0].privacy_tier, PrivacyTier::LocalOnly);
+        assert_eq!(entries[1].tier, MemoryTier::Archived);
+        assert!(!entries[1].is_active);
+
+        let md = "# Persistent Memory\n## User Preferences\n- Use strict TS\n- (Add preferences here)\n## Key Facts\n- Uses SQLite WAL\n";
+        let md_entries = parse_memory_md(md);
+        assert_eq!(md_entries.len(), 2);
+        assert_eq!(md_entries[0].kind, MemoryKind::Preference);
+        assert_eq!(md_entries[1].kind, MemoryKind::Fact);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

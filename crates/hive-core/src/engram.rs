@@ -1,0 +1,478 @@
+use serde::{Deserialize, Serialize};
+
+use crate::embeddings::{cosine_f32, lexical_overlap, QuantizedVec};
+use crate::stigmergy::StigmergyField;
+use crate::tiers::{HardSwitchRequest, TierEvolutionPolicy, TierSnapshot, TierTransition};
+use crate::types::{
+    now_unix_secs, EdgeType, EngramEdge, HiveResult, MemoryKind, MemoryTier, PrivacyTier,
+    TrustZone, FEATURE_DIM,
+};
+
+/// Default federated micro-policy weights over the 12 actor features.
+/// Tuned as a sensible cold-start prior; refined continuously via MemRL + Federated Learning.
+pub fn default_federated_policy() -> [f32; FEATURE_DIM] {
+    [
+        2.40,  // 0: semantic vector cosine similarity
+        1.25,  // 1: lexical / tag overlap
+        1.65,  // 2: MemRL learned Q utility
+        0.55,  // 3: recency decay
+        1.50,  // 4: incoming spreading activation + stigmergy pheromone
+        0.70,  // 5: normalized importance
+        0.60,  // 6: provenance trust
+        -1.40, // 7: contradiction penalty
+        -0.55, // 8: redundancy penalty
+        -0.45, // 9: cross-boundary privacy friction
+        0.40,  // 10: memory kind alignment
+        -2.35, // 11: bias term
+    ]
+}
+
+#[derive(Debug, Clone)]
+pub struct ActivationMessage {
+    pub from_id: String,
+    pub target_id: String,
+    pub energy: f32,
+    pub edge_type: EdgeType,
+}
+
+#[derive(Debug, Clone)]
+pub struct QueryContext<'a> {
+    pub query_text: &'a str,
+    pub query_vec: &'a [f32],
+    pub query_qvec: &'a QuantizedVec,
+    pub desired_kind: Option<MemoryKind>,
+    pub query_tags: &'a [String],
+    pub caller_zone: &'a TrustZone,
+    pub now: i64,
+}
+
+/// Virtual Micro-Actor representing a single memory cell ("Engram").
+/// Persisted compactly on disk / arena; woken on demand to bid, spread activation,
+/// enforce its own privacy gate, evolve tiers, and learn from task rewards.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EngramActor {
+    pub id: String,
+    pub node_id: String,
+    pub kind: MemoryKind,
+    pub tier: MemoryTier,
+    pub tier_locked: bool,
+    pub privacy_tier: PrivacyTier,
+    pub content: String,
+    pub abstract_form: Option<String>,
+    pub tags: Vec<String>,
+    pub importance: u8,
+    pub embedding: Vec<f32>,
+    pub quantized: QuantizedVec,
+
+    // Learned micro-agent state
+    pub q_value: f32,
+    pub local_delta: [f32; FEATURE_DIM],
+    pub access_count: u32,
+    pub distinct_sessions: Vec<String>,
+    pub corroboration_count: u32,
+    pub provenance_trust: f32,
+    pub provenance_sig: String,
+    pub source_peer: Option<String>,
+
+    // Lifecycle & safety state
+    pub quarantined: bool,
+    pub is_active: bool,
+    pub created_at: i64,
+    pub last_activated_at: i64,
+    pub last_tier_change_at: i64,
+
+    // Outgoing associative links (bounded out-degree via synaptic pruning)
+    pub edges: Vec<EngramEdge>,
+}
+
+impl EngramActor {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        id: String,
+        node_id: String,
+        kind: MemoryKind,
+        tier: MemoryTier,
+        privacy_tier: PrivacyTier,
+        content: String,
+        abstract_form: Option<String>,
+        tags: Vec<String>,
+        importance: u8,
+        embedding: Vec<f32>,
+        provenance_sig: String,
+    ) -> Self {
+        let now = now_unix_secs();
+        let imp = importance.clamp(1, 10);
+        let quantized = QuantizedVec::from_f32(&embedding);
+        let effective_tier = if imp == 10 { MemoryTier::Perm } else { tier };
+        let tier_locked = effective_tier == MemoryTier::Perm;
+        let max_priv = TierEvolutionPolicy::max_privacy_for_tier(effective_tier);
+        let capped_privacy = privacy_tier.min(max_priv);
+        Self {
+            id,
+            node_id,
+            kind,
+            tier: effective_tier,
+            tier_locked,
+            privacy_tier: capped_privacy,
+            content,
+            abstract_form,
+            tags,
+            importance: imp,
+            embedding,
+            quantized,
+            q_value: (0.35 + 0.05 * (imp as f32)).clamp(0.1, 0.9),
+            local_delta: [0.0; FEATURE_DIM],
+            access_count: 0,
+            distinct_sessions: Vec::new(),
+            corroboration_count: 1,
+            provenance_trust: 1.0,
+            provenance_sig,
+            source_peer: None,
+            quarantined: false,
+            is_active: effective_tier != MemoryTier::Archived,
+            created_at: now,
+            last_activated_at: now,
+            last_tier_change_at: now,
+            edges: Vec::new(),
+        }
+    }
+
+    pub fn tier_snapshot(&self) -> TierSnapshot {
+        TierSnapshot {
+            tier: self.tier,
+            tier_locked: self.tier_locked,
+            quarantined: self.quarantined,
+            q_value: self.q_value,
+            access_count: self.access_count,
+            distinct_sessions: self.distinct_sessions.len(),
+            corroboration_count: self.corroboration_count,
+            importance: self.importance,
+            created_at: self.created_at,
+            last_activated_at: self.last_activated_at,
+            last_tier_change_at: self.last_tier_change_at,
+        }
+    }
+
+    /// Evaluates the 12-dimensional micro-actor feature vector for this query.
+    /// `Temp` cells use an ultra-cheap 4-feature fast path to save cycles on ephemeral scraps.
+    pub fn extract_features(
+        &self,
+        q: &QueryContext<'_>,
+        incoming_activation: f32,
+        contradiction_penalty: f32,
+        redundancy_penalty: f32,
+        tier_policy: &TierEvolutionPolicy,
+        stigmergy: &StigmergyField,
+        use_quantized: bool,
+    ) -> [f32; FEATURE_DIM] {
+        let sim_vec = if use_quantized {
+            self.quantized.dot(q.query_qvec).clamp(-1.0, 1.0)
+        } else {
+            cosine_f32(&self.embedding, q.query_vec)
+        }
+        .max(0.0);
+
+        let dt = (q.now - self.last_activated_at).max(0) as f32;
+        let lambda = tier_policy.decay_lambda(self.tier);
+        let recency = (-lambda * dt).exp().clamp(0.0, 1.0);
+
+        // Fast 4-feature path for ephemeral Temp cells
+        if self.tier == MemoryTier::Temp {
+            return [
+                sim_vec,
+                0.0,
+                self.q_value,
+                recency,
+                incoming_activation.clamp(0.0, 1.5),
+                (self.importance as f32) / 10.0,
+                self.provenance_trust,
+                contradiction_penalty,
+                0.0,
+                if q.caller_zone.is_local() { 0.0 } else { 1.0 },
+                0.0,
+                1.0,
+            ];
+        }
+
+        let content_lex = lexical_overlap(&self.content, q.query_text);
+        let tag_lex = if q.query_tags.is_empty() || self.tags.is_empty() {
+            0.0
+        } else {
+            let hits = self
+                .tags
+                .iter()
+                .filter(|t| {
+                    q.query_tags
+                        .iter()
+                        .any(|qt| qt.eq_ignore_ascii_case(t.as_str()))
+                })
+                .count() as f32;
+            (hits / (q.query_tags.len() as f32)).clamp(0.0, 1.0)
+        };
+        let sim_lex = (content_lex * 0.7 + tag_lex * 0.3).clamp(0.0, 1.0);
+        let topic_pheromone = stigmergy.topic_boost(&self.tags);
+        let activation_feat = (incoming_activation + 0.35 * topic_pheromone).clamp(0.0, 1.8);
+        let privacy_friction = if q.caller_zone.is_local() {
+            0.0
+        } else {
+            match self.privacy_tier {
+                PrivacyTier::LocalOnly => 1.0,
+                PrivacyTier::AbstractOnly => 0.25,
+                PrivacyTier::FederatedSkill => 0.05,
+            }
+        };
+        let kind_align = match q.desired_kind {
+            Some(k) if k == self.kind => 1.0,
+            Some(_) => 0.0,
+            None => 0.5,
+        };
+
+        [
+            sim_vec,
+            sim_lex,
+            self.q_value.clamp(0.0, 1.0),
+            recency,
+            activation_feat,
+            (self.importance as f32) / 10.0,
+            self.provenance_trust.clamp(0.0, 1.0),
+            contradiction_penalty.clamp(0.0, 1.0),
+            redundancy_penalty.clamp(0.0, 1.0),
+            privacy_friction,
+            kind_align,
+            1.0,
+        ]
+    }
+
+    /// Computes this micro-agent's bid in [0, 1] using `(theta_fed + local_delta) . x`.
+    pub fn compute_bid(&self, features: &[f32; FEATURE_DIM], theta_fed: &[f32; FEATURE_DIM]) -> f32 {
+        if !self.is_active || self.quarantined {
+            return 0.0;
+        }
+        let mut logit = 0.0_f32;
+        for i in 0..FEATURE_DIM {
+            logit += (theta_fed[i] + self.local_delta[i]) * features[i];
+        }
+        sigmoid(logit)
+    }
+
+    /// Generates outgoing spreading-activation messages weighted by edge weight + stigmergy pheromone.
+    pub fn spread_activation(
+        &self,
+        bid_score: f32,
+        damping: f32,
+        pheromone_weight: f32,
+        max_edges: usize,
+        stigmergy: &StigmergyField,
+    ) -> Vec<ActivationMessage> {
+        let mut scored: Vec<(f32, &EngramEdge)> = self
+            .edges
+            .iter()
+            .filter(|e| e.edge_type != EdgeType::Contradicts && e.weight > 0.05)
+            .map(|e| {
+                let pher = stigmergy.edge_strength(&self.id, &e.target_id);
+                let eff = (e.weight + pheromone_weight * pher).clamp(0.0, 2.0);
+                (eff, e)
+            })
+            .collect();
+        scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+        scored
+            .into_iter()
+            .take(max_edges)
+            .map(|(eff, edge)| ActivationMessage {
+                from_id: self.id.clone(),
+                target_id: edge.target_id.clone(),
+                energy: (damping * bid_score * eff).clamp(0.0, 1.5),
+                edge_type: edge.edge_type,
+            })
+            .collect()
+    }
+
+    /// Records recall access and updates distinct session tracking.
+    pub fn record_activation(&mut self, session_id: &str, now: i64) {
+        self.access_count = self.access_count.saturating_add(1);
+        self.last_activated_at = now;
+        if !session_id.is_empty() && !self.distinct_sessions.iter().any(|s| s == session_id) {
+            self.distinct_sessions.push(session_id.to_string());
+            if self.distinct_sessions.len() > 32 {
+                self.distinct_sessions.remove(0);
+            }
+        }
+    }
+
+    /// MemRL utility + local contextual-bandit policy gradient update.
+    /// Returns the raw gradient vector to accumulate for Federated Learning.
+    pub fn apply_feedback(
+        &mut self,
+        features: &[f32; FEATURE_DIM],
+        bid_score: f32,
+        reward: f32,
+        alpha_q: f32,
+        lr_local: f32,
+    ) -> [f32; FEATURE_DIM] {
+        let target = ((reward.clamp(-1.0, 1.0)) + 1.0) * 0.5;
+        self.q_value = (self.q_value + alpha_q * (target - self.q_value)).clamp(0.01, 0.99);
+
+        // Logistic regression gradient wrt weights: (y - b) * x (ascent direction)
+        let err = target - bid_score.clamp(0.0, 1.0);
+        let mut grad = [0.0_f32; FEATURE_DIM];
+        for i in 0..FEATURE_DIM {
+            grad[i] = err * features[i];
+            // Personalized residual update with mild L2 pull back toward federated global policy
+            self.local_delta[i] = (self.local_delta[i] * 0.98 + lr_local * grad[i]).clamp(-1.5, 1.5);
+        }
+        grad
+    }
+
+    /// Adds or strengthens a directed associative edge while enforcing max out-degree.
+    pub fn upsert_edge(&mut self, target_id: String, edge_type: EdgeType, weight: f32, max_degree: usize) {
+        if target_id == self.id {
+            return;
+        }
+        let now = now_unix_secs();
+        if let Some(existing) = self
+            .edges
+            .iter_mut()
+            .find(|e| e.target_id == target_id && e.edge_type == edge_type)
+        {
+            existing.weight = (existing.weight + weight).clamp(0.0, 1.5);
+            existing.updated_at = now;
+        } else {
+            self.edges.push(EngramEdge {
+                target_id,
+                edge_type,
+                weight: weight.clamp(0.0, 1.5),
+                updated_at: now,
+            });
+        }
+        self.prune_edges(max_degree);
+    }
+
+    /// Synaptic pruning: keeps out-degree strictly bounded (`O(1)` hop fanout).
+    pub fn prune_edges(&mut self, max_degree: usize) {
+        self.edges.retain(|e| e.weight >= 0.08 || e.edge_type == EdgeType::Contradicts);
+        if self.edges.len() > max_degree {
+            self.edges.sort_by(|a, b| {
+                let pa = if a.edge_type == EdgeType::Contradicts { 10.0 } else { a.weight };
+                let pb = if b.edge_type == EdgeType::Contradicts { 10.0 } else { b.weight };
+                pb.total_cmp(&pa)
+            });
+            self.edges.truncate(max_degree);
+        }
+    }
+
+    /// Applies an autonomous tier evolution step if hysteresis conditions are met.
+    pub fn evolve_tier(&mut self, policy: &TierEvolutionPolicy, now: i64) -> Option<TierTransition> {
+        let trans = policy.evaluate_evolution(&self.tier_snapshot(), now)?;
+        self.apply_transition(&trans, false, now);
+        Some(trans)
+    }
+
+    /// Executes an explicit hard switch (e.g., pin to `Perm` or quarantine to `Temp`).
+    pub fn hard_switch(&mut self, req: &HardSwitchRequest, now: i64) -> HiveResult<TierTransition> {
+        let trans = TierEvolutionPolicy::validate_hard_switch(self.tier, req)?;
+        self.tier_locked = req.lock;
+        self.quarantined = req.quarantine;
+        if req.quarantine {
+            self.provenance_trust = 0.0;
+            self.privacy_tier = PrivacyTier::LocalOnly;
+        }
+        self.apply_transition(&trans, req.lock, now);
+        Ok(trans)
+    }
+
+    fn apply_transition(&mut self, trans: &TierTransition, lock_override: bool, now: i64) {
+        self.tier = trans.to;
+        self.last_tier_change_at = now;
+        if trans.to == MemoryTier::Perm {
+            self.tier_locked = true;
+            self.quarantined = false;
+            self.is_active = true;
+        } else if trans.to == MemoryTier::Archived {
+            self.is_active = false;
+            self.tier_locked = false;
+        } else {
+            self.is_active = true;
+            if trans.hard_switch {
+                self.tier_locked = lock_override;
+            }
+        }
+        let max_priv = TierEvolutionPolicy::max_privacy_for_tier(self.tier);
+        if self.privacy_tier > max_priv {
+            self.privacy_tier = max_priv;
+        }
+    }
+
+    /// Trophallaxis: absorbs up to 3 novel context tags from a high-utility neighbor during sleep.
+    pub fn trophallaxis_absorb(&mut self, neighbor_tags: &[String]) -> usize {
+        let mut added = 0;
+        for t in neighbor_tags {
+            if added >= 3 || self.tags.len() >= 16 {
+                break;
+            }
+            if !self.tags.iter().any(|existing| existing.eq_ignore_ascii_case(t)) {
+                self.tags.push(t.clone());
+                added += 1;
+            }
+        }
+        added
+    }
+}
+
+#[inline]
+pub fn sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + (-x.clamp(-20.0, 20.0)).exp())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::embeddings::{Embedder, LocalHashEmbedder};
+
+    #[test]
+    fn memrl_feedback_increases_future_bids_for_useful_engram() {
+        let emb = LocalHashEmbedder::default();
+        let text = "Use exponential backoff with jitter on HTTP 429 rate limits";
+        let vec = emb.embed(text);
+        let mut actor = EngramActor::new(
+            "e1".into(),
+            "node-a".into(),
+            MemoryKind::Procedural,
+            MemoryTier::Short,
+            PrivacyTier::LocalOnly,
+            text.into(),
+            None,
+            vec!["http".into(), "429".into()],
+            6,
+            vec,
+            "sig".into(),
+        );
+
+        let qvec = emb.embed("API returning 429 rate limit retry");
+        let qq = QuantizedVec::from_f32(&qvec);
+        let qctx = QueryContext {
+            query_text: "API returning 429 rate limit retry",
+            query_vec: &qvec,
+            query_qvec: &qq,
+            desired_kind: Some(MemoryKind::Procedural),
+            query_tags: &["429".into()],
+            caller_zone: &TrustZone::Local,
+            now: now_unix_secs(),
+        };
+        let policy = TierEvolutionPolicy::default();
+        let stig = StigmergyField::default();
+        let theta = default_federated_policy();
+
+        let f_before = actor.extract_features(&qctx, 0.0, 0.0, 0.0, &policy, &stig, false);
+        let b_before = actor.compute_bid(&f_before, &theta);
+
+        for _ in 0..5 {
+            let f = actor.extract_features(&qctx, 0.0, 0.0, 0.0, &policy, &stig, false);
+            let b = actor.compute_bid(&f, &theta);
+            actor.apply_feedback(&f, b, 1.0, 0.25, 0.15);
+        }
+
+        let f_after = actor.extract_features(&qctx, 0.0, 0.0, 0.0, &policy, &stig, false);
+        let b_after = actor.compute_bid(&f_after, &theta);
+        assert!(b_after > b_before + 0.05, "before={b_before} after={b_after}");
+    }
+}

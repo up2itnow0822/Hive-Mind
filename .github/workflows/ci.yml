@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Run Rust workspace tests
+        run: cargo test --workspace
+
+      - name: Build Rust binaries (including hived)
+        run: cargo build --workspace
+
+      - name: Install TypeScript dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build TypeScript packages
+        run: pnpm -r build
+
+      - name: Run TypeScript integration tests (against live hived)
+        run: pnpm -r test
+
+      - name: Run native Rust scale & security benchmark
+        run: cargo run --release -p hive-bench
+
+      - name: Run live 2-node federation & forager CLI demo
+        run: pnpm hive demo

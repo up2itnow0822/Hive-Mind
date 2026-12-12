@@ -1,0 +1,16 @@
+{
+  "name": "@hive-mind/cli",
+  "version": "0.1.0",
+  "type": "module",
+  "bin": {
+    "hive": "dist/index.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "vitest run --passWithNoTests"
+  },
+  "dependencies": {
+    "@hive-mind/sdk": "workspace:*",
+    "@hive-mind/forager": "workspace:*"
+  }
+}

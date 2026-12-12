@@ -1,0 +1,36 @@
+pub mod embeddings;
+pub mod engram;
+pub mod federation;
+pub mod node;
+pub mod reconfig;
+pub mod security;
+pub mod stigmergy;
+pub mod store;
+pub mod tiers;
+pub mod types;
+pub mod vaccine;
+
+pub use embeddings::{cosine_f32, Embedder, LocalHashEmbedder, QuantizedVec};
+pub use engram::{default_federated_policy, EngramActor};
+pub use federation::{
+    AggregationStrategy, FederatedLearningAggregator, FederatedSkillProposal, FlRoundResult,
+};
+pub use node::{HiveNode, IngestRequest, NodeStatus, SleepCycleReport};
+pub use reconfig::{HomeostaticController, IndexStrategy, RuntimeProfile, TelemetrySummary};
+pub use security::{
+    DefensiveAntibody, DifferentialPrivacy, ImmuneRegistry, PrivacySentry, PromptInjectionGuard,
+    ProvenanceSigner,
+};
+pub use stigmergy::{StigmergyField, WaggleSignal};
+pub use store::{HiveStore, ImportedMemoryEntry};
+pub use tiers::{HardSwitchRequest, TierEvolutionPolicy, TierTransition};
+pub use types::{
+    now_unix_secs, CoarseRoutingManifest, ContradictionAlert, EdgeType, EngramEdge, FeedbackEvent,
+    ForageAdmissionReport, ForageCandidate, HiveError, HiveEvent, HiveResult, MemoryKind,
+    MemoryTier, PolicyUpdatePacket, PrivacyTier, QueryPacket, RecallBid, RecallCoalition,
+    SlaBudget, TlpMarking, TrustZone, FEATURE_DIM,
+};
+pub use vaccine::{
+    dry_run_verify_vaccine, export_osv_advisory, export_stix21_bundle, QuickFixAction,
+    VaccineDryRunReport, VaccinePackage, VaccineRule,
+};

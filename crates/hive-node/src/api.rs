@@ -1,0 +1,675 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::response::IntoResponse;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::{Deserialize, Serialize};
+use tokio::sync::{broadcast, RwLock};
+use tower_http::cors::CorsLayer;
+
+use hive_core::federation::{
+    select_routing_peers, synthesize_federated_bids, AggregationStrategy,
+    FederatedLearningAggregator, FlRoundResult,
+};
+use hive_core::{
+    now_unix_secs, CoarseRoutingManifest, DefensiveAntibody, EdgeType, FeedbackEvent,
+    ForageAdmissionReport, ForageCandidate, HardSwitchRequest, HiveEvent, HiveNode, IngestRequest,
+    NodeStatus, PolicyUpdatePacket, QueryPacket, QuickFixAction, RecallBid, RecallCoalition,
+    SleepCycleReport, TlpMarking, TrustZone, VaccineDryRunReport, VaccinePackage, FEATURE_DIM,
+};
+
+#[derive(Clone)]
+pub struct AppState {
+    pub node: Arc<RwLock<HiveNode>>,
+    pub aggregator: Arc<RwLock<FederatedLearningAggregator>>,
+    pub tx: broadcast::Sender<HiveEvent>,
+    pub http: reqwest::Client,
+    pub self_endpoint: String,
+    pub peer_endpoints: Arc<RwLock<HashMap<String, String>>>,
+}
+
+impl AppState {
+    pub fn new(node: HiveNode, self_endpoint: String) -> Self {
+        let (tx, _) = broadcast::channel(512);
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_millis(800))
+            .build()
+            .expect("http client builds");
+        Self {
+            node: Arc::new(RwLock::new(node)),
+            aggregator: Arc::new(RwLock::new(FederatedLearningAggregator::with_strategy(
+                AggregationStrategy::TrimmedMean { trim_ratio: 0.25 },
+            ))),
+            tx,
+            http,
+            self_endpoint,
+            peer_endpoints: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+
+    pub async fn flush_events(&self) {
+        let drained: Vec<HiveEvent> = {
+            let mut node = self.node.write().await;
+            std::mem::take(&mut node.events)
+        };
+        for ev in drained {
+            let _ = self.tx.send(ev);
+        }
+    }
+}
+
+pub fn build_router(state: AppState) -> Router {
+    Router::new()
+        .route("/health", get(health))
+        .route("/v1/status", get(status))
+        .route("/v1/engrams", get(list_engrams))
+        .route("/v1/ingest", post(ingest))
+        .route("/v1/link", post(link_engrams))
+        .route("/v1/recall", post(recall))
+        .route("/v1/feedback", post(feedback))
+        .route("/v1/engrams/:id/hard-switch", post(hard_switch))
+        .route("/v1/sleep", post(run_sleep))
+        .route("/v1/forage/admit", post(forage_admit))
+        .route("/v1/federation/manifest", get(get_manifest))
+        .route("/v1/federation/peers", post(register_peer))
+        .route("/v1/federation/auction", post(remote_auction))
+        .route("/v1/federation/fl-update", post(get_fl_update))
+        .route("/v1/federation/apply-policy", post(apply_policy))
+        .route("/v1/federation/fl-round", post(run_fl_round))
+        .route("/v1/immune/antibodies", get(list_antibodies).post(receive_antibody))
+        .route("/v1/immune/vaccines", post(create_and_verify_vaccine))
+        .route("/v1/immune/vaccines/:id/stix", get(export_stix))
+        .route("/v1/immune/vaccines/:id/osv", get(export_osv))
+        .route("/v1/bridge/import-memory-db", post(import_memory_db))
+        .route("/v1/bridge/import-memory-md", post(import_memory_md))
+        .route("/v1/bridge/export-memory-md", get(export_memory_md))
+        .route("/v1/events", get(ws_events))
+        .layer(CorsLayer::permissive())
+        .with_state(state)
+}
+
+async fn health() -> impl IntoResponse {
+    Json(serde_json::json!({ "ok": true, "service": "hived" }))
+}
+
+async fn status(State(state): State<AppState>) -> Json<NodeStatus> {
+    let node = state.node.read().await;
+    Json(node.status())
+}
+
+#[derive(Serialize)]
+struct EngramSummary {
+    id: String,
+    kind: hive_core::MemoryKind,
+    tier: hive_core::MemoryTier,
+    tier_locked: bool,
+    privacy_tier: hive_core::PrivacyTier,
+    content: String,
+    tags: Vec<String>,
+    q_value: f32,
+    access_count: u32,
+    corroboration_count: u32,
+    quarantined: bool,
+    is_active: bool,
+    edge_count: usize,
+}
+
+async fn list_engrams(State(state): State<AppState>) -> Json<Vec<EngramSummary>> {
+    let node = state.node.read().await;
+    let mut items: Vec<EngramSummary> = node
+        .engrams
+        .values()
+        .map(|e| EngramSummary {
+            id: e.id.clone(),
+            kind: e.kind,
+            tier: e.tier,
+            tier_locked: e.tier_locked,
+            privacy_tier: e.privacy_tier,
+            content: e.content.clone(),
+            tags: e.tags.clone(),
+            q_value: e.q_value,
+            access_count: e.access_count,
+            corroboration_count: e.corroboration_count,
+            quarantined: e.quarantined,
+            is_active: e.is_active,
+            edge_count: e.edges.len(),
+        })
+        .collect();
+    items.sort_by(|a, b| b.q_value.total_cmp(&a.q_value));
+    Json(items)
+}
+
+async fn ingest(
+    State(state): State<AppState>,
+    Json(req): Json<IngestRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let actor = {
+        let mut node = state.node.write().await;
+        node.ingest(req)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
+    };
+    state.flush_events().await;
+    Ok(Json(serde_json::json!({
+        "id": actor.id,
+        "tier": actor.tier,
+        "privacy_tier": actor.privacy_tier,
+        "q_value": actor.q_value,
+        "edge_count": actor.edges.len(),
+    })))
+}
+
+#[derive(Deserialize)]
+struct LinkRequest {
+    from_id: String,
+    to_id: String,
+    edge_type: EdgeType,
+    weight: f32,
+}
+
+async fn link_engrams(
+    State(state): State<AppState>,
+    Json(req): Json<LinkRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let mut node = state.node.write().await;
+    node.link_engrams(&req.from_id, &req.to_id, req.edge_type, req.weight)
+        .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
+    Ok(Json(serde_json::json!({ "linked": true })))
+}
+
+async fn recall(
+    State(state): State<AppState>,
+    Json(mut query): Json<QueryPacket>,
+) -> Json<RecallCoalition> {
+    if query.query_id.is_empty() {
+        query.query_id = uuid::Uuid::new_v4().to_string();
+    }
+    let start = std::time::Instant::now();
+
+    let (local_res, peer_targets, sanitized_q, local_id) = {
+        let mut node = state.node.write().await;
+        let local_res = node.local_auction(&query);
+        let (sanitized_q, _) = node.sentry.scrub(&query.query_text);
+        let qvec = node.embed_text(&sanitized_q);
+        let manifests: Vec<CoarseRoutingManifest> = node.peer_manifests.values().cloned().collect();
+        let targets = if query.include_peers {
+            select_routing_peers(
+                &qvec,
+                &query.tags,
+                &manifests,
+                &node.peer_reputation,
+                &node.immune,
+                node.controller.profile.peer_fanout,
+            )
+        } else {
+            Vec::new()
+        };
+        (local_res, targets, sanitized_q, node.node_id.clone())
+    };
+    state.flush_events().await;
+
+    if peer_targets.is_empty() {
+        return Json(local_res);
+    }
+
+    let endpoints = state.peer_endpoints.read().await.clone();
+    let remote_query = QueryPacket {
+        query_id: query.query_id.clone(),
+        query_text: sanitized_q,
+        desired_kind: query.desired_kind,
+        tags: query.tags.clone(),
+        session_id: query.session_id.clone(),
+        caller_zone: TrustZone::TrustedPeer(local_id.clone()),
+        sla: query.sla,
+        top_k: query.top_k,
+        include_peers: false,
+    };
+
+    // Fan-out parallel async HTTP auctions across selected sovereign peers
+    let mut handles = Vec::new();
+    for pid in peer_targets {
+        if let Some(url) = endpoints.get(&pid).cloned() {
+            let client = state.http.clone();
+            let rq = remote_query.clone();
+            handles.push(tokio::spawn(async move {
+                let target = format!("{}/v1/federation/auction", url.trim_end_matches('/'));
+                match client.post(&target).json(&rq).send().await {
+                    Ok(resp) if resp.status().is_success() => {
+                        resp.json::<RecallCoalition>().await.ok()
+                    }
+                    _ => None,
+                }
+            }));
+        }
+    }
+
+    let mut raw_remote_bids: Vec<RecallBid> = Vec::new();
+    let mut peers_queried = 0usize;
+    for h in handles {
+        if let Ok(Some(coalition)) = h.await {
+            peers_queried += 1;
+            raw_remote_bids.extend(coalition.winners);
+        }
+    }
+
+    // Guard-Cell scan & trust-weighted quorum synthesis
+    let (winners, contradictions) = {
+        let mut node = state.node.write().await;
+        let mut safe_remote = Vec::new();
+        for bid in raw_remote_bids {
+            let scan = node.injection_guard.scan(&bid.content);
+            if scan.is_malicious || node.immune.is_fingerprint_blocked(&scan.fingerprint) {
+                let rep = node
+                    .peer_reputation
+                    .entry(bid.origin_node.clone())
+                    .or_insert(0.65);
+                *rep = (*rep - 0.55).clamp(0.0, 1.0);
+                if *rep <= 0.15 {
+                    node.immune.shun_peer(bid.origin_node.clone());
+                }
+                continue;
+            }
+            safe_remote.push(bid);
+        }
+        synthesize_federated_bids(
+            &node.node_id,
+            local_res.winners,
+            safe_remote,
+            &node.peer_reputation,
+            query.top_k,
+        )
+    };
+    state.flush_events().await;
+
+    Json(RecallCoalition {
+        query_id: query.query_id,
+        winners,
+        contradictions,
+        woken_local_actors: local_res.woken_local_actors,
+        peers_queried,
+        latency_ms: start.elapsed().as_secs_f64() * 1000.0,
+        index_strategy: local_res.index_strategy,
+    })
+}
+
+async fn feedback(
+    State(state): State<AppState>,
+    Json(ev): Json<FeedbackEvent>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let trans = {
+        let mut node = state.node.write().await;
+        node.apply_feedback(&ev)
+            .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?
+    };
+    state.flush_events().await;
+    Ok(Json(serde_json::json!({
+        "applied": true,
+        "tier_transition": trans
+    })))
+}
+
+async fn hard_switch(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<HardSwitchRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let trans = {
+        let mut node = state.node.write().await;
+        node.hard_switch_tier(&id, &req)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
+    };
+    state.flush_events().await;
+    Ok(Json(serde_json::json!({ "transition": trans })))
+}
+
+async fn run_sleep(
+    State(state): State<AppState>,
+) -> Result<Json<SleepCycleReport>, (StatusCode, String)> {
+    let report = {
+        let mut node = state.node.write().await;
+        node.run_sleep_cycle(now_unix_secs())
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    };
+    state.flush_events().await;
+    Ok(Json(report))
+}
+
+#[derive(Deserialize)]
+struct ForageBatchRequest {
+    candidates: Vec<ForageCandidate>,
+}
+
+async fn forage_admit(
+    State(state): State<AppState>,
+    Json(req): Json<ForageBatchRequest>,
+) -> Result<Json<ForageAdmissionReport>, (StatusCode, String)> {
+    let report = {
+        let mut node = state.node.write().await;
+        node.admit_forage_batch(&req.candidates)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    };
+    state.flush_events().await;
+    Ok(Json(report))
+}
+
+async fn get_manifest(State(state): State<AppState>) -> Json<CoarseRoutingManifest> {
+    let node = state.node.read().await;
+    let seed = (now_unix_secs() as u64) ^ 0x51A7;
+    Json(node.publish_routing_manifest(Some(state.self_endpoint.clone()), 0.08, seed))
+}
+
+#[derive(Deserialize)]
+struct RegisterPeerRequest {
+    endpoint: String,
+    manifest: Option<CoarseRoutingManifest>,
+}
+
+async fn register_peer(
+    State(state): State<AppState>,
+    Json(req): Json<RegisterPeerRequest>,
+) -> Result<Json<CoarseRoutingManifest>, (StatusCode, String)> {
+    let manifest = match req.manifest {
+        Some(m) => m,
+        None => {
+            let url = format!("{}/v1/federation/manifest", req.endpoint.trim_end_matches('/'));
+            state
+                .http
+                .get(&url)
+                .send()
+                .await
+                .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?
+                .json::<CoarseRoutingManifest>()
+                .await
+                .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?
+        }
+    };
+    {
+        let mut eps = state.peer_endpoints.write().await;
+        eps.insert(manifest.node_id.clone(), req.endpoint.clone());
+    }
+    {
+        let mut node = state.node.write().await;
+        node.register_peer_manifest(manifest.clone());
+    }
+    Ok(Json(manifest))
+}
+
+async fn remote_auction(
+    State(state): State<AppState>,
+    Json(mut query): Json<QueryPacket>,
+) -> Json<RecallCoalition> {
+    // Enforce non-local trust zone on peer auction endpoint so LocalOnly memories can NEVER leak
+    if query.caller_zone.is_local() {
+        query.caller_zone = TrustZone::External("remote-peer".into());
+    }
+    query.include_peers = false;
+    let mut node = state.node.write().await;
+    Json(node.local_auction(&query))
+}
+
+#[derive(Deserialize)]
+struct FlUpdateReq {
+    round: u64,
+    #[serde(default = "default_clip")]
+    clip_norm: f32,
+    #[serde(default = "default_sigma")]
+    dp_sigma: f32,
+}
+fn default_clip() -> f32 {
+    0.5
+}
+fn default_sigma() -> f32 {
+    0.05
+}
+
+async fn get_fl_update(
+    State(state): State<AppState>,
+    Json(req): Json<FlUpdateReq>,
+) -> Json<PolicyUpdatePacket> {
+    let mut node = state.node.write().await;
+    let seed = req.round.wrapping_mul(31).wrapping_add(7);
+    Json(node.prepare_fl_update(req.round, req.clip_norm, req.dp_sigma, seed))
+}
+
+#[derive(Deserialize)]
+struct ApplyPolicyReq {
+    round: u64,
+    theta_fed: [f32; FEATURE_DIM],
+    #[serde(default = "default_blend")]
+    blend: f32,
+}
+fn default_blend() -> f32 {
+    0.6
+}
+
+async fn apply_policy(
+    State(state): State<AppState>,
+    Json(req): Json<ApplyPolicyReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let mut node = state.node.write().await;
+    node.apply_global_policy(req.round, req.theta_fed, req.blend)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(serde_json::json!({ "round": node.fl_round })))
+}
+
+async fn run_fl_round(State(state): State<AppState>) -> Json<FlRoundResult> {
+    let next_round = { state.aggregator.read().await.round + 1 };
+    let mut updates = Vec::new();
+    {
+        let mut node = state.node.write().await;
+        updates.push(node.prepare_fl_update(next_round, 0.5, 0.05, next_round));
+    }
+
+    let endpoints: Vec<String> = state.peer_endpoints.read().await.values().cloned().collect();
+    for ep in &endpoints {
+        let url = format!("{}/v1/federation/fl-update", ep.trim_end_matches('/'));
+        if let Ok(resp) = state
+            .http
+            .post(&url)
+            .json(&serde_json::json!({ "round": next_round, "clip_norm": 0.5, "dp_sigma": 0.05 }))
+            .send()
+            .await
+        {
+            if let Ok(pkt) = resp.json::<PolicyUpdatePacket>().await {
+                updates.push(pkt);
+            }
+        }
+    }
+
+    let res = {
+        let mut agg = state.aggregator.write().await;
+        agg.aggregate_round(&updates)
+    };
+
+    {
+        let mut node = state.node.write().await;
+        let _ = node.apply_global_policy(res.round, res.new_theta, 0.65);
+        node.events.push(HiveEvent::FlRoundCompleted {
+            round: res.round,
+            participants: res.participants,
+            rejected_outliers: res.rejected_outliers.len(),
+        });
+    }
+    state.flush_events().await;
+
+    for ep in &endpoints {
+        let url = format!("{}/v1/federation/apply-policy", ep.trim_end_matches('/'));
+        let _ = state
+            .http
+            .post(&url)
+            .json(&serde_json::json!({
+                "round": res.round,
+                "theta_fed": res.new_theta,
+                "blend": 0.65
+            }))
+            .send()
+            .await;
+    }
+
+    Json(res)
+}
+
+async fn list_antibodies(State(state): State<AppState>) -> Json<Vec<DefensiveAntibody>> {
+    let node = state.node.read().await;
+    Json(node.immune.antibodies.values().cloned().collect())
+}
+
+async fn receive_antibody(
+    State(state): State<AppState>,
+    Json(ab): Json<DefensiveAntibody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let added = {
+        let mut node = state.node.write().await;
+        node.receive_federated_antibody(ab)
+            .map_err(|e| (StatusCode::FORBIDDEN, e.to_string()))?
+    };
+    Ok(Json(serde_json::json!({ "added": added })))
+}
+
+#[derive(Deserialize)]
+struct CreateVaccineRequest {
+    title: String,
+    summary: String,
+    threat_category: String,
+    pattern_regex: String,
+    #[serde(default)]
+    quick_fixes: Vec<QuickFixAction>,
+    #[serde(default = "default_tlp")]
+    tlp: TlpMarking,
+    #[serde(default = "default_quorum")]
+    quorum_required: usize,
+    #[serde(default)]
+    extra_attestors: Vec<String>,
+    #[serde(default)]
+    malicious_samples: Vec<String>,
+    #[serde(default)]
+    apply_if_passed: bool,
+    #[serde(default)]
+    human_approved_for_public_export: bool,
+}
+fn default_tlp() -> TlpMarking {
+    TlpMarking::TlpGreen
+}
+fn default_quorum() -> usize {
+    2
+}
+
+#[derive(Serialize)]
+struct VaccineResponse {
+    vaccine: VaccinePackage,
+    dry_run: VaccineDryRunReport,
+    rules_added: usize,
+}
+
+async fn create_and_verify_vaccine(
+    State(state): State<AppState>,
+    Json(req): Json<CreateVaccineRequest>,
+) -> Result<Json<VaccineResponse>, (StatusCode, String)> {
+    let (pkg, report, rules_added) = {
+        let mut node = state.node.write().await;
+        let mut pkg = node.create_vaccine(
+            req.title,
+            req.summary,
+            req.threat_category,
+            req.pattern_regex,
+            req.quick_fixes,
+            req.tlp,
+            req.quorum_required,
+        );
+        for att in req.extra_attestors {
+            pkg.add_attestation(att);
+        }
+        pkg.human_approved_for_public_export = req.human_approved_for_public_export;
+        node.vaccines.insert(pkg.vaccine_id.clone(), pkg.clone());
+        let (report, rules_added) = node
+            .dry_run_and_apply_vaccine(pkg.clone(), &req.malicious_samples, req.apply_if_passed)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+        (pkg, report, rules_added)
+    };
+    state.flush_events().await;
+    Ok(Json(VaccineResponse {
+        vaccine: pkg,
+        dry_run: report,
+        rules_added,
+    }))
+}
+
+async fn export_stix(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let node = state.node.read().await;
+    let bundle = node
+        .export_vaccine_stix21(&id)
+        .map_err(|e| (StatusCode::FORBIDDEN, e.to_string()))?;
+    Ok(Json(bundle))
+}
+
+async fn export_osv(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let node = state.node.read().await;
+    let advisory = node
+        .export_vaccine_osv(&id)
+        .map_err(|e| (StatusCode::FORBIDDEN, e.to_string()))?;
+    Ok(Json(advisory))
+}
+
+#[derive(Deserialize)]
+struct ImportDbReq {
+    path: String,
+}
+
+async fn import_memory_db(
+    State(state): State<AppState>,
+    Json(req): Json<ImportDbReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let count = {
+        let mut node = state.node.write().await;
+        node.import_memory_system_db(&req.path)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
+    };
+    Ok(Json(serde_json::json!({ "imported": count })))
+}
+
+#[derive(Deserialize)]
+struct ImportMdReq {
+    markdown: String,
+}
+
+async fn import_memory_md(
+    State(state): State<AppState>,
+    Json(req): Json<ImportMdReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let count = {
+        let mut node = state.node.write().await;
+        node.import_memory_md(&req.markdown)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
+    };
+    Ok(Json(serde_json::json!({ "imported": count })))
+}
+
+async fn export_memory_md(State(state): State<AppState>) -> String {
+    let node = state.node.read().await;
+    node.export_memory_md()
+}
+
+async fn ws_events(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| handle_ws(socket, state))
+}
+
+async fn handle_ws(mut socket: WebSocket, state: AppState) {
+    let mut rx = state.tx.subscribe();
+    while let Ok(ev) = rx.recv().await {
+        if let Ok(txt) = serde_json::to_string(&ev) {
+            if socket.send(Message::Text(txt)).await.is_err() {
+                break;
+            }
+        }
+    }
+}
