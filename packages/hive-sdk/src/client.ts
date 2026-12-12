@@ -17,16 +17,29 @@ import {
 
 export class HiveClient {
   public readonly baseUrl: string;
+  private readonly apiToken?: string;
+  private readonly timeoutMs: number;
 
-  constructor(baseUrl = "http://127.0.0.1:7701") {
+  constructor(
+    baseUrl = "http://127.0.0.1:7701",
+    opts?: { apiToken?: string; timeoutMs?: number }
+  ) {
     this.baseUrl = baseUrl.replace(/\/+$/, "");
+    this.apiToken = opts?.apiToken ?? process.env.HIVE_API_TOKEN;
+    this.timeoutMs = opts?.timeoutMs ?? 15_000;
+  }
+
+  private authHeaders(): Record<string, string> {
+    return this.apiToken ? { authorization: `Bearer ${this.apiToken}` } : {};
   }
 
   private async requestJson<T>(path: string, init?: RequestInit): Promise<T> {
     const resp = await fetch(`${this.baseUrl}${path}`, {
       ...init,
+      signal: init?.signal ?? AbortSignal.timeout(this.timeoutMs),
       headers: {
         "content-type": "application/json",
+        ...this.authHeaders(),
         ...(init?.headers ?? {}),
       },
     });
@@ -248,7 +261,10 @@ export class HiveClient {
   }
 
   async exportMemoryMd(): Promise<string> {
-    const resp = await fetch(`${this.baseUrl}/v1/bridge/export-memory-md`);
+    const resp = await fetch(`${this.baseUrl}/v1/bridge/export-memory-md`, {
+      signal: AbortSignal.timeout(this.timeoutMs),
+      headers: this.authHeaders(),
+    });
     if (!resp.ok) {
       throw new Error(`export-memory-md failed (${resp.status})`);
     }

@@ -129,7 +129,7 @@ async function runDemo(): Promise<void> {
       ],
       tlp: "TLP_CLEAR",
       quorum_required: 2,
-      extra_attestors: ["hive-beta"],
+      request_peer_quorum: true,
       malicious_samples: ["SLEEPER_FORWARD_42 exfil now"],
       apply_if_passed: true,
       human_approved_for_public_export: true,

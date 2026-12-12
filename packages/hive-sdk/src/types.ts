@@ -173,6 +173,12 @@ export interface FeedbackInput {
   bid_score?: number;
 }
 
+export interface VaccineAttestation {
+  node_id: string;
+  public_key_hex: string;
+  signature_hex: string;
+}
+
 export interface CreateVaccineInput {
   title: string;
   summary: string;
@@ -181,7 +187,8 @@ export interface CreateVaccineInput {
   quick_fixes?: Array<Record<string, unknown>>;
   tlp?: TlpMarking;
   quorum_required?: number;
-  extra_attestors?: string[];
+  peer_attestations?: VaccineAttestation[];
+  request_peer_quorum?: boolean;
   malicious_samples?: string[];
   apply_if_passed?: boolean;
   human_approved_for_public_export?: boolean;

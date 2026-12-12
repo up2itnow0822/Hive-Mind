@@ -3,7 +3,10 @@ use serde_json::{json, Value};
 
 use crate::security::PrivacySentry;
 use crate::types::{HiveResult, TlpMarking};
-use crate::vaccine::{export_stix21_bundle, validate_public_export_gates, QuickFixAction, VaccinePackage};
+use crate::vaccine::{
+    export_stix21_bundle, scrub_quick_fix, scrub_rule, validate_public_export_gates,
+    QuickFixAction, VaccinePackage,
+};
 
 /// Configuration for pushing a verified STIX 2.1 bundle to a TAXII 2.1 server collection
 /// (e.g., CISA AIS, national CERTs, ISACs, OpenCTI).
@@ -70,38 +73,37 @@ pub fn export_misp_event(
 
     let mut attributes = Vec::new();
     for rule in &pkg.rules {
+        let clean_r = scrub_rule(rule, sentry);
         attributes.push(json!({
             "type": "pattern-in-traffic",
             "category": "Payload delivery",
             "to_ids": true,
-            "value": rule.pattern_regex,
-            "comment": format!("HIVE Guard-Cell rule {} ({})", rule.rule_id, rule.description),
+            "value": clean_r.pattern_regex,
+            "comment": format!("HIVE Guard-Cell rule {} ({})", clean_r.rule_id, clean_r.description),
         }));
     }
 
     for qf in &pkg.quick_fixes {
-        match qf {
+        match scrub_quick_fix(qf, sentry) {
             QuickFixAction::PinDependency {
                 ecosystem,
                 package,
                 min_safe_version,
                 advisory_summary,
             } => {
-                let (clean_adv, _) = sentry.scrub(advisory_summary);
                 attributes.push(json!({
                     "type": "comment",
                     "category": "External analysis",
                     "to_ids": false,
-                    "value": format!("Quick-Fix ({ecosystem}): upgrade {package} >= {min_safe_version} — {clean_adv}"),
+                    "value": format!("Quick-Fix ({ecosystem}): upgrade {package} >= {min_safe_version} — {advisory_summary}"),
                 }));
             }
             QuickFixAction::RevokeToolScope { scope, rationale } => {
-                let (clean_rat, _) = sentry.scrub(rationale);
                 attributes.push(json!({
                     "type": "comment",
                     "category": "Other",
                     "to_ids": false,
-                    "value": format!("Quick-Fix: revoke agent tool scope '{scope}' — {clean_rat}"),
+                    "value": format!("Quick-Fix: revoke agent tool scope '{scope}' — {rationale}"),
                 }));
             }
             QuickFixAction::ConfigHardening {
@@ -109,12 +111,11 @@ pub fn export_misp_event(
                 recommended_value,
                 rationale,
             } => {
-                let (clean_rat, _) = sentry.scrub(rationale);
                 attributes.push(json!({
                     "type": "comment",
                     "category": "Other",
                     "to_ids": false,
-                    "value": format!("Quick-Fix: set {key}={recommended_value} — {clean_rat}"),
+                    "value": format!("Quick-Fix: set {key}={recommended_value} — {rationale}"),
                 }));
             }
             _ => {}
@@ -174,6 +175,7 @@ mod tests {
             attesting_nodes: vec!["node-a".into(), "node-b".into()],
             attestations: vec![],
             quorum_required: 2,
+            dry_run_passed: true,
             human_approved_for_public_export: true,
             created_at: Utc::now(),
             signature: String::new(),

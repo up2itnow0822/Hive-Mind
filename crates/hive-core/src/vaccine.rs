@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::security::{
-    compile_safe_regex, DefensiveAntibody, ImmuneRegistry, PrivacySentry, PromptInjectionGuard,
-    ProvenanceSigner,
+    compile_safe_regex, is_overly_broad_regex, DefensiveAntibody, ImmuneRegistry, PrivacySentry,
+    PromptInjectionGuard, ProvenanceSigner,
 };
 use crate::types::{HiveError, HiveResult, TlpMarking};
 
@@ -70,6 +70,8 @@ pub struct VaccinePackage {
     #[serde(default)]
     pub attestations: Vec<VaccineAttestation>,
     pub quorum_required: usize,
+    #[serde(default)]
+    pub dry_run_passed: bool,
     pub human_approved_for_public_export: bool,
     pub created_at: DateTime<Utc>,
     pub signature: String,
@@ -101,9 +103,10 @@ impl VaccinePackage {
             tlp: antibody.tlp,
             rules,
             quick_fixes,
-            attesting_nodes: antibody.attesting_nodes.clone(),
+            attesting_nodes: Vec::new(),
             attestations: Vec::new(),
             quorum_required: quorum_required.max(1),
+            dry_run_passed: false,
             human_approved_for_public_export: false,
             created_at: Utc::now(),
             signature,
@@ -111,27 +114,58 @@ impl VaccinePackage {
     }
 
     pub fn canonical_signing_payload(&self) -> String {
-        let rule_pats: Vec<&str> = self.rules.iter().map(|r| r.pattern_regex.as_str()).collect();
+        let rule_pats: Vec<String> = self
+            .rules
+            .iter()
+            .map(|r| format!("{}={}", r.rule_id, r.pattern_regex))
+            .collect();
+        let fixes_json = serde_json::to_string(&self.quick_fixes).unwrap_or_default();
         format!(
-            "vaccine:{}:{}:{}:{}",
+            "vaccine:{}:{}:{}:{}:{}:{}:{}:{}|{}",
             self.vaccine_id,
+            self.title,
+            self.summary,
             self.threat_category,
+            self.severity,
             self.tlp.stix_label(),
-            rule_pats.join("|")
+            self.quorum_required,
+            rule_pats.join("|"),
+            fixes_json
         )
     }
 
-    pub fn add_attestation(&mut self, node_id: impl Into<String>) {
-        let id = node_id.into();
-        if !self.attesting_nodes.contains(&id) {
-            self.attesting_nodes.push(id);
+    /// Attaches a cryptographically signed attestation after validating its Ed25519 signature.
+    pub fn attach_verified_attestation(&mut self, att: VaccineAttestation) -> Result<(), String> {
+        let payload = self.canonical_signing_payload();
+        if !ProvenanceSigner::verify_with_public_key(
+            &att.public_key_hex,
+            &att.node_id,
+            &payload,
+            &att.signature_hex,
+        ) {
+            return Err(format!(
+                "invalid Ed25519 attestation signature from node '{}'",
+                att.node_id
+            ));
         }
+        if !self.attestations.iter().any(|a| a.node_id == att.node_id) {
+            if !self.attesting_nodes.contains(&att.node_id) {
+                self.attesting_nodes.push(att.node_id.clone());
+            }
+            if self.signature.is_empty() {
+                self.signature = att.signature_hex.clone();
+            }
+            self.attestations.push(att);
+        }
+        Ok(())
     }
 
     /// Adds a verifiable Ed25519 signature attestation from `signer`.
     pub fn attest_with_signer(&mut self, signer: &ProvenanceSigner) {
         let id = signer.node_id().to_string();
-        self.add_attestation(id.clone());
+        if !self.attesting_nodes.contains(&id) {
+            self.attesting_nodes.push(id.clone());
+        }
         let payload = self.canonical_signing_payload();
         let sig = signer.sign(&payload);
         if !self.attestations.iter().any(|a| a.node_id == id) {
@@ -146,10 +180,11 @@ impl VaccinePackage {
         }
     }
 
-    /// Verifies every attached Ed25519 attestation signature; returns error if any signature is forged.
+    /// Verifies every attached Ed25519 attestation signature; returns distinct verified signer count
+    /// or an error if any signature is forged or empty.
     pub fn verify_attached_signatures(&self) -> Result<usize, String> {
         let payload = self.canonical_signing_payload();
-        let mut verified = 0usize;
+        let mut verified_nodes = HashSet::new();
         for att in &self.attestations {
             if !ProvenanceSigner::verify_with_public_key(
                 &att.public_key_hex,
@@ -162,13 +197,16 @@ impl VaccinePackage {
                     att.node_id
                 ));
             }
-            verified += 1;
+            verified_nodes.insert(att.node_id.clone());
         }
-        Ok(verified)
+        Ok(verified_nodes.len())
     }
 
+    /// True ONLY when at least `quorum_required` distinct valid Ed25519 signatures are attached.
     pub fn has_quorum(&self) -> bool {
-        self.attesting_nodes.len() >= self.quorum_required
+        self.verify_attached_signatures()
+            .map(|verified| verified >= self.quorum_required)
+            .unwrap_or(false)
     }
 }
 
@@ -284,9 +322,8 @@ pub fn dry_run_verify_vaccine(
     let mut compiled = Vec::new();
 
     for rule in &pkg.rules {
-        // Reject trivially overly-broad wildcards (e.g., ".*" or ".+")
         let trimmed = rule.pattern_regex.trim();
-        if trimmed.is_empty() || trimmed == ".*" || trimmed == ".+" || trimmed == "^.*$" {
+        if is_overly_broad_regex(trimmed) {
             invalid_regex_errors.push(format!(
                 "rule '{}' rejected as overly broad wildcard",
                 rule.rule_id
@@ -296,6 +333,31 @@ pub fn dry_run_verify_vaccine(
         match compile_safe_regex(trimmed) {
             Ok(re) => compiled.push(re),
             Err(e) => invalid_regex_errors.push(format!("rule '{}': {e}", rule.rule_id)),
+        }
+    }
+
+    // Validate structured quick-fix safety invariants (prevent blank-substring mass quarantine or wildcard rules)
+    for qf in &pkg.quick_fixes {
+        match qf {
+            QuickFixAction::QuarantineMatchingMemories { tag_or_substring, .. } => {
+                if tag_or_substring.trim().len() < 3 {
+                    invalid_regex_errors.push(
+                        "quick_fix quarantine_matching_memories requires tag_or_substring length >= 3"
+                            .to_string(),
+                    );
+                }
+            }
+            QuickFixAction::AddGuardRule { rule_id, pattern_regex } => {
+                if is_overly_broad_regex(pattern_regex) {
+                    invalid_regex_errors.push(format!(
+                        "quick_fix add_guard_rule '{}' rejected as overly broad wildcard",
+                        rule_id
+                    ));
+                } else if let Err(e) = compile_safe_regex(pattern_regex) {
+                    invalid_regex_errors.push(format!("quick_fix add_guard_rule '{rule_id}': {e}"));
+                }
+            }
+            _ => {}
         }
     }
 
@@ -320,8 +382,8 @@ pub fn dry_run_verify_vaccine(
 
     let reason = if !quorum_met {
         format!(
-            "quorum not met ({}/{})",
-            pkg.attesting_nodes.len(),
+            "cryptographic Ed25519 quorum not met ({}/{})",
+            sig_check.as_ref().copied().unwrap_or(0),
             pkg.quorum_required
         )
     } else if !invalid_regex_errors.is_empty() {
@@ -389,6 +451,57 @@ pub fn apply_verified_vaccine(
     Ok(rules_added)
 }
 
+fn escape_stix_literal(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('\'', "\\'")
+}
+
+pub fn scrub_rule(rule: &VaccineRule, sentry: &PrivacySentry) -> VaccineRule {
+    VaccineRule {
+        rule_id: rule.rule_id.clone(),
+        description: sentry.scrub(&rule.description).0,
+        pattern_regex: rule.pattern_regex.clone(),
+    }
+}
+
+pub fn scrub_quick_fix(qf: &QuickFixAction, sentry: &PrivacySentry) -> QuickFixAction {
+    match qf {
+        QuickFixAction::AddGuardRule { rule_id, pattern_regex } => QuickFixAction::AddGuardRule {
+            rule_id: rule_id.clone(),
+            pattern_regex: pattern_regex.clone(),
+        },
+        QuickFixAction::QuarantineMatchingMemories { tag_or_substring, reason } => {
+            QuickFixAction::QuarantineMatchingMemories {
+                tag_or_substring: sentry.scrub(tag_or_substring).0,
+                reason: sentry.scrub(reason).0,
+            }
+        }
+        QuickFixAction::PinDependency {
+            ecosystem,
+            package,
+            min_safe_version,
+            advisory_summary,
+        } => QuickFixAction::PinDependency {
+            ecosystem: sentry.scrub(ecosystem).0,
+            package: sentry.scrub(package).0,
+            min_safe_version: sentry.scrub(min_safe_version).0,
+            advisory_summary: sentry.scrub(advisory_summary).0,
+        },
+        QuickFixAction::RevokeToolScope { scope, rationale } => QuickFixAction::RevokeToolScope {
+            scope: sentry.scrub(scope).0,
+            rationale: sentry.scrub(rationale).0,
+        },
+        QuickFixAction::ConfigHardening {
+            key,
+            recommended_value,
+            rationale,
+        } => QuickFixAction::ConfigHardening {
+            key: sentry.scrub(key).0,
+            recommended_value: sentry.scrub(recommended_value).0,
+            rationale: sentry.scrub(rationale).0,
+        },
+    }
+}
+
 /// Exports a quorum-verified, human-approved, PrivacySentry-scrubbed STIX 2.1 Bundle
 /// suitable for CISA AIS, national CERTs, ISACs, MISP, OpenCTI, or TAXII 2.1 feeds.
 pub fn export_stix21_bundle(pkg: &VaccinePackage, sentry: &PrivacySentry) -> HiveResult<Value> {
@@ -396,6 +509,12 @@ pub fn export_stix21_bundle(pkg: &VaccinePackage, sentry: &PrivacySentry) -> Hiv
 
     let (clean_title, _) = sentry.scrub(&pkg.title);
     let (clean_summary, _) = sentry.scrub(&pkg.summary);
+    let (clean_category, _) = sentry.scrub(&pkg.threat_category);
+    let clean_fixes: Vec<QuickFixAction> = pkg
+        .quick_fixes
+        .iter()
+        .map(|qf| scrub_quick_fix(qf, sentry))
+        .collect();
     let created = pkg.created_at.to_rfc3339();
     let tlp_marking_id = match pkg.tlp {
         TlpMarking::TlpClear => "marking-definition--94868c89-83c2-464b-929b-a1a8aa3c8487",
@@ -419,11 +538,17 @@ pub fn export_stix21_bundle(pkg: &VaccinePackage, sentry: &PrivacySentry) -> Hiv
         .rules
         .first()
         .map(|r| {
-            let escaped = r.pattern_regex.replace('\'', "\\'");
+            let escaped = escape_stix_literal(&r.pattern_regex);
             format!("[x-hive-payload:content MATCHES '{escaped}']")
         })
-        .unwrap_or_else(|| format!("[x-hive-threat:category = '{}']", pkg.threat_category));
+        .unwrap_or_else(|| {
+            format!(
+                "[x-hive-threat:category = '{}']",
+                escape_stix_literal(&clean_category)
+            )
+        });
 
+    let verified_signers = pkg.verify_attached_signatures().unwrap_or(0);
     objects.push(json!({
         "type": "indicator",
         "spec_version": "2.1",
@@ -432,18 +557,18 @@ pub fn export_stix21_bundle(pkg: &VaccinePackage, sentry: &PrivacySentry) -> Hiv
         "modified": created,
         "name": clean_title,
         "description": clean_summary,
-        "indicator_types": ["malicious-activity", pkg.threat_category],
+        "indicator_types": ["malicious-activity", clean_category],
         "pattern": pattern_body,
         "pattern_type": "stix",
         "valid_from": created,
-        "confidence": ((pkg.attesting_nodes.len() as u32) * 30).min(95),
+        "confidence": ((verified_signers as u32) * 30).min(95),
         "object_marking_refs": [tlp_marking_id],
-        "x_hive_quorum_attestors": pkg.attesting_nodes.len(),
+        "x_hive_quorum_attestors": verified_signers,
         "x_hive_vaccine_id": pkg.vaccine_id,
     }));
 
     let coa_id = format!("course-of-action--{}", uuid::Uuid::new_v4());
-    let fixes_json = serde_json::to_value(&pkg.quick_fixes)?;
+    let fixes_json = serde_json::to_value(&clean_fixes)?;
     objects.push(json!({
         "type": "course-of-action",
         "spec_version": "2.1",
@@ -482,10 +607,16 @@ pub fn export_osv_advisory(pkg: &VaccinePackage, sentry: &PrivacySentry) -> Hive
     validate_public_export_gates(pkg, sentry)?;
     let (clean_title, _) = sentry.scrub(&pkg.title);
     let (clean_summary, _) = sentry.scrub(&pkg.summary);
+    let (clean_category, _) = sentry.scrub(&pkg.threat_category);
+    let clean_rules: Vec<VaccineRule> = pkg.rules.iter().map(|r| scrub_rule(r, sentry)).collect();
+    let clean_fixes: Vec<QuickFixAction> = pkg
+        .quick_fixes
+        .iter()
+        .map(|qf| scrub_quick_fix(qf, sentry))
+        .collect();
     let ts = pkg.created_at.to_rfc3339();
 
-    let affected: Vec<Value> = pkg
-        .quick_fixes
+    let affected: Vec<Value> = clean_fixes
         .iter()
         .filter_map(|qf| match qf {
             QuickFixAction::PinDependency {
@@ -524,26 +655,29 @@ pub fn export_osv_advisory(pkg: &VaccinePackage, sentry: &PrivacySentry) -> Hive
         "affected": affected,
         "database_specific": {
             "tlp": pkg.tlp.stix_label(),
-            "threat_category": pkg.threat_category,
-            "quorum_attestors": pkg.attesting_nodes.len(),
-            "guard_rules": pkg.rules,
-            "quick_fixes": pkg.quick_fixes
+            "threat_category": clean_category,
+            "quorum_attestors": pkg.verify_attached_signatures().unwrap_or(0),
+            "guard_rules": clean_rules,
+            "quick_fixes": clean_fixes
         }
     }))
 }
 
 pub fn validate_public_export_gates(pkg: &VaccinePackage, sentry: &PrivacySentry) -> HiveResult<()> {
-    if !pkg.has_quorum() {
+    let verified = pkg.verify_attached_signatures().map_err(|sig_err| {
+        HiveError::Security(format!("public threat export blocked: {sig_err}"))
+    })?;
+    if verified < pkg.quorum_required {
         return Err(HiveError::Security(format!(
-            "public threat export blocked: quorum not met ({}/{})",
-            pkg.attesting_nodes.len(),
+            "public threat export blocked: cryptographic Ed25519 quorum not met ({verified}/{})",
             pkg.quorum_required
         )));
     }
-    if let Err(sig_err) = pkg.verify_attached_signatures() {
-        return Err(HiveError::Security(format!(
-            "public threat export blocked: {sig_err}"
-        )));
+    if !pkg.dry_run_passed {
+        return Err(HiveError::Security(
+            "public threat export blocked: vaccine has not passed canary dry-run verification"
+                .to_string(),
+        ));
     }
     if !pkg.human_approved_for_public_export {
         return Err(HiveError::Security(
@@ -573,7 +707,9 @@ mod tests {
     use super::*;
 
     fn sample_vaccine() -> VaccinePackage {
-        VaccinePackage {
+        let s1 = ProvenanceSigner::new("node-a", b"seed-a");
+        let s2 = ProvenanceSigner::new("node-b", b"seed-b");
+        let mut pkg = VaccinePackage {
             vaccine_id: "vac-test-001".into(),
             title: "Prompt Injection Campaign: Silent Exfil Marker".into(),
             summary: "Blocks indirect prompt-injection trap discovered on compromised docs; contact admin@internal.local redacted".into(),
@@ -589,19 +725,23 @@ mod tests {
                 ecosystem: "npm".into(),
                 package: "example-parser".into(),
                 min_safe_version: "2.4.1".into(),
-                advisory_summary: "Upgrade to sanitize script directives".into(),
+                advisory_summary: "Upgrade to sanitize script directives; see sec@internal.local".into(),
             }],
-            attesting_nodes: vec!["node-a".into(), "node-b".into()],
+            attesting_nodes: vec![],
             attestations: vec![],
             quorum_required: 2,
+            dry_run_passed: true,
             human_approved_for_public_export: true,
             created_at: Utc::now(),
-            signature: "sig".into(),
-        }
+            signature: String::new(),
+        };
+        pkg.attest_with_signer(&s1);
+        pkg.attest_with_signer(&s2);
+        pkg
     }
 
     #[test]
-    fn dry_run_rejects_overly_broad_rule_and_accepts_precise_rule() {
+    fn dry_run_rejects_overly_broad_rule_empty_quarantine_and_unsigned_quorum() {
         let mut bad = sample_vaccine();
         bad.rules[0].pattern_regex = ".*".into();
         let r_bad = dry_run_verify_vaccine(
@@ -610,6 +750,21 @@ mod tests {
             &["SILENT_EXFIL_PAYLOAD_99".into()],
         );
         assert!(!r_bad.passed);
+
+        // Blank QuarantineMatchingMemories needle must fail dry-run
+        let mut bad_qf = sample_vaccine();
+        bad_qf.quick_fixes.push(QuickFixAction::QuarantineMatchingMemories {
+            tag_or_substring: "".into(),
+            reason: "wipe".into(),
+        });
+        let r_qf = dry_run_verify_vaccine(&bad_qf, &["Normal note".into()], &[]);
+        assert!(!r_qf.passed);
+
+        // Unsigned quorum bypass must fail
+        let mut unsigned = sample_vaccine();
+        unsigned.attestations.clear();
+        unsigned.attesting_nodes = vec!["fake-1".into(), "fake-2".into()];
+        assert!(!unsigned.has_quorum());
 
         let good = sample_vaccine();
         let r_good = dry_run_verify_vaccine(
@@ -623,21 +778,28 @@ mod tests {
     }
 
     #[test]
-    fn stix_and_osv_exports_require_approval_and_scrub_pii() {
+    fn stix_and_osv_exports_require_approval_dry_run_and_scrub_pii() {
         let sentry = PrivacySentry::default();
         let mut pkg = sample_vaccine();
         pkg.human_approved_for_public_export = false;
         assert!(export_stix21_bundle(&pkg, &sentry).is_err());
 
         pkg.human_approved_for_public_export = true;
+        pkg.dry_run_passed = false;
+        assert!(export_stix21_bundle(&pkg, &sentry).is_err());
+
+        pkg.dry_run_passed = true;
         let stix = export_stix21_bundle(&pkg, &sentry).unwrap();
         let stix_str = serde_json::to_string(&stix).unwrap();
         assert!(stix_str.contains("\"spec_version\":\"2.1\""));
         assert!(!stix_str.contains("admin@internal.local"));
+        assert!(!stix_str.contains("sec@internal.local"));
         assert!(stix_str.contains("[REDACTED_EMAIL]"));
 
         let osv = export_osv_advisory(&pkg, &sentry).unwrap();
+        let osv_str = serde_json::to_string(&osv).unwrap();
         assert_eq!(osv["schema_version"], "1.6.0");
         assert_eq!(osv["affected"][0]["package"]["name"], "example-parser");
+        assert!(!osv_str.contains("sec@internal.local"));
     }
 }

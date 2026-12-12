@@ -1,4 +1,7 @@
 import type { SearchProvider } from "./types.js";
+import { assertSafePublicUrl } from "./forager.js";
+
+const SEARCH_TIMEOUT_MS = 8_000;
 
 /** Brave Web Search API adapter (`BRAVE_API_KEY`). */
 export class BraveSearchProvider implements SearchProvider {
@@ -15,6 +18,7 @@ export class BraveSearchProvider implements SearchProvider {
     url.searchParams.set("q", query);
     url.searchParams.set("count", String(Math.min(20, Math.max(1, limit))));
     const resp = await fetch(url, {
+      signal: AbortSignal.timeout(SEARCH_TIMEOUT_MS),
       headers: {
         Accept: "application/json",
         "X-Subscription-Token": this.apiKey,
@@ -44,6 +48,7 @@ export class TavilySearchProvider implements SearchProvider {
   async search(query: string, limit: number): Promise<string[]> {
     const resp = await fetch(this.endpoint, {
       method: "POST",
+      signal: AbortSignal.timeout(SEARCH_TIMEOUT_MS),
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
         api_key: this.apiKey,
@@ -73,6 +78,7 @@ export class ExaSearchProvider implements SearchProvider {
   async search(query: string, limit: number): Promise<string[]> {
     const resp = await fetch(this.endpoint, {
       method: "POST",
+      signal: AbortSignal.timeout(SEARCH_TIMEOUT_MS),
       headers: {
         "content-type": "application/json",
         "x-api-key": this.apiKey,
@@ -93,13 +99,16 @@ export class ExaSearchProvider implements SearchProvider {
 
 /**
  * Zero-API-key RSS / Atom / XML Sitemap discovery provider.
- * Fetches feed or sitemap XML URLs and returns links matching query keywords.
+ * Fetches feed or sitemap XML URLs (with SSRF defense, redirect blocking & timeout)
+ * and returns links matching query keywords.
  */
 export class FeedSitemapSearchProvider implements SearchProvider {
   private readonly feedUrls: string[];
+  private readonly allowPrivateNet: boolean;
 
-  constructor(feedUrls: string[]) {
+  constructor(feedUrls: string[], opts?: { allowPrivateNet?: boolean }) {
     this.feedUrls = feedUrls;
+    this.allowPrivateNet = opts?.allowPrivateNet ?? false;
   }
 
   async search(query: string, limit: number): Promise<string[]> {
@@ -111,11 +120,15 @@ export class FeedSitemapSearchProvider implements SearchProvider {
 
     for (const feed of this.feedUrls) {
       try {
-        const resp = await fetch(feed, {
+        const safe = await assertSafePublicUrl(feed, this.allowPrivateNet);
+        if (!safe) continue;
+        const resp = await fetch(safe.toString(), {
+          signal: AbortSignal.timeout(SEARCH_TIMEOUT_MS),
+          redirect: "manual",
           headers: { accept: "application/xml,text/xml,application/rss+xml,application/atom+xml" },
         });
-        if (!resp.ok) continue;
-        const xml = await resp.text();
+        if (!resp.ok || (resp.status >= 300 && resp.status < 400)) continue;
+        const xml = (await resp.text()).slice(0, 500_000);
         const locs = [
           ...Array.from(xml.matchAll(/<loc>\s*(https?:\/\/[^<\s]+)\s*<\/loc>/gi), (m) => m[1]),
           ...Array.from(xml.matchAll(/<link[^>]*>\s*(https?:\/\/[^<\s]+)\s*<\/link>/gi), (m) => m[1]),

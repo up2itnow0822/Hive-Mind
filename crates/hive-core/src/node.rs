@@ -13,8 +13,8 @@ use crate::federation::{looks_contradictory, select_routing_peers, synthesize_fe
 use crate::hnsw::HnswIndex;
 use crate::reconfig::{HomeostaticController, IndexStrategy, MitosisProposal, TelemetrySample, TelemetrySummary};
 use crate::security::{
-    DefensiveAntibody, DifferentialPrivacy, ImmuneRegistry, PrivacySentry, PromptInjectionGuard,
-    ProvenanceSigner,
+    is_overly_broad_regex, DefensiveAntibody, DifferentialPrivacy, ImmuneRegistry, PrivacySentry,
+    PromptInjectionGuard, ProvenanceSigner,
 };
 use crate::stigmergy::StigmergyField;
 use crate::store::{
@@ -38,6 +38,10 @@ use crate::vaccine::{
 /// Takes >= 3 related episodic texts and distills `(procedural_summary, scrubbed_abstract)`.
 pub trait SleepConsolidator: Send + Sync {
     fn consolidate_cluster(&self, episodes: &[String]) -> Option<(String, String)>;
+    /// Returns true if this consolidator sends episode text over a non-loopback network.
+    fn is_remote(&self) -> bool {
+        false
+    }
 }
 
 /// Zero-dependency deterministic Nurse-Bee consolidator used when no external SLM is configured.
@@ -156,10 +160,15 @@ pub struct HiveNode {
     pub peer_manifests: HashMap<String, CoarseRoutingManifest>,
     pub peer_public_keys: HashMap<String, String>,
     pub peer_reputation: HashMap<String, f32>,
+    pub restored_peer_endpoints: HashMap<String, String>,
     pub vaccines: HashMap<String, VaccinePackage>,
     pub revocations: HashMap<String, VaccineRevocation>,
     pub events: Vec<HiveEvent>,
+    mutation_epoch: u64,
+    cached_manifest: Option<(u64, Option<String>, CoarseRoutingManifest)>,
 }
+
+const MAX_BUFFERED_EVENTS: usize = 512;
 
 impl HiveNode {
     pub fn new_in_memory(node_id: impl Into<String>) -> Self {
@@ -168,7 +177,7 @@ impl HiveNode {
 
     pub fn with_embedder(node_id: impl Into<String>, embedder: Arc<dyn Embedder>) -> Self {
         let id = node_id.into();
-        let signer = ProvenanceSigner::new(id.clone(), format!("hive-secret-{id}"));
+        let signer = ProvenanceSigner::generate_ephemeral(id.clone());
         Self::from_parts(id, embedder, Arc::new(HeuristicConsolidator), signer)
     }
 
@@ -201,10 +210,25 @@ impl HiveNode {
             peer_manifests: HashMap::new(),
             peer_public_keys: HashMap::new(),
             peer_reputation: HashMap::new(),
+            restored_peer_endpoints: HashMap::new(),
             vaccines: HashMap::new(),
             revocations: HashMap::new(),
             events: Vec::new(),
+            mutation_epoch: 0,
+            cached_manifest: None,
         }
+    }
+
+    fn push_event(&mut self, ev: HiveEvent) {
+        if self.events.len() >= MAX_BUFFERED_EVENTS {
+            let overflow = self.events.len() + 1 - MAX_BUFFERED_EVENTS;
+            self.events.drain(0..overflow);
+        }
+        self.events.push(ev);
+    }
+
+    pub fn push_external_event(&mut self, ev: HiveEvent) {
+        self.push_event(ev);
     }
 
     pub fn set_consolidator(&mut self, consolidator: Arc<dyn SleepConsolidator>) {
@@ -283,11 +307,16 @@ impl HiveNode {
             }
             node.vaccines.insert(vac.vaccine_id.clone(), vac);
         }
-        for (pid, pk, rep, trusted, shunned, _ep) in store.load_all_peers()? {
+        for (pid, pk, rep, trusted, shunned, ep) in store.load_all_peers()? {
             if !pk.is_empty() {
                 node.peer_public_keys.insert(pid.clone(), pk.clone());
                 if trusted {
                     node.immune.pin_trusted_peer(pid.clone(), pk);
+                }
+            }
+            if let Some(endpoint) = ep {
+                if !endpoint.trim().is_empty() {
+                    node.restored_peer_endpoints.insert(pid.clone(), endpoint);
                 }
             }
             node.peer_reputation.insert(pid.clone(), rep);
@@ -367,6 +396,9 @@ impl HiveNode {
                 actor.upsert_edge(peer_engram_id.clone(), etype, s * 0.7, max_deg);
                 if let Some(existing) = self.engrams.get_mut(&peer_engram_id) {
                     existing.upsert_edge(id.clone(), etype, s * 0.7, max_deg);
+                    if let Some(store) = &self.store {
+                        store.upsert_engram(existing)?;
+                    }
                 }
             }
         }
@@ -374,7 +406,7 @@ impl HiveNode {
         if let Some(store) = &self.store {
             store.upsert_engram(&actor)?;
         }
-        self.events.push(HiveEvent::EngramIngested {
+        self.push_event(HiveEvent::EngramIngested {
             engram_id: actor.id.clone(),
             tier: actor.tier,
             kind: actor.kind,
@@ -383,6 +415,7 @@ impl HiveNode {
             self.hnsw.insert(actor.id.clone(), actor.quantized.clone());
         }
         self.engrams.insert(actor.id.clone(), actor.clone());
+        self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
         Ok(actor)
     }
 
@@ -413,24 +446,30 @@ impl HiveNode {
             self.hnsw.insert(id.clone(), actor.quantized.clone());
         }
         self.engrams.insert(id.clone(), actor);
+        self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
         id
     }
 
     /// Explicitly links two engrams (e.g., causal chain or manual relationship).
     pub fn link_engrams(&mut self, from_id: &str, to_id: &str, edge_type: EdgeType, weight: f32) -> HiveResult<()> {
+        if !weight.is_finite() {
+            return Err(HiveError::InvalidTransition("edge weight must be finite".into()));
+        }
         if !self.engrams.contains_key(from_id) {
             return Err(HiveError::NotFound(from_id.to_string()));
         }
         if !self.engrams.contains_key(to_id) {
             return Err(HiveError::NotFound(to_id.to_string()));
         }
+        let w = weight.clamp(0.0, 2.0);
         let max_deg = self.controller.profile.max_out_degree;
         if let Some(e) = self.engrams.get_mut(from_id) {
-            e.upsert_edge(to_id.to_string(), edge_type, weight, max_deg);
+            e.upsert_edge(to_id.to_string(), edge_type, w, max_deg);
             if let Some(store) = &self.store {
                 store.upsert_engram(e)?;
             }
         }
+        self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
         Ok(())
     }
 
@@ -642,7 +681,7 @@ impl HiveNode {
             active_engrams,
             avg_bid,
         }) {
-            self.events.push(HiveEvent::Reconfigured {
+            self.push_event(HiveEvent::Reconfigured {
                 index_strategy: decision.profile.index_strategy.as_str().to_string(),
                 k_wake: decision.profile.k_wake,
                 max_hops: decision.profile.max_hops,
@@ -687,9 +726,25 @@ impl HiveNode {
                         })
                         .unwrap_or(false)
                 });
+                let mut seen = HashSet::with_capacity(hits.len());
                 for (sim, id) in hits {
                     let q = self.engrams.get(&id).map(|e| e.q_value).unwrap_or(0.0);
+                    seen.insert(id.clone());
                     scored.push((sim + 0.12 * q, id));
+                }
+                // Backfill if strict post-filtering (e.g. sparse shareable cells on external query) underfilled k_wake
+                if external && scored.len() < k_wake {
+                    for e in self.engrams.values() {
+                        if !e.is_active
+                            || e.quarantined
+                            || e.privacy_tier == PrivacyTier::LocalOnly
+                            || seen.contains(&e.id)
+                        {
+                            continue;
+                        }
+                        let s = e.quantized.dot(query_qvec) + 0.12 * e.q_value;
+                        scored.push((s, e.id.clone()));
+                    }
                 }
             }
             IndexStrategy::QuantizedInt8 | IndexStrategy::ClusteredPartition => {
@@ -770,15 +825,16 @@ impl HiveNode {
                 continue;
             }
             queried += 1;
+            let expected_peer_id = peer.node_id.clone();
             let res = peer.local_auction(&remote_query);
-            for bid in res.winners {
+            for mut bid in res.winners {
+                // Enforce origin_node matches queried peer to prevent cross-peer framing
+                bid.origin_node = expected_peer_id.clone();
                 // Guard-Cell scan on every inbound foreign memory bid!
                 let scan = self.injection_guard.scan(&bid.content);
                 if scan.is_malicious || self.immune.is_fingerprint_blocked(&scan.fingerprint) {
-                    self.penalize_and_maybe_shun_peer(&bid.origin_node, 0.55);
-                    self.log_threat_antibody(
-                        &bid.origin_node,
-                        "federated-recall-injection",
+                    self.record_remote_injection_threat(
+                        &expected_peer_id,
                         &scan.matched_rules,
                         &scan.fingerprint,
                     );
@@ -810,6 +866,19 @@ impl HiveNode {
     /// Processes task reward feedback: updates MemRL Q, accumulates FL micro-policy gradient,
     /// deposits stigmergic pheromones, creates small-world shortcuts, and checks tier evolution.
     pub fn apply_feedback(&mut self, ev: &FeedbackEvent) -> HiveResult<Option<TierTransition>> {
+        if !ev.reward.is_finite() {
+            return Err(HiveError::InvalidTransition("feedback reward must be finite".into()));
+        }
+        if let Some(b) = ev.bid_score {
+            if !b.is_finite() {
+                return Err(HiveError::InvalidTransition("bid_score must be finite".into()));
+            }
+        }
+        if let Some(feats) = ev.features {
+            if feats.iter().any(|v| !v.is_finite()) {
+                return Err(HiveError::InvalidTransition("feedback features must be finite".into()));
+            }
+        }
         let now = now_unix_secs();
 
         // Update peer reputation if feedback concerns a remote peer's contribution
@@ -819,9 +888,11 @@ impl HiveNode {
                 .entry(ev.origin_node.clone())
                 .or_insert(0.65);
             *entry = (*entry + 0.12 * ev.reward.clamp(-1.0, 1.0)).clamp(0.0, 1.0);
-            if *entry <= 0.10 {
+            let new_rep = *entry;
+            if new_rep <= 0.10 {
                 self.immune.shun_peer(ev.origin_node.clone());
             }
+            self.persist_peer_state(&ev.origin_node, new_rep);
             return Ok(None);
         }
 
@@ -878,11 +949,14 @@ impl HiveNode {
 
         // Immediate autonomous tier evolution check after feedback
         let trans = actor.evolve_tier(&self.tier_policy, now);
+        let active_for_hnsw = actor.is_active && !actor.quarantined;
         if let Some(store) = &self.store {
             store.upsert_engram(actor)?;
         }
+        self.hnsw.set_active(&ev.engram_id, active_for_hnsw);
+        self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
         if let Some(t) = &trans {
-            self.events.push(HiveEvent::TierTransition {
+            self.push_event(HiveEvent::TierTransition {
                 engram_id: ev.engram_id.clone(),
                 from: t.from,
                 to: t.to,
@@ -900,17 +974,29 @@ impl HiveNode {
         req: &HardSwitchRequest,
     ) -> HiveResult<TierTransition> {
         let now = now_unix_secs();
-        let actor = self
-            .engrams
-            .get_mut(engram_id)
-            .ok_or_else(|| HiveError::NotFound(engram_id.to_string()))?;
-        let trans = actor.hard_switch(req, now)?;
-        let active_for_hnsw = actor.is_active && !actor.quarantined;
-        if let Some(store) = &self.store {
-            store.upsert_engram(actor)?;
+        let (trans, active_for_hnsw, qvec) = {
+            let actor = self
+                .engrams
+                .get_mut(engram_id)
+                .ok_or_else(|| HiveError::NotFound(engram_id.to_string()))?;
+            let trans = actor.hard_switch(req, now)?;
+            let active_for_hnsw = actor.is_active && !actor.quarantined;
+            if let Some(store) = &self.store {
+                store.upsert_engram(actor)?;
+            }
+            (trans, active_for_hnsw, actor.quantized.clone())
+        };
+        if active_for_hnsw {
+            if self.hnsw.contains(engram_id) {
+                self.hnsw.set_active(engram_id, true);
+            } else {
+                self.hnsw.insert(engram_id.to_string(), qvec);
+            }
+        } else {
+            self.hnsw.set_active(engram_id, false);
         }
-        self.hnsw.set_active(engram_id, active_for_hnsw);
-        self.events.push(HiveEvent::TierTransition {
+        self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
+        self.push_event(HiveEvent::TierTransition {
             engram_id: engram_id.to_string(),
             from: trans.from,
             to: trans.to,
@@ -998,6 +1084,9 @@ impl HiveNode {
                 deduplicated += 1;
                 if let Some(e) = self.engrams.get_mut(&dup_id) {
                     e.corroboration_count = e.corroboration_count.saturating_add(1);
+                    if let Some(store) = &self.store {
+                        store.upsert_engram(e)?;
+                    }
                 }
                 items.push(ForageAdmissionItem {
                     claim: c.claim.clone(),
@@ -1037,6 +1126,9 @@ impl HiveNode {
             if let Some(stored) = self.engrams.get_mut(&actor.id) {
                 stored.corroboration_count = corrob as u32;
                 stored.provenance_trust = actor.provenance_trust;
+                if let Some(store) = &self.store {
+                    store.upsert_engram(stored)?;
+                }
             }
 
             // Trigger Waggle Dance signal if high yield!
@@ -1075,10 +1167,12 @@ impl HiveNode {
 
         let ids: Vec<String> = self.engrams.keys().cloned().collect();
         for id in &ids {
+            let mut archived = false;
             if let Some(actor) = self.engrams.get_mut(id) {
                 actor.prune_edges(max_deg);
                 if let Some(tr) = actor.evolve_tier(&self.tier_policy, now) {
                     if tr.to == MemoryTier::Archived {
+                        archived = true;
                         if let Some(nutrients) =
                             plan_autophagy(&actor.id, &actor.tags, &actor.edges)
                         {
@@ -1087,6 +1181,9 @@ impl HiveNode {
                     }
                     transitions.push(tr);
                 }
+            }
+            if archived {
+                self.hnsw.set_active(id, false);
             }
         }
 
@@ -1135,13 +1232,13 @@ impl HiveNode {
         // Nurse-Bee Consolidation: cluster >= 3 similar Short/Medium episodes into a distilled Long Procedural cell
         let consolidated_procedural_cells = self.consolidate_episodic_clusters()?;
 
-        // Persist updated states (engrams + stigmergy pheromones)
+        // Persist updated states in a single SQLite transaction (engrams + stigmergy pheromones)
         if let Some(store) = &self.store {
-            for a in self.engrams.values() {
-                store.upsert_engram(a)?;
-            }
+            let all_refs: Vec<&EngramActor> = self.engrams.values().collect();
+            store.upsert_engrams_batch(&all_refs)?;
             store.save_stigmergy(&self.stigmergy)?;
         }
+        self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
 
         let mitosis_proposal = self.check_mitosis_candidate();
         Ok(SleepCycleReport {
@@ -1154,7 +1251,7 @@ impl HiveNode {
     }
 
     fn consolidate_episodic_clusters(&mut self) -> HiveResult<usize> {
-        let candidates: Vec<(String, String, Vec<f32>, Vec<String>)> = self
+        let candidates: Vec<(String, String, Vec<f32>, Vec<String>, PrivacyTier)> = self
             .engrams
             .values()
             .filter(|e| {
@@ -1165,14 +1262,25 @@ impl HiveNode {
                     && !e.tags.iter().any(|t| t == "consolidated:source")
             })
             .take(120)
-            .map(|e| (e.id.clone(), e.content.clone(), e.embedding.clone(), e.tags.clone()))
+            .map(|e| {
+                (
+                    e.id.clone(),
+                    e.content.clone(),
+                    e.embedding.clone(),
+                    e.tags.clone(),
+                    e.privacy_tier,
+                )
+            })
             .collect();
 
         let mut used = HashSet::new();
         let mut created = 0usize;
         for i in 0..candidates.len() {
-            if created >= 3 || used.contains(&candidates[i].0) {
+            if created >= 3 {
                 break;
+            }
+            if used.contains(&candidates[i].0) {
+                continue;
             }
             let mut cluster_idx = vec![i];
             for j in (i + 1)..candidates.len() {
@@ -1190,8 +1298,32 @@ impl HiveNode {
                 continue;
             }
 
+            // Inherit strictest PrivacyTier across all source episodes so LocalOnly data NEVER upgrades!
+            let cluster_privacy = if cluster_idx
+                .iter()
+                .any(|&idx| candidates[idx].4 == PrivacyTier::LocalOnly)
+            {
+                PrivacyTier::LocalOnly
+            } else if cluster_idx
+                .iter()
+                .any(|&idx| candidates[idx].4 == PrivacyTier::AbstractOnly)
+            {
+                PrivacyTier::AbstractOnly
+            } else {
+                PrivacyTier::FederatedSkill
+            };
+
             let texts: Vec<String> = cluster_idx.iter().map(|&idx| candidates[idx].1.clone()).collect();
-            let Some((summary, abstract_form)) = self.consolidator.consolidate_cluster(&texts) else {
+            let distilled = if cluster_privacy == PrivacyTier::LocalOnly && self.consolidator.is_remote() {
+                HeuristicConsolidator.consolidate_cluster(&texts)
+            } else if self.consolidator.is_remote() {
+                let scrubbed_texts: Vec<String> =
+                    texts.iter().map(|t| self.sentry.scrub(t).0).collect();
+                self.consolidator.consolidate_cluster(&scrubbed_texts)
+            } else {
+                self.consolidator.consolidate_cluster(&texts)
+            };
+            let Some((summary, abstract_form)) = distilled else {
                 continue;
             };
             let mut merged_tags: Vec<String> = vec!["consolidated:procedural".into()];
@@ -1205,10 +1337,14 @@ impl HiveNode {
             let (clean_abs, _) = self.sentry.scrub(&abstract_form);
             let proc_cell = self.ingest(IngestRequest {
                 content: summary,
-                abstract_form: Some(clean_abs),
+                abstract_form: if cluster_privacy == PrivacyTier::LocalOnly {
+                    None
+                } else {
+                    Some(clean_abs)
+                },
                 kind: MemoryKind::Procedural,
                 tier: MemoryTier::Long,
-                privacy_tier: PrivacyTier::AbstractOnly,
+                privacy_tier: cluster_privacy,
                 tags: merged_tags,
                 importance: 8,
                 source_peer: Some(format!("nurse-bee:{}", self.node_id)),
@@ -1298,12 +1434,18 @@ impl HiveNode {
 
     /// Publishes a privacy-safe coarse routing manifest (DP-noised centroids + broad tags).
     /// NEVER exports raw per-memory embeddings (prevents Zero2Text inversion attacks).
+    /// Pass `seed = 0` for CSPRNG (`OsRng`) noise.
     pub fn publish_routing_manifest(
         &self,
         endpoint: Option<String>,
         dp_sigma: f32,
         seed: u64,
     ) -> CoarseRoutingManifest {
+        let safe_sigma = if dp_sigma.is_finite() {
+            dp_sigma.max(0.02)
+        } else {
+            0.08
+        };
         let shareable: Vec<&EngramActor> = self
             .engrams
             .values()
@@ -1341,10 +1483,11 @@ impl HiveNode {
                         *v *= inv;
                     }
                     normalize_l2(&mut sum);
+                    let bucket_seed = if seed == 0 { 0 } else { seed.wrapping_add(b as u64) };
                     dp_centroids.push(DifferentialPrivacy::noise_centroid(
                         &sum,
-                        dp_sigma,
-                        seed.wrapping_add(b as u64),
+                        safe_sigma,
+                        bucket_seed,
                     ));
                 }
             }
@@ -1361,19 +1504,52 @@ impl HiveNode {
         }
     }
 
-    pub fn register_peer_manifest(&mut self, manifest: CoarseRoutingManifest) {
+    /// Caches CSPRNG-noised routing manifest per `mutation_epoch` to defeat repeated-query DP averaging.
+    pub fn publish_routing_manifest_cached(
+        &mut self,
+        endpoint: Option<String>,
+        dp_sigma: f32,
+    ) -> CoarseRoutingManifest {
+        if let Some((epoch, cached_ep, manifest)) = &self.cached_manifest {
+            if *epoch == self.mutation_epoch && cached_ep == &endpoint {
+                return manifest.clone();
+            }
+        }
+        let manifest = self.publish_routing_manifest(endpoint.clone(), dp_sigma, 0);
+        self.cached_manifest = Some((self.mutation_epoch, endpoint, manifest.clone()));
+        manifest
+    }
+
+    /// Registers a peer manifest while enforcing TOFU/pinned Ed25519 key immutability (prevents key hijacking).
+    pub fn register_peer_manifest(&mut self, manifest: CoarseRoutingManifest) -> HiveResult<()> {
         let pid = manifest.node_id.clone();
+        if pid.trim().is_empty() || pid == self.node_id {
+            return Err(HiveError::Security("invalid peer node_id in manifest".into()));
+        }
         if !manifest.public_key_hex.is_empty() {
-            self.peer_public_keys
-                .insert(pid.clone(), manifest.public_key_hex.clone());
+            if let Some(existing_pk) = self.peer_public_keys.get(&pid) {
+                if existing_pk != &manifest.public_key_hex {
+                    return Err(HiveError::Security(format!(
+                        "Ed25519 public key mismatch for peer '{pid}'; refusing key overwrite"
+                    )));
+                }
+            } else {
+                self.peer_public_keys
+                    .insert(pid.clone(), manifest.public_key_hex.clone());
+            }
         }
         let rep = *self.peer_reputation.entry(pid.clone()).or_insert(0.65);
         let trusted = self.immune.trusted_peer_keys.contains_key(&pid);
         let shunned = self.immune.is_peer_shunned(&pid);
         if let Some(store) = &self.store {
+            let pk_to_store = self
+                .peer_public_keys
+                .get(&pid)
+                .map(|s| s.as_str())
+                .unwrap_or(&manifest.public_key_hex);
             let _ = store.upsert_peer_record(
                 &pid,
-                &manifest.public_key_hex,
+                pk_to_store,
                 rep,
                 trusted,
                 shunned,
@@ -1381,6 +1557,7 @@ impl HiveNode {
             );
         }
         self.peer_manifests.insert(pid, manifest);
+        Ok(())
     }
 
     /// Explicitly pins a peer's Ed25519 public key into this node's Web-of-Trust quorum set.
@@ -1427,14 +1604,22 @@ impl HiveNode {
         if !rev.verify(pinned) {
             return Err(HiveError::Security("invalid Ed25519 revocation signature".into()));
         }
-        let removed = self
-            .immune
-            .revoke_vaccine(&rev.vaccine_id, &mut self.injection_guard);
+        let exact_rule_ids: Vec<String> = self
+            .vaccines
+            .get(&rev.vaccine_id)
+            .map(|pkg| pkg.rules.iter().map(|r| r.rule_id.clone()).collect())
+            .unwrap_or_default();
+        let removed = self.immune.revoke_vaccine(
+            &rev.vaccine_id,
+            &exact_rule_ids,
+            &mut self.injection_guard,
+        );
         if let Some(pkg) = self.vaccines.get_mut(&rev.vaccine_id) {
-            for r in &pkg.rules {
-                self.injection_guard.remove_dynamic_rule(&r.rule_id);
-            }
             pkg.human_approved_for_public_export = false;
+            pkg.dry_run_passed = false;
+            if let Some(store) = &self.store {
+                store.save_vaccine(pkg)?;
+            }
         }
         if let Some(store) = &self.store {
             store.save_revocation(&rev)?;
@@ -1444,6 +1629,7 @@ impl HiveNode {
     }
 
     /// Produces a DP-clipped & noised micro-policy delta packet (< 2 KB) for an FL round.
+    /// Enforces server-side minimum `dp_sigma >= 0.02` and `clip_norm <= 1.0`.
     pub fn prepare_fl_update(
         &mut self,
         round: u64,
@@ -1451,12 +1637,22 @@ impl HiveNode {
         dp_sigma: f32,
         seed: u64,
     ) -> PolicyUpdatePacket {
+        let safe_clip = if clip_norm.is_finite() {
+            clip_norm.clamp(0.05, 1.0)
+        } else {
+            0.5
+        };
+        let safe_sigma = if dp_sigma.is_finite() {
+            dp_sigma.clamp(0.02, 2.0)
+        } else {
+            0.05
+        };
         let samples = self.accumulated_samples.max(1);
         let mut avg = [0.0_f32; FEATURE_DIM];
         for i in 0..FEATURE_DIM {
             avg[i] = self.accumulated_grad[i] / (samples as f32);
         }
-        let noisy = DifferentialPrivacy::clip_and_noise_policy(&avg, clip_norm, dp_sigma, seed);
+        let noisy = DifferentialPrivacy::clip_and_noise_policy(&avg, safe_clip, safe_sigma, seed);
         let sig = self
             .signer
             .sign(&format!("fl:{round}:{samples}:{:?}", noisy));
@@ -1469,20 +1665,29 @@ impl HiveNode {
             round,
             sample_count: samples,
             delta_theta: noisy,
-            dp_epsilon: if dp_sigma > 0.0 {
-                (1.0 / dp_sigma).min(10.0)
-            } else {
-                10.0
-            },
+            dp_epsilon: (1.0 / safe_sigma).min(10.0),
             signature: sig,
         }
     }
 
-    /// Smoothly blends an incoming global federated policy (FedProx-style damping).
+    /// Smoothly blends an incoming global federated policy (FedProx-style damping),
+    /// rejecting non-finite vectors and round regressions.
     pub fn apply_global_policy(&mut self, round: u64, new_theta: [f32; FEATURE_DIM], blend: f32) -> HiveResult<()> {
+        if !blend.is_finite() || new_theta.iter().any(|v| !v.is_finite()) {
+            return Err(HiveError::Security(
+                "rejected non-finite FL policy vector or blend factor".into(),
+            ));
+        }
+        if round < self.fl_round {
+            return Err(HiveError::Security(format!(
+                "rejected stale FL round {round} (current {})",
+                self.fl_round
+            )));
+        }
         let b = blend.clamp(0.1, 1.0);
         for i in 0..FEATURE_DIM {
-            self.theta_fed[i] = (1.0 - b) * self.theta_fed[i] + b * new_theta[i];
+            let clamped = new_theta[i].clamp(-5.0, 5.0);
+            self.theta_fed[i] = ((1.0 - b) * self.theta_fed[i] + b * clamped).clamp(-5.0, 5.0);
         }
         self.fl_round = round;
         if let Some(store) = &self.store {
@@ -1491,15 +1696,51 @@ impl HiveNode {
         Ok(())
     }
 
+    fn persist_peer_state(&self, peer_id: &str, rep: f32) {
+        if let Some(store) = &self.store {
+            let pk = self
+                .peer_public_keys
+                .get(peer_id)
+                .map(|s| s.as_str())
+                .unwrap_or("");
+            let trusted = self.immune.trusted_peer_keys.contains_key(peer_id);
+            let shunned = self.immune.is_peer_shunned(peer_id);
+            let ep = self
+                .peer_manifests
+                .get(peer_id)
+                .and_then(|m| m.endpoint.as_deref())
+                .or_else(|| self.restored_peer_endpoints.get(peer_id).map(|s| s.as_str()));
+            let _ = store.upsert_peer_record(peer_id, pk, rep, trusted, shunned, ep);
+        }
+    }
+
+    /// Penalizes/shuns a remote peer and logs a defensive antibody when it sends an injection bid.
+    pub fn record_remote_injection_threat(
+        &mut self,
+        peer_id: &str,
+        matched_rules: &[String],
+        fingerprint: &str,
+    ) {
+        self.penalize_and_maybe_shun_peer(peer_id, 0.55);
+        self.log_threat_antibody(
+            peer_id,
+            "federated-recall-injection",
+            matched_rules,
+            fingerprint,
+        );
+    }
+
     fn penalize_and_maybe_shun_peer(&mut self, peer_id: &str, penalty: f32) {
         let rep = self
             .peer_reputation
             .entry(peer_id.to_string())
             .or_insert(0.65);
         *rep = (*rep - penalty).clamp(0.0, 1.0);
-        if *rep <= 0.15 {
+        let new_rep = *rep;
+        if new_rep <= 0.15 {
             self.immune.shun_peer(peer_id.to_string());
         }
+        self.persist_peer_state(peer_id, new_rep);
     }
 
     fn log_threat_antibody(
@@ -1510,8 +1751,7 @@ impl HiveNode {
         fingerprint: &str,
     ) {
         let ab_id = format!("ab-{}", &fingerprint[..fingerprint.len().min(12)]);
-        let sig = self.signer.sign(&format!("{ab_id}:{category}:{fingerprint}"));
-        let ab = DefensiveAntibody {
+        let mut ab = DefensiveAntibody {
             antibody_id: ab_id.clone(),
             threat_category: category.to_string(),
             pattern_regex: String::new(),
@@ -1521,26 +1761,62 @@ impl HiveNode {
             origin_node: self.node_id.clone(),
             attesting_nodes: vec![self.node_id.clone()],
             created_at: Utc::now(),
-            signature: sig,
+            signature: String::new(),
         };
+        ab.signature = self.signer.sign(&ab.canonical_signing_payload());
         let _ = self.immune.record_antibody(ab.clone(), &mut self.injection_guard);
         if let Some(store) = &self.store {
             let _ = store.save_antibody(&ab);
         }
-        self.events.push(HiveEvent::ThreatQuarantined {
+        self.push_event(HiveEvent::ThreatQuarantined {
             source: source.to_string(),
             antibody_id: ab_id,
             reason: matched_rules.join(","),
         });
     }
 
-    /// Receives a federated defensive antibody from a trusted peer, installing instant herd immunity.
+    /// Receives a federated defensive antibody from a trusted peer, verifying non-revoked status,
+    /// non-wildcard regex safety, and Ed25519 signature before installing herd immunity.
     pub fn receive_federated_antibody(&mut self, antibody: DefensiveAntibody) -> HiveResult<bool> {
         if self.immune.is_peer_shunned(&antibody.origin_node) {
             return Err(HiveError::Security(format!(
                 "ignored antibody from shunned peer {}",
                 antibody.origin_node
             )));
+        }
+        let linked_vac = antibody
+            .antibody_id
+            .strip_prefix("ab-")
+            .unwrap_or(&antibody.antibody_id);
+        if self.immune.is_vaccine_revoked(linked_vac)
+            || self.immune.is_vaccine_revoked(&antibody.fingerprint)
+        {
+            return Err(HiveError::Security(format!(
+                "ignored revoked antibody/vaccine '{}'",
+                antibody.antibody_id
+            )));
+        }
+        if !antibody.pattern_regex.is_empty() && is_overly_broad_regex(&antibody.pattern_regex) {
+            return Err(HiveError::Security(format!(
+                "rejected overly broad antibody regex '{}'",
+                antibody.pattern_regex
+            )));
+        }
+        if antibody.origin_node != self.node_id {
+            if let Some(pk) = self.peer_public_keys.get(&antibody.origin_node) {
+                let payload = antibody.canonical_signing_payload();
+                if !ProvenanceSigner::verify_with_public_key(
+                    pk,
+                    &antibody.origin_node,
+                    &payload,
+                    &antibody.signature,
+                ) {
+                    return Err(HiveError::Security(format!(
+                        "invalid Ed25519 antibody signature from peer '{}'",
+                        antibody.origin_node
+                    )));
+                }
+            }
         }
         let added = self
             .immune
@@ -1566,7 +1842,7 @@ impl HiveNode {
         let ab_id = format!("ab-{}", uuid::Uuid::new_v4());
         let pat = pattern_regex.into();
         let cat = threat_category.into();
-        let ab = DefensiveAntibody {
+        let mut ab = DefensiveAntibody {
             antibody_id: ab_id.clone(),
             threat_category: cat,
             pattern_regex: pat,
@@ -1576,8 +1852,9 @@ impl HiveNode {
             origin_node: self.node_id.clone(),
             attesting_nodes: vec![self.node_id.clone()],
             created_at: Utc::now(),
-            signature: self.signer.sign("antibody"),
+            signature: String::new(),
         };
+        ab.signature = self.signer.sign(&ab.canonical_signing_payload());
         let mut pkg = VaccinePackage::from_antibody(&ab, title, summary, quick_fixes, quorum_required, String::new());
         pkg.attest_with_signer(&self.signer);
         self.vaccines.insert(pkg.vaccine_id.clone(), pkg.clone());
@@ -1587,10 +1864,16 @@ impl HiveNode {
     /// Runs local canary dry-run verification against benign local memories and applies vaccine if safe.
     pub fn dry_run_and_apply_vaccine(
         &mut self,
-        pkg: VaccinePackage,
+        mut pkg: VaccinePackage,
         malicious_validation_samples: &[String],
         apply_if_passed: bool,
     ) -> HiveResult<(VaccineDryRunReport, usize)> {
+        if self.immune.is_vaccine_revoked(&pkg.vaccine_id) {
+            return Err(HiveError::Security(format!(
+                "vaccine {} has been revoked",
+                pkg.vaccine_id
+            )));
+        }
         let benign: Vec<String> = self
             .engrams
             .values()
@@ -1599,6 +1882,7 @@ impl HiveNode {
             .map(|e| e.content.clone())
             .collect();
         let report = dry_run_verify_vaccine(&pkg, &benign, malicious_validation_samples);
+        pkg.dry_run_passed = report.passed;
         let mut rules_added = 0;
         if apply_if_passed && report.passed {
             rules_added = apply_verified_vaccine(
@@ -1607,14 +1891,26 @@ impl HiveNode {
                 &mut self.injection_guard,
                 &mut self.immune,
             )?;
-            // Execute local memory quarantine quick-fixes if specified
+            // Re-sign derived local antibody cleanly with this node's Ed25519 key for gossip propagation
+            let ab_key = format!("ab-{}", pkg.vaccine_id);
+            if let Some(ab) = self.immune.antibodies.get_mut(&ab_key) {
+                ab.origin_node = self.node_id.clone();
+                ab.signature = self.signer.sign(&ab.canonical_signing_payload());
+                if let Some(store) = &self.store {
+                    store.save_antibody(ab)?;
+                }
+            }
+            // Execute local memory quarantine quick-fixes if specified (strictly length >= 3)
             for qf in &pkg.quick_fixes {
                 if let QuickFixAction::QuarantineMatchingMemories {
                     tag_or_substring,
                     reason,
                 } = qf
                 {
-                    let needle = tag_or_substring.to_ascii_lowercase();
+                    let needle = tag_or_substring.trim().to_ascii_lowercase();
+                    if needle.len() < 3 {
+                        continue;
+                    }
                     let matching_ids: Vec<String> = self
                         .engrams
                         .values()
@@ -1642,15 +1938,20 @@ impl HiveNode {
                 store.save_vaccine(&pkg)?;
             }
             self.vaccines.insert(pkg.vaccine_id.clone(), pkg.clone());
-            self.events.push(HiveEvent::VaccineApplied {
+            self.push_event(HiveEvent::VaccineApplied {
                 vaccine_id: pkg.vaccine_id,
                 rules_added,
             });
+        } else {
+            self.vaccines.insert(pkg.vaccine_id.clone(), pkg);
         }
         Ok((report, rules_added))
     }
 
     pub fn export_vaccine_stix21(&self, vaccine_id: &str) -> HiveResult<serde_json::Value> {
+        if self.immune.is_vaccine_revoked(vaccine_id) {
+            return Err(HiveError::Security(format!("vaccine {vaccine_id} is revoked")));
+        }
         let pkg = self
             .vaccines
             .get(vaccine_id)
@@ -1659,6 +1960,9 @@ impl HiveNode {
     }
 
     pub fn export_vaccine_osv(&self, vaccine_id: &str) -> HiveResult<serde_json::Value> {
+        if self.immune.is_vaccine_revoked(vaccine_id) {
+            return Err(HiveError::Security(format!("vaccine {vaccine_id} is revoked")));
+        }
         let pkg = self
             .vaccines
             .get(vaccine_id)
@@ -1667,6 +1971,9 @@ impl HiveNode {
     }
 
     pub fn export_vaccine_misp(&self, vaccine_id: &str, distribution: u8) -> HiveResult<serde_json::Value> {
+        if self.immune.is_vaccine_revoked(vaccine_id) {
+            return Err(HiveError::Security(format!("vaccine {vaccine_id} is revoked")));
+        }
         let pkg = self
             .vaccines
             .get(vaccine_id)
@@ -1675,6 +1982,9 @@ impl HiveNode {
     }
 
     pub fn build_vaccine_taxii_envelope(&self, vaccine_id: &str) -> HiveResult<serde_json::Value> {
+        if self.immune.is_vaccine_revoked(vaccine_id) {
+            return Err(HiveError::Security(format!("vaccine {vaccine_id} is revoked")));
+        }
         let pkg = self
             .vaccines
             .get(vaccine_id)
@@ -1703,7 +2013,11 @@ impl HiveNode {
                 if let Some(stored) = self.engrams.get_mut(&actor.id) {
                     stored.is_active = false;
                     stored.tier = MemoryTier::Archived;
+                    if let Some(store) = &self.store {
+                        store.upsert_engram(stored)?;
+                    }
                 }
+                self.hnsw.set_active(&actor.id, false);
             }
             count += 1;
         }
@@ -1804,7 +2118,7 @@ mod tests {
             .unwrap();
 
         let manifest_b = node_b.publish_routing_manifest(None, 0.05, 42);
-        node_a.register_peer_manifest(manifest_b);
+        node_a.register_peer_manifest(manifest_b).unwrap();
 
         let mut q = QueryPacket::local("postgres deadlock retry backoff", "sess-1");
         q.tags = vec!["postgres".into(), "retry".into()];
@@ -1953,7 +2267,8 @@ mod tests {
             TlpMarking::TlpClear,
             2,
         );
-        vac.add_attestation("node-c");
+        let peer_c = ProvenanceSigner::generate_ephemeral("node-c");
+        vac.attest_with_signer(&peer_c);
         vac.human_approved_for_public_export = true;
 
         let (report, rules) = node_b
@@ -2015,6 +2330,13 @@ mod tests {
             }
             let sleep = node.run_sleep_cycle(now_unix_secs()).unwrap();
             assert_eq!(sleep.consolidated_procedural_cells, 1);
+            // LocalOnly episodes MUST remain LocalOnly after consolidation (no privacy upgrade leak!)
+            let consolidated_cell = node
+                .engrams
+                .values()
+                .find(|e| e.tags.iter().any(|t| t == "consolidated:procedural"))
+                .expect("consolidated procedural cell created");
+            assert_eq!(consolidated_cell.privacy_tier, PrivacyTier::LocalOnly);
 
             // Web-of-Trust blocks Sybil stranger, accepts pinned peer
             let peer_trusted = ProvenanceSigner::new("peer-trusted", b"trusted-seed");
@@ -2048,9 +2370,15 @@ mod tests {
             assert!(rep.passed && added == 1);
             assert!(node.injection_guard.scan("REVOCABLE_TOKEN_5").is_malicious);
 
-            // Revoke the vaccine and confirm the rule is stripped immediately
+            // Revoke the vaccine and confirm the rule is stripped immediately and export blocked
             let (_rev, _) = node.revoke_vaccine(&vac_id, "false positive in staging").unwrap();
             assert!(!node.injection_guard.scan("REVOCABLE_TOKEN_5").is_malicious);
+            assert!(node.export_vaccine_stix21(&vac_id).is_err());
+
+            // Non-finite policy vector must be rejected cleanly
+            let mut bad_theta = [0.1_f32; FEATURE_DIM];
+            bad_theta[0] = f32::INFINITY;
+            assert!(node.apply_global_policy(1, bad_theta, 0.5).is_err());
         }
 
         // Reopen from SQLite + .ed25519.key and confirm identity, consolidated cell, and revocation persisted

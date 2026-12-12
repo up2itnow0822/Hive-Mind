@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::sync::Mutex;
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 
 use crate::engram::EngramActor;
 use crate::security::DefensiveAntibody;
@@ -111,6 +111,45 @@ impl HiveStore {
             ],
         )
         .map_err(|e| HiveError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn upsert_engrams_batch(&self, actors: &[&EngramActor]) -> HiveResult<()> {
+        if actors.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "INSERT INTO engrams (id, payload_json, tier, is_active, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT(id) DO UPDATE SET
+                       payload_json = excluded.payload_json,
+                       tier = excluded.tier,
+                       is_active = excluded.is_active,
+                       updated_at = excluded.updated_at",
+                )
+                .map_err(|e| HiveError::Storage(e.to_string()))?;
+            for actor in actors {
+                let json = serde_json::to_string(actor)?;
+                stmt.execute(params![
+                    actor.id,
+                    json,
+                    actor.tier.as_str(),
+                    if actor.is_active { 1 } else { 0 },
+                    actor.last_activated_at
+                ])
+                .map_err(|e| HiveError::Storage(e.to_string()))?;
+            }
+        }
+        tx.commit().map_err(|e| HiveError::Storage(e.to_string()))?;
         Ok(())
     }
 
@@ -395,9 +434,13 @@ pub struct ImportedMemoryEntry {
     pub tags: Vec<String>,
 }
 
-/// Reads entries from a `memory-system` SQLite database (`data/memory.db`, `memory_entries` table).
+/// Reads entries strictly read-only from a `memory-system` SQLite database (`data/memory.db`).
 pub fn read_memory_system_db(path: impl AsRef<Path>) -> HiveResult<Vec<ImportedMemoryEntry>> {
-    let conn = Connection::open(path).map_err(|e| HiveError::Storage(e.to_string()))?;
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| HiveError::Storage(e.to_string()))?;
     let mut stmt = conn
         .prepare(
             "SELECT content, COALESCE(entry_type, 'fact'), COALESCE(importance, 5), COALESCE(is_active, 1)

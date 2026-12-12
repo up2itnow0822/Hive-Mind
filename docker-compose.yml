@@ -12,7 +12,7 @@ services:
       - --gossip-interval-secs=5
       - --require-peer-auth
     ports:
-      - "7711:7701"
+      - "127.0.0.1:7711:7701"
     volumes:
       - hive_alpha_data:/data
     networks:
@@ -31,7 +31,7 @@ services:
       - --gossip-interval-secs=5
       - --require-peer-auth
     ports:
-      - "7712:7701"
+      - "127.0.0.1:7712:7701"
     volumes:
       - hive_beta_data:/data
     networks:
@@ -50,7 +50,7 @@ services:
       - --gossip-interval-secs=5
       - --require-peer-auth
     ports:
-      - "7713:7701"
+      - "127.0.0.1:7713:7701"
     volumes:
       - hive_gamma_data:/data
     networks:

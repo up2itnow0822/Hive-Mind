@@ -7,6 +7,7 @@ import {
   FeedSitemapSearchProvider,
   CompositeSearchProvider,
 } from "./search.js";
+import { LiveHttpFetcher } from "./forager.js";
 
 describe("Pluggable live SearchProviders", () => {
   let server: http.Server;
@@ -50,12 +51,22 @@ describe("Pluggable live SearchProviders", () => {
       new BraveSearchProvider("k1", `${baseUrl}/brave`),
       new TavilySearchProvider("k2", `${baseUrl}/tavily`),
       new ExaSearchProvider("k3", `${baseUrl}/exa`),
-      new FeedSitemapSearchProvider([`${baseUrl}/sitemap.xml`]),
+      new FeedSitemapSearchProvider([`${baseUrl}/sitemap.xml`], { allowPrivateNet: true }),
     ]);
     const urls = await composite.search("rust federated memory", 10);
     expect(urls).toContain("https://brave.example/a");
     expect(urls).toContain("https://tavily.example/b");
     expect(urls).toContain("https://exa.example/c");
     expect(urls).toContain("https://docs.example/rust-federated-memory");
+  });
+
+  it("blocks SSRF attempts against loopback and cloud metadata by default", async () => {
+    const fetcher = new LiveHttpFetcher();
+    expect(await fetcher.fetchPage(`${baseUrl}/sitemap.xml`, 2000)).toBeNull();
+    expect(await fetcher.fetchPage("http://169.254.169.254/latest/meta-data", 2000)).toBeNull();
+    expect(await fetcher.fetchPage("http://[::ffff:169.254.169.254]/", 2000)).toBeNull();
+
+    const feed = new FeedSitemapSearchProvider([`${baseUrl}/sitemap.xml`]);
+    expect(await feed.search("rust", 5)).toEqual([]);
   });
 });

@@ -1,10 +1,27 @@
-use axum::response::Html;
+use axum::http::{header, HeaderMap, HeaderValue};
+use axum::response::{Html, IntoResponse};
 
 /// Embedded zero-build Live Hive Visualizer UI served directly from `hived` at `GET /ui`.
-/// Includes an interactive HTML5 Canvas force-directed Swarm Graph, live Recall Auction console,
-/// 1-click Perm/Quarantine Hard-Switch controls, Homeostatic telemetry, and live `/v1/events` WS feed.
-pub async fn visualizer_html() -> Html<&'static str> {
-    Html(HIVE_UI_HTML)
+/// Includes strict CSP & anti-framing headers, an interactive HTML5 Canvas force-directed Swarm Graph,
+/// live Recall Auction console, 1-click Perm/Quarantine Hard-Switch controls, Homeostatic telemetry,
+/// and a debounced live `/v1/events` WS feed.
+pub async fn visualizer_html() -> impl IntoResponse {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'",
+        ),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::X_FRAME_OPTIONS,
+        HeaderValue::from_static("DENY"),
+    );
+    (headers, Html(HIVE_UI_HTML))
 }
 
 const HIVE_UI_HTML: &str = r#"<!doctype html>
@@ -175,18 +192,44 @@ const HIVE_UI_HTML: &str = r#"<!doctype html>
   </div>
 
 <script>
-const esc = (s) => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const TIER_COLORS = { perm:'#fbbf24', long:'#c084fc', medium:'#60a5fa', short:'#2dd4bf', temp:'#94a3b8', archived:'#f87171' };
 let graphNodes = [];
 let graphEdges = [];
 let pulseIds = new Set();
+let refreshTimer = null;
+
+function apiHeaders(extra = {}) {
+  const tok = sessionStorage.getItem('hive_api_token');
+  return tok ? { ...extra, Authorization: 'Bearer ' + tok } : extra;
+}
+
+function scheduleRefresh() {
+  if (refreshTimer) return;
+  refreshTimer = setTimeout(() => {
+    refreshTimer = null;
+    refreshAll().catch(() => {});
+  }, 250);
+}
+
+async function apiFetch(url, opts = {}) {
+  const resp = await fetch(url, { ...opts, headers: apiHeaders(opts.headers || {}) });
+  if (resp.status === 401 && !sessionStorage.getItem('hive_api_token')) {
+    const entered = window.prompt('This HiveNode requires an API Bearer token:');
+    if (entered) {
+      sessionStorage.setItem('hive_api_token', entered.trim());
+      return fetch(url, { ...opts, headers: apiHeaders(opts.headers || {}) });
+    }
+  }
+  return resp;
+}
 
 async function refreshAll() {
   const [st, engs, abs, gr] = await Promise.all([
-    fetch('/v1/status').then(r => r.json()),
-    fetch('/v1/engrams').then(r => r.json()),
-    fetch('/v1/immune/antibodies').then(r => r.json()),
-    fetch('/v1/graph').then(r => r.json()),
+    apiFetch('/v1/status').then(r => r.json()),
+    apiFetch('/v1/engrams?limit=100').then(r => r.json()),
+    apiFetch('/v1/immune/antibodies').then(r => r.json()),
+    apiFetch('/v1/graph').then(r => r.json()),
   ]);
   document.getElementById('nodeId').textContent = st.node_id;
   document.getElementById('pubKey').textContent = 'ed25519:' + (st.public_key_hex || '').slice(0, 12);
@@ -209,8 +252,8 @@ async function refreshAll() {
       <td><span class="qbar"><span class="qfill" style="width:${Math.round(e.q_value*100)}%"></span></span>${e.q_value.toFixed(2)}</td>
       <td><span class="pill">${esc(e.privacy_tier)}</span></td>
       <td style="white-space:nowrap;">
-        <button class="sec" onclick="hardSwitch('${esc(e.id)}','perm',false)">Perm</button>
-        <button class="sec danger" onclick="hardSwitch('${esc(e.id)}','temp',true)">Quarantine</button>
+        <button class="sec" data-action="hard-switch" data-id="${esc(e.id)}" data-target="perm" data-quarantine="false">Perm</button>
+        <button class="sec danger" data-action="hard-switch" data-id="${esc(e.id)}" data-target="temp" data-quarantine="true">Quarantine</button>
       </td>
     </tr>
   `).join('');
@@ -298,6 +341,15 @@ function stepAndDrawGraph() {
   requestAnimationFrame(stepAndDrawGraph);
 }
 
+document.addEventListener('click', (ev) => {
+  const btn = ev.target.closest('button[data-action="hard-switch"]');
+  if (!btn) return;
+  const id = btn.getAttribute('data-id');
+  const target = btn.getAttribute('data-target');
+  const quarantine = btn.getAttribute('data-quarantine') === 'true';
+  if (id && target) hardSwitch(id, target, quarantine);
+});
+
 document.getElementById('swarmGraph').addEventListener('click', (ev) => {
   const rect = ev.target.getBoundingClientRect();
   const x = (ev.clientX - rect.left) * (ev.target.width / rect.width);
@@ -307,8 +359,8 @@ document.getElementById('swarmGraph').addEventListener('click', (ev) => {
     document.getElementById('selectedNode').innerHTML =
       `<span class="tier-badge tier-${esc(hit.tier)}">${esc(hit.tier)}</span> ` +
       `<strong>Q=${hit.q_value.toFixed(2)}</strong> · ${esc(hit.label)} ` +
-      `<button class="sec" onclick="hardSwitch('${esc(hit.id)}','perm',false)">Pin Perm</button> ` +
-      `<button class="sec danger" onclick="hardSwitch('${esc(hit.id)}','temp',true)">Quarantine</button>`;
+      `<button class="sec" data-action="hard-switch" data-id="${esc(hit.id)}" data-target="perm" data-quarantine="false">Pin Perm</button> ` +
+      `<button class="sec danger" data-action="hard-switch" data-id="${esc(hit.id)}" data-target="temp" data-quarantine="true">Quarantine</button>`;
   }
 });
 
@@ -317,7 +369,7 @@ async function quickIngest() {
   const content = el.value.trim();
   if (!content) return;
   const tier = document.getElementById('ingestTier').value;
-  await fetch('/v1/ingest', {
+  await apiFetch('/v1/ingest', {
     method: 'POST', headers: {'content-type':'application/json'},
     body: JSON.stringify({ content, kind: 'fact', tier, privacy_tier: 'local_only', tags: [], importance: tier === 'perm' ? 10 : 6 })
   });
@@ -329,7 +381,7 @@ async function runRecall() {
   const q = document.getElementById('recallInput').value.trim();
   if (!q) return;
   const sla = document.getElementById('slaSelect').value;
-  const res = await fetch('/v1/recall', {
+  const res = await apiFetch('/v1/recall', {
     method: 'POST', headers: {'content-type':'application/json'},
     body: JSON.stringify({
       query_id: '', query_text: q, desired_kind: null, tags: [],
@@ -348,7 +400,7 @@ async function runRecall() {
 }
 
 async function hardSwitch(id, target, quarantine) {
-  await fetch(`/v1/engrams/${encodeURIComponent(id)}/hard-switch`, {
+  await apiFetch(`/v1/engrams/${encodeURIComponent(id)}/hard-switch`, {
     method: 'POST', headers: {'content-type':'application/json'},
     body: JSON.stringify({ target, lock: target === 'perm', quarantine, reason: 'ui_hard_switch' })
   });
@@ -356,7 +408,7 @@ async function hardSwitch(id, target, quarantine) {
 }
 
 async function triggerSleep() {
-  const res = await fetch('/v1/sleep', { method: 'POST' }).then(r => r.json());
+  const res = await apiFetch('/v1/sleep', { method: 'POST' }).then(r => r.json());
   const feed = document.getElementById('eventFeed');
   const el = document.createElement('div');
   el.className = 'event-item reconfig';
@@ -367,7 +419,9 @@ async function triggerSleep() {
 
 function connectWs() {
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-  const ws = new WebSocket(`${proto}://${location.host}/v1/events`);
+  const tok = sessionStorage.getItem('hive_api_token');
+  const qs = tok ? `?token=${encodeURIComponent(tok)}` : '';
+  const ws = new WebSocket(`${proto}://${location.host}/v1/events${qs}`);
   const badge = document.getElementById('wsState');
   ws.onopen = () => { badge.textContent = 'WS: live'; badge.className = 'pill live'; };
   ws.onclose = () => { badge.textContent = 'WS: reconnecting'; badge.className = 'pill'; setTimeout(connectWs, 1500); };
@@ -380,7 +434,7 @@ function connectWs() {
     el.textContent = `[${new Date().toLocaleTimeString()}] ${ev.event_type}: ${JSON.stringify(ev)}`;
     feed.prepend(el);
     while (feed.children.length > 40) feed.removeChild(feed.lastChild);
-    refreshAll();
+    scheduleRefresh();
   };
 }
 

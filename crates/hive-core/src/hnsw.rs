@@ -14,14 +14,16 @@ struct ScoredIdx {
 
 impl PartialEq for ScoredIdx {
     fn eq(&self, other: &Self) -> bool {
-        self.idx == other.idx
+        self.idx == other.idx && self.score.to_bits() == other.score.to_bits()
     }
 }
 impl Eq for ScoredIdx {}
 
 impl Ord for ScoredIdx {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.score.total_cmp(&other.score)
+        self.score
+            .total_cmp(&other.score)
+            .then_with(|| self.idx.cmp(&other.idx))
     }
 }
 impl PartialOrd for ScoredIdx {
@@ -35,13 +37,13 @@ struct MinScoredIdx(ScoredIdx);
 
 impl PartialEq for MinScoredIdx {
     fn eq(&self, other: &Self) -> bool {
-        self.0.idx == other.0.idx
+        self.0 == other.0
     }
 }
 impl Eq for MinScoredIdx {}
 impl Ord for MinScoredIdx {
     fn cmp(&self, other: &Self) -> Ordering {
-        other.0.score.total_cmp(&self.0.score)
+        other.0.cmp(&self.0)
     }
 }
 impl PartialOrd for MinScoredIdx {
@@ -107,6 +109,10 @@ impl HnswIndex {
         if let Some(&idx) = self.id_to_idx.get(id) {
             self.nodes[idx].deleted = true;
         }
+    }
+
+    pub fn contains(&self, id: &str) -> bool {
+        self.id_to_idx.contains_key(id)
     }
 
     pub fn set_active(&mut self, id: &str, active: bool) {
