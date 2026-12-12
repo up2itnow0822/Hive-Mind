@@ -3,7 +3,9 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::security::{DefensiveAntibody, ImmuneRegistry, PrivacySentry, PromptInjectionGuard};
+use crate::security::{
+    DefensiveAntibody, ImmuneRegistry, PrivacySentry, PromptInjectionGuard, ProvenanceSigner,
+};
 use crate::types::{HiveError, HiveResult, TlpMarking};
 
 /// Declarative Guard-Cell detection rule shipped inside a Vaccine Package.
@@ -43,6 +45,14 @@ pub enum QuickFixAction {
     },
 }
 
+/// Cryptographic Ed25519 quorum attestation signed by an independent sovereign HiveNode.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VaccineAttestation {
+    pub node_id: String,
+    pub public_key_hex: String,
+    pub signature_hex: String,
+}
+
 /// Quorum-signed remediation / update package ("Vaccine") for collective hive immunity.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VaccinePackage {
@@ -55,6 +65,8 @@ pub struct VaccinePackage {
     pub rules: Vec<VaccineRule>,
     pub quick_fixes: Vec<QuickFixAction>,
     pub attesting_nodes: Vec<String>,
+    #[serde(default)]
+    pub attestations: Vec<VaccineAttestation>,
     pub quorum_required: usize,
     pub human_approved_for_public_export: bool,
     pub created_at: DateTime<Utc>,
@@ -88,6 +100,7 @@ impl VaccinePackage {
             rules,
             quick_fixes,
             attesting_nodes: antibody.attesting_nodes.clone(),
+            attestations: Vec::new(),
             quorum_required: quorum_required.max(1),
             human_approved_for_public_export: false,
             created_at: Utc::now(),
@@ -95,11 +108,61 @@ impl VaccinePackage {
         }
     }
 
+    pub fn canonical_signing_payload(&self) -> String {
+        let rule_pats: Vec<&str> = self.rules.iter().map(|r| r.pattern_regex.as_str()).collect();
+        format!(
+            "vaccine:{}:{}:{}:{}",
+            self.vaccine_id,
+            self.threat_category,
+            self.tlp.stix_label(),
+            rule_pats.join("|")
+        )
+    }
+
     pub fn add_attestation(&mut self, node_id: impl Into<String>) {
         let id = node_id.into();
         if !self.attesting_nodes.contains(&id) {
             self.attesting_nodes.push(id);
         }
+    }
+
+    /// Adds a verifiable Ed25519 signature attestation from `signer`.
+    pub fn attest_with_signer(&mut self, signer: &ProvenanceSigner) {
+        let id = signer.node_id().to_string();
+        self.add_attestation(id.clone());
+        let payload = self.canonical_signing_payload();
+        let sig = signer.sign(&payload);
+        if !self.attestations.iter().any(|a| a.node_id == id) {
+            self.attestations.push(VaccineAttestation {
+                node_id: id,
+                public_key_hex: signer.public_key_hex().to_string(),
+                signature_hex: sig.clone(),
+            });
+        }
+        if self.signature.is_empty() {
+            self.signature = sig;
+        }
+    }
+
+    /// Verifies every attached Ed25519 attestation signature; returns error if any signature is forged.
+    pub fn verify_attached_signatures(&self) -> Result<usize, String> {
+        let payload = self.canonical_signing_payload();
+        let mut verified = 0usize;
+        for att in &self.attestations {
+            if !ProvenanceSigner::verify_with_public_key(
+                &att.public_key_hex,
+                &att.node_id,
+                &payload,
+                &att.signature_hex,
+            ) {
+                return Err(format!(
+                    "invalid Ed25519 attestation signature from node '{}'",
+                    att.node_id
+                ));
+            }
+            verified += 1;
+        }
+        Ok(verified)
     }
 
     pub fn has_quorum(&self) -> bool {
@@ -126,7 +189,11 @@ pub fn dry_run_verify_vaccine(
     malicious_samples: &[String],
 ) -> VaccineDryRunReport {
     let quorum_met = pkg.has_quorum();
+    let sig_check = pkg.verify_attached_signatures();
     let mut invalid_regex_errors = Vec::new();
+    if let Err(sig_err) = &sig_check {
+        invalid_regex_errors.push(sig_err.clone());
+    }
     let mut compiled = Vec::new();
 
     for rule in &pkg.rules {
@@ -378,12 +445,17 @@ pub fn export_osv_advisory(pkg: &VaccinePackage, sentry: &PrivacySentry) -> Hive
     }))
 }
 
-fn validate_public_export_gates(pkg: &VaccinePackage, sentry: &PrivacySentry) -> HiveResult<()> {
+pub fn validate_public_export_gates(pkg: &VaccinePackage, sentry: &PrivacySentry) -> HiveResult<()> {
     if !pkg.has_quorum() {
         return Err(HiveError::Security(format!(
             "public threat export blocked: quorum not met ({}/{})",
             pkg.attesting_nodes.len(),
             pkg.quorum_required
+        )));
+    }
+    if let Err(sig_err) = pkg.verify_attached_signatures() {
+        return Err(HiveError::Security(format!(
+            "public threat export blocked: {sig_err}"
         )));
     }
     if !pkg.human_approved_for_public_export {
@@ -433,6 +505,7 @@ mod tests {
                 advisory_summary: "Upgrade to sanitize script directives".into(),
             }],
             attesting_nodes: vec!["node-a".into(), "node-b".into()],
+            attestations: vec![],
             quorum_required: 2,
             human_approved_for_public_export: true,
             created_at: Utc::now(),

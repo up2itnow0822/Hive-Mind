@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
-use hmac::{Hmac, Mac};
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use rand::Rng;
 use rand_chacha::{rand_core::SeedableRng, ChaCha8Rng};
 use regex::Regex;
@@ -9,8 +9,6 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::types::{TlpMarking, FEATURE_DIM};
-
-type HmacSha256 = Hmac<Sha256>;
 
 /// Deterministic PII, secret, and private-path scrubber guarding all outbound hive data.
 #[derive(Debug, Clone)]
@@ -202,32 +200,77 @@ impl PromptInjectionGuard {
     }
 }
 
-/// Cryptographic HMAC-SHA256 provenance signer for bids, FL updates, antibodies, and vaccines.
+/// Asymmetric Ed25519 cryptographic provenance signer for sovereign peer identity,
+/// recall bids, FL updates, defensive antibodies, and multi-node quorum Vaccine attestations.
 #[derive(Debug, Clone)]
 pub struct ProvenanceSigner {
     node_id: String,
-    secret_key: Vec<u8>,
+    signing_key: SigningKey,
+    public_key_hex: String,
 }
 
 impl ProvenanceSigner {
+    /// Derives a deterministic Ed25519 keypair from `secret` (e.g., node seed/config).
     pub fn new(node_id: impl Into<String>, secret: impl AsRef<[u8]>) -> Self {
+        let id = node_id.into();
+        let mut hasher = Sha256::new();
+        hasher.update(b"hive-mind-ed25519-v1:");
+        hasher.update(id.as_bytes());
+        hasher.update(b":");
+        hasher.update(secret.as_ref());
+        let seed_bytes: [u8; 32] = hasher.finalize().into();
+        let signing_key = SigningKey::from_bytes(&seed_bytes);
+        let public_key_hex = hex::encode(signing_key.verifying_key().to_bytes());
         Self {
-            node_id: node_id.into(),
-            secret_key: secret.as_ref().to_vec(),
+            node_id: id,
+            signing_key,
+            public_key_hex,
         }
     }
 
+    pub fn node_id(&self) -> &str {
+        &self.node_id
+    }
+
+    pub fn public_key_hex(&self) -> &str {
+        &self.public_key_hex
+    }
+
     pub fn sign(&self, payload: &str) -> String {
-        let mut mac = HmacSha256::new_from_slice(&self.secret_key)
-            .expect("HMAC accepts any key length");
-        mac.update(self.node_id.as_bytes());
-        mac.update(b":");
-        mac.update(payload.as_bytes());
-        hex::encode(mac.finalize().into_bytes())
+        let msg = format!("{}:{payload}", self.node_id);
+        let sig = self.signing_key.sign(msg.as_bytes());
+        hex::encode(sig.to_bytes())
     }
 
     pub fn verify(&self, payload: &str, sig_hex: &str) -> bool {
-        self.sign(payload) == sig_hex
+        Self::verify_with_public_key(&self.public_key_hex, &self.node_id, payload, sig_hex)
+    }
+
+    /// Verifies a peer's Ed25519 signature purely from its advertised public key (zero shared secrets).
+    pub fn verify_with_public_key(
+        public_key_hex: &str,
+        node_id: &str,
+        payload: &str,
+        sig_hex: &str,
+    ) -> bool {
+        let Ok(pk_bytes) = hex::decode(public_key_hex) else {
+            return false;
+        };
+        let Ok(pk_arr): Result<[u8; 32], _> = pk_bytes.try_into() else {
+            return false;
+        };
+        let Ok(verifying_key) = VerifyingKey::from_bytes(&pk_arr) else {
+            return false;
+        };
+        let Ok(sig_bytes) = hex::decode(sig_hex) else {
+            return false;
+        };
+        let Ok(sig_arr): Result<[u8; 64], _> = sig_bytes.try_into() else {
+            return false;
+        };
+        let sig = Signature::from_bytes(&sig_arr);
+        let msg = format!("{node_id}:{payload}");
+        verifying_key.verify(msg.as_bytes(), &sig).is_ok()
     }
 }
 
@@ -382,5 +425,32 @@ mod tests {
             .add_dynamic_rule("ab-omega".into(), r"EXFIL_MARKER_OMEGA_\d+")
             .unwrap();
         assert!(guard.scan(novel).is_malicious);
+    }
+
+    #[test]
+    fn ed25519_signer_verifies_asymmetrically_and_rejects_tampering() {
+        let signer = ProvenanceSigner::new("node-alpha", b"seed-alpha");
+        let other = ProvenanceSigner::new("node-beta", b"seed-beta");
+        let sig = signer.sign("vaccine:vac-123");
+        assert!(ProvenanceSigner::verify_with_public_key(
+            signer.public_key_hex(),
+            "node-alpha",
+            "vaccine:vac-123",
+            &sig
+        ));
+        // Tampered payload rejected
+        assert!(!ProvenanceSigner::verify_with_public_key(
+            signer.public_key_hex(),
+            "node-alpha",
+            "vaccine:vac-999",
+            &sig
+        ));
+        // Wrong peer public key rejected
+        assert!(!ProvenanceSigner::verify_with_public_key(
+            other.public_key_hex(),
+            "node-alpha",
+            "vaccine:vac-123",
+            &sig
+        ));
     }
 }

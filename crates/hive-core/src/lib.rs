@@ -6,6 +6,7 @@ pub mod reconfig;
 pub mod security;
 pub mod stigmergy;
 pub mod store;
+pub mod taxii;
 pub mod tiers;
 pub mod types;
 pub mod vaccine;
@@ -30,7 +31,8 @@ pub use types::{
     MemoryTier, PolicyUpdatePacket, PrivacyTier, QueryPacket, RecallBid, RecallCoalition,
     SlaBudget, TlpMarking, TrustZone, FEATURE_DIM,
 };
+pub use taxii::{build_taxii21_envelope, export_misp_event, MispPushRequest, TaxiiPushRequest};
 pub use vaccine::{
     dry_run_verify_vaccine, export_osv_advisory, export_stix21_bundle, QuickFixAction,
-    VaccineDryRunReport, VaccinePackage, VaccineRule,
+    VaccineAttestation, VaccineDryRunReport, VaccinePackage, VaccineRule,
 };
