@@ -4,6 +4,34 @@ All notable changes to **HIVE MIND** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.2] - 2026-12-12 — Trust Closure
+
+Focused corrective release addressing every finding from Independent Evaluator Checkpoint #2 (`59/100`) prior to `v1.2.0` commercial P1 development:
+
+### Fixed & Hardened
+- **Centralized Governed Outbound Transport (`crates/hive-node/src/egress.rs`, `P0.3`):**
+  - Encapsulated `reqwest::Client` privately inside `GovernedHttpClient` and removed `pub http: reqwest::Client` from `AppState` so no route, startup task, or gossip loop can bypass centralized enforcement.
+  - Closed the startup `--peers` bootstrap discovery bypass (`crates/hive-node/src/main.rs`) by routing bootstrap manifest fetches through `GovernedHttpClient::governed_get(OutboundGate::PeerDiscovery)`.
+  - Enforced mandatory durable SQLite pre-send audit logging (`record_egress_durable`) for all governed outbound HTTP calls (aborting with zero wire hits on in-memory nodes without `--db` or on SQLite write failure).
+  - Replaced all hand-maintained `fields_sent` lists across FL, immune, TAXII, and MISP with mechanical `extract_wire_json_fields` derived directly from the single serialized wire payload.
+  - Separated authorized pre-send `total_bytes_sent` from HTTP `2xx` `confirmed_bytes_sent` in `egress_lifetime_stats` (with safe pre-seed `ALTER TABLE` migration for upgrading `v1.1.x` databases).
+  - Added receiver-observed negative test (`api::tests::governed_egress_blocks_wire_requests_on_denial_startup_missing_store_revocation_and_audit_failure`) proving `0` wire requests under startup `local_only`, missing SQLite store, API denial, FL disabled, instant consent revocation, and dropped `egress_audit` table.
+- **Single-Manifest Verified-Rollback Restore (`crates/hive-core/src/backup.rs`, `P0.4`):**
+  - Passed the exact in-memory authenticated `BackupManifest` from `verify_backup_anchored_internal` straight into `restore_backup_anchored`, eliminating the second `manifest.json` disk read.
+  - Replaced unchecked `let _ =` rollback calls with `execute_verified_rollback` checking every copy/remove/chmod error, re-verifying original DB & key SHA-256 digests and SQLite `PRAGMA integrity_check == "ok"`, and **preserving `.hive-restore-rollback-*` intact on disk** whenever rollback itself fails.
+  - Added secondary fault-injection unit test (`backup::tests::restore_preserves_rollback_artifacts_when_rollback_itself_fails`).
+- **Fail-Closed Installer Matrix & Mandatory Release Evidence (`scripts/install.sh`, `scripts/test-install.sh`, `.github/workflows/{ci,release}.yml`, `P0.1`):**
+  - Changed existing wrong-version `hived` detection in `scripts/install.sh` from a warning to a hard failure, and verified installed binary `--version` matches the requested tag.
+  - Added 7-case positive + negative CI installer suite (`scripts/test-install.sh`) testing corrupted SHA-256, missing checksum, HTTP 404, wrong service, wrong running version, clean install, and matching-version re-run.
+  - Made version-matched `benchmarks/evidence-<TAG>.json` with `all_thresholds_passed == true` a mandatory blocking gate in `.github/workflows/release.yml`.
+- **Strict Reranking & Negative-Fixture Demonstrations (`crates/hive-node/src/ui.rs`, `packages/hive-cli/src/{index.ts,demo-assertions.ts,tour.test.ts}`, `P0.5`):**
+  - Asserted genuine `#2 → #1` baseline-to-post-feedback rank transition on identical queries in both `/ui` and `hive tour`, required numeric egress telemetry (zero `|| 0` fallback), accepted only explicit HTTP 403 consent denials for blocked discovery, verified isolated per-operation audit rows, tracked UI tour IDs immediately upon creation with verified archive cleanup, tightened UI backup `SKIPPED` to explicit unconfigured `--backup-dir` only, and added deliberately failing negative unit fixtures (`tour.test.ts`).
+- **5-Arm Information-Parity Ablation, Unseen Holdout & 19-Gate Release Bench (`benchmarks/`, `crates/hive-bench/`, `P0.2`):**
+  - Added `flat_equal_doc_signals` (true document-side + query-side parity: tags, kind, importance, feedback Q-value, contradiction penalty) alongside `flat_text_only`, `hive_text_only`, `flat_structured`, and `hive_structured`.
+  - Authored brand-new unseen 60-scenario holdout corpus (`benchmarks/corpus/holdout_v1.1.2.json` + 180 unique distractors, SHA-256 frozen in `benchmarks/MANIFEST.sha256`) with zero scoring modifications.
+  - Expanded 100k accuracy evaluation to 75 probes (`25` exact-ID + `50` zero-sigil pure semantic paraphrases) natively (`100%` / `88%`) and over live 100k persisted SQLite E2E HTTP (`p50=2.73ms`, `p95=3.06ms`, `362 QPS`, `100%` / `86%`, `0 B` egress).
+  - Enforced `--release-gate` failing on any missing section or failed threshold (`19/19` gates green in `benchmarks/evidence-v1.1.2.json`).
+
 ## [1.1.1] - 2026-12-12 — Trust & Verification
 
 Closes every Checkpoint #1 P0 verification gap across backup integrity, granular consent & fail-closed egress accounting, deterministic installation, non-false-positive demonstrations, and equal-information retrieval benchmarking.

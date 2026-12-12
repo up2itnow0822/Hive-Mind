@@ -26,8 +26,8 @@ pub use federation::{
 };
 pub use hnsw::HnswIndex;
 pub use node::{
-    describe_wire_query_fields, HeuristicConsolidator, HiveNode, IngestRequest, MitosisSplitResult,
-    NodeStatus, SleepConsolidator, SleepCycleReport,
+    describe_wire_query_fields, extract_wire_json_fields, HeuristicConsolidator, HiveNode,
+    IngestRequest, MitosisSplitResult, NodeStatus, SleepConsolidator, SleepCycleReport,
 };
 pub use reconfig::{HomeostaticController, IndexStrategy, RuntimeProfile, TelemetrySummary};
 pub use security::{

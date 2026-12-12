@@ -352,12 +352,16 @@ fn default_outcome() -> String {
 }
 
 /// Monotonic lifetime counters across all outbound egress events (never shrinks on ring/table pruning).
+/// `total_bytes_sent` tracks authorized pre-send payload bytes; `confirmed_bytes_sent` tracks bytes
+/// confirmed delivered with HTTP 2xx status.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct EgressLifetimeStats {
     pub total_events: u64,
     pub allowed_events: u64,
     pub blocked_events: u64,
     pub total_bytes_sent: u64,
+    #[serde(default)]
+    pub confirmed_bytes_sent: u64,
 }
 
 /// Operator-visible record of every allowed or blocked outbound payload crossing the node boundary.

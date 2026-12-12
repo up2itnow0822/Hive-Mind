@@ -370,6 +370,14 @@ pub fn verify_backup_anchored(
     snapshot_dir: impl AsRef<Path>,
     expected_pubkey_hex: Option<&str>,
 ) -> HiveResult<BackupVerificationReport> {
+    let (report, _) = verify_backup_anchored_internal(snapshot_dir, expected_pubkey_hex)?;
+    Ok(report)
+}
+
+fn verify_backup_anchored_internal(
+    snapshot_dir: impl AsRef<Path>,
+    expected_pubkey_hex: Option<&str>,
+) -> HiveResult<(BackupVerificationReport, BackupManifest)> {
     let snap = snapshot_dir.as_ref();
     let manifest_path = snap.join("manifest.json");
     let db_path = snap.join("state.db");
@@ -650,12 +658,12 @@ pub fn verify_backup_anchored(
         && counts_match
         && recall_probe_ok;
 
-    Ok(BackupVerificationReport {
+    let report = BackupVerificationReport {
         passed,
         snapshot_dir: snap.display().to_string(),
-        backup_id: manifest.backup_id,
-        node_id: manifest.node_id,
-        signer_pubkey_hex: manifest.public_key_hex,
+        backup_id: manifest.backup_id.clone(),
+        node_id: manifest.node_id.clone(),
+        signer_pubkey_hex: manifest.public_key_hex.clone(),
         signer_identity_anchored,
         signature_valid,
         undeclared_artifacts_clean,
@@ -670,7 +678,8 @@ pub fn verify_backup_anchored(
         checks,
         warnings,
         errors,
-    })
+    };
+    Ok((report, manifest))
 }
 
 pub fn restore_backup(
@@ -682,8 +691,9 @@ pub fn restore_backup(
     restore_backup_anchored(snapshot_dir, target_db_path, target_key_path, None, force)
 }
 
-/// Restores a verified snapshot with exclusive locking, staged SHA-256 verification, strict
-/// declared-key-only recovery, existing-key overwrite protection, and automatic rollback on failure.
+/// Restores a verified snapshot with exclusive locking, single-manifest authentication,
+/// staged SHA-256 verification, strict declared-key-only recovery, existing-key overwrite
+/// protection, and independently verified rollback (preserving recovery copies if rollback fails).
 pub fn restore_backup_anchored(
     snapshot_dir: impl AsRef<Path>,
     target_db_path: impl AsRef<Path>,
@@ -691,8 +701,27 @@ pub fn restore_backup_anchored(
     expected_pubkey_hex: Option<&str>,
     force: bool,
 ) -> HiveResult<BackupRestoreReport> {
+    restore_backup_anchored_with_hook(
+        snapshot_dir,
+        target_db_path,
+        target_key_path,
+        expected_pubkey_hex,
+        force,
+        None,
+    )
+}
+
+fn restore_backup_anchored_with_hook(
+    snapshot_dir: impl AsRef<Path>,
+    target_db_path: impl AsRef<Path>,
+    target_key_path: Option<&Path>,
+    expected_pubkey_hex: Option<&str>,
+    force: bool,
+    before_rollback_hook: Option<&dyn Fn(&Path, &Path)>,
+) -> HiveResult<BackupRestoreReport> {
     let snap = snapshot_dir.as_ref();
-    let verification = verify_backup_anchored(snap, expected_pubkey_hex)?;
+    // Consume the EXACT authenticated BackupManifest produced during verification (zero TOCTOU re-read)
+    let (verification, manifest) = verify_backup_anchored_internal(snap, expected_pubkey_hex)?;
     if !verification.passed {
         return Err(HiveError::Security(format!(
             "refusing to restore unverified/corrupt backup '{}': {}",
@@ -701,7 +730,6 @@ pub fn restore_backup_anchored(
         )));
     }
 
-    let manifest: BackupManifest = serde_json::from_str(&fs::read_to_string(snap.join("manifest.json"))?)?;
     let target_db = target_db_path.as_ref();
     let dest_key_opt: Option<PathBuf> = if manifest.includes_identity_key {
         Some(match target_key_path {
@@ -771,7 +799,7 @@ pub fn restore_backup_anchored(
         None
     };
 
-    // 2. Capture rollback snapshot of any pre-existing live files
+    // 2. Capture rollback snapshot + pre-restore SHA-256 digests of any pre-existing live files
     let rollback_dir = target_db
         .parent()
         .unwrap_or_else(|| Path::new("."))
@@ -785,8 +813,12 @@ pub fn restore_backup_anchored(
     let had_shm = shm_path.is_file();
     let had_key = dest_key_opt.as_ref().map(|k| k.is_file()).unwrap_or(false);
 
+    let mut orig_db_sha256: Option<String> = None;
+    let mut orig_key_sha256: Option<String> = None;
     if had_db {
-        fs::copy(target_db, rollback_dir.join("orig.db"))?;
+        let dst = rollback_dir.join("orig.db");
+        fs::copy(target_db, &dst)?;
+        orig_db_sha256 = Some(sha256_file(&dst)?.0);
     }
     if had_wal {
         fs::copy(&wal_path, rollback_dir.join("orig.db-wal"))?;
@@ -795,54 +827,112 @@ pub fn restore_backup_anchored(
         fs::copy(&shm_path, rollback_dir.join("orig.db-shm"))?;
     }
     if let (true, Some(ref dk)) = (had_key, &dest_key_opt) {
-        fs::copy(dk, rollback_dir.join("orig.key"))?;
-        set_owner_only_perms(&rollback_dir.join("orig.key"))?;
+        let dst = rollback_dir.join("orig.key");
+        fs::copy(dk, &dst)?;
+        set_owner_only_perms(&dst)?;
+        orig_key_sha256 = Some(sha256_file(&dst)?.0);
     }
 
-    let rollback = || {
+    // Verified rollback: checks EVERY file error, validates restored DB SHA-256 + SQLite integrity
+    // + key SHA-256, and PRESERVES `rollback_dir` on disk if any recovery step fails!
+    let execute_verified_rollback = || -> Result<(), String> {
+        if let Some(hook) = before_rollback_hook {
+            hook(target_db, &rollback_dir);
+        }
         if had_db {
-            let _ = fs::copy(rollback_dir.join("orig.db"), target_db);
-        } else {
-            let _ = fs::remove_file(target_db);
+            fs::copy(rollback_dir.join("orig.db"), target_db)
+                .map_err(|e| format!("failed to copy orig.db back to '{}': {e}", target_db.display()))?;
+        } else if target_db.is_file() {
+            fs::remove_file(target_db)
+                .map_err(|e| format!("failed to remove staged target_db '{}': {e}", target_db.display()))?;
         }
         if had_wal {
-            let _ = fs::copy(rollback_dir.join("orig.db-wal"), &wal_path);
-        } else {
-            let _ = fs::remove_file(&wal_path);
+            fs::copy(rollback_dir.join("orig.db-wal"), &wal_path)
+                .map_err(|e| format!("failed to restore WAL '{}': {e}", wal_path.display()))?;
+        } else if wal_path.is_file() {
+            fs::remove_file(&wal_path)
+                .map_err(|e| format!("failed to clean WAL '{}': {e}", wal_path.display()))?;
         }
         if had_shm {
-            let _ = fs::copy(rollback_dir.join("orig.db-shm"), &shm_path);
-        } else {
-            let _ = fs::remove_file(&shm_path);
+            fs::copy(rollback_dir.join("orig.db-shm"), &shm_path)
+                .map_err(|e| format!("failed to restore SHM '{}': {e}", shm_path.display()))?;
+        } else if shm_path.is_file() {
+            fs::remove_file(&shm_path)
+                .map_err(|e| format!("failed to clean SHM '{}': {e}", shm_path.display()))?;
         }
         if let Some(ref dk) = dest_key_opt {
             if had_key {
-                let _ = fs::copy(rollback_dir.join("orig.key"), dk);
-                let _ = set_owner_only_perms(dk);
-            } else {
-                let _ = fs::remove_file(dk);
+                fs::copy(rollback_dir.join("orig.key"), dk)
+                    .map_err(|e| format!("failed to restore identity key '{}': {e}", dk.display()))?;
+                set_owner_only_perms(dk)
+                    .map_err(|e| format!("failed to set 0600 on restored key '{}': {e}", dk.display()))?;
+            } else if dk.is_file() {
+                fs::remove_file(dk)
+                    .map_err(|e| format!("failed to remove newly-written key '{}': {e}", dk.display()))?;
             }
         }
+
+        // Re-verify recovered DB digest & SQLite integrity before claiming rollback succeeded
+        if let Some(ref expected_db_hash) = orig_db_sha256 {
+            let (actual_hash, _) = sha256_file(target_db)
+                .map_err(|e| format!("failed to hash rolled-back DB: {e}"))?;
+            if &actual_hash != expected_db_hash {
+                return Err(format!(
+                    "rolled-back DB SHA-256 mismatch (expected {expected_db_hash}, got {actual_hash})"
+                ));
+            }
+            let conn = Connection::open_with_flags(target_db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .map_err(|e| format!("failed to reopen rolled-back DB: {e}"))?;
+            let integ: String = conn
+                .query_row("PRAGMA integrity_check;", [], |r| r.get(0))
+                .map_err(|e| format!("PRAGMA integrity_check failed on rolled-back DB: {e}"))?;
+            if integ.trim().to_ascii_lowercase() != "ok" {
+                return Err(format!("rolled-back DB failed SQLite integrity_check: {integ}"));
+            }
+        }
+        if let (Some(ref expected_key_hash), Some(ref dk)) = (&orig_key_sha256, &dest_key_opt) {
+            let (actual_key_hash, _) = sha256_file(dk)
+                .map_err(|e| format!("failed to hash rolled-back identity key: {e}"))?;
+            if &actual_key_hash != expected_key_hash {
+                return Err("rolled-back identity key SHA-256 mismatch".into());
+            }
+        }
+
         let _ = fs::remove_file(&tmp_db);
         if let Some(ref tk) = tmp_key_opt {
             let _ = fs::remove_file(tk);
         }
+        // Only remove rollback_dir AFTER rollback verification completely succeeds
         let _ = fs::remove_dir_all(&rollback_dir);
+        Ok(())
     };
 
-    // 3. Coordinated swap + post-restore live verification (rolls back automatically on any failure)
+    let fail_with_rollback = |primary_err: String| -> HiveError {
+        match execute_verified_rollback() {
+            Ok(()) => HiveError::Storage(format!(
+                "{primary_err}; automatic rollback verified (original state restored)"
+            )),
+            Err(rb_err) => HiveError::Storage(format!(
+                "{primary_err}; CRITICAL: automatic rollback ALSO failed ({rb_err}). Recovery copies have been PRESERVED intact at '{}'",
+                rollback_dir.display()
+            )),
+        }
+    };
+
+    // 3. Coordinated swap + post-restore live verification (verified rollback on any failure)
     let _ = fs::remove_file(&wal_path);
     let _ = fs::remove_file(&shm_path);
     if let Err(e) = fs::rename(&tmp_db, target_db) {
-        rollback();
-        return Err(HiveError::Io(e));
+        return Err(fail_with_rollback(format!("state.db swap failed: {e}")));
     }
 
     let mut restored_key_path = None;
     if let (Some(ref tk), Some(ref dk)) = (&tmp_key_opt, &dest_key_opt) {
         if let Err(e) = fs::rename(tk, dk) {
-            rollback();
-            return Err(HiveError::Io(e));
+            return Err(fail_with_rollback(format!(
+                "identity key swap failed for '{}': {e}",
+                dk.display()
+            )));
         }
         restored_key_path = Some(dk.display().to_string());
     }
@@ -856,8 +946,9 @@ pub fn restore_backup_anchored(
     ) {
         Ok(n) => n,
         Err(e) => {
-            rollback();
-            return Err(e);
+            return Err(fail_with_rollback(format!(
+                "post-restore live HiveNode open failed: {e}"
+            )));
         }
     };
 
@@ -868,9 +959,8 @@ pub fn restore_backup_anchored(
         || live_check.fl_round != manifest.fl_round
         || !pubkey_ok
     {
-        rollback();
-        return Err(HiveError::Storage(
-            "post-restore live verification failed parity check; rolled back to previous state".into(),
+        return Err(fail_with_rollback(
+            "post-restore live verification failed parity check".into(),
         ));
     }
 
@@ -1158,6 +1248,99 @@ mod tests {
                 .any(|e| e.content.contains("ORIGINAL_PRESERVED")),
             "automatic rollback must preserve original live DB content after swap failure"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restore_preserves_rollback_artifacts_when_rollback_itself_fails() {
+        let dir = std::env::temp_dir().join(format!("hive_backup_rb2_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let src_db = dir.join("source.db");
+        let live_db = dir.join("live.db");
+        let backup_root = dir.join("backups");
+
+        let pubkey;
+        let snap_dir;
+        {
+            let mut src = HiveNode::open_persistent("rb2-src", &src_db).unwrap();
+            pubkey = src.signer.public_key_hex().to_string();
+            src.ingest(IngestRequest {
+                content: "Snapshot state BETA".into(),
+                abstract_form: None,
+                kind: MemoryKind::Fact,
+                tier: MemoryTier::Long,
+                privacy_tier: PrivacyTier::LocalOnly,
+                tags: vec!["beta".into()],
+                importance: 8,
+                source_peer: None,
+            })
+            .unwrap();
+            let created = create_verified_backup_from_node(&src, &backup_root, true).unwrap();
+            assert!(created.verification.passed);
+            snap_dir = created.snapshot_dir;
+        }
+
+        let orig_sha;
+        {
+            let mut live = HiveNode::open_persistent("rb2-live", &live_db).unwrap();
+            live.ingest(IngestRequest {
+                content: "Original live state MUST_BE_PRESERVED_IN_ROLLBACK_DIR".into(),
+                abstract_form: None,
+                kind: MemoryKind::Fact,
+                tier: MemoryTier::Perm,
+                privacy_tier: PrivacyTier::LocalOnly,
+                tags: vec!["orig".into()],
+                importance: 10,
+                source_peer: None,
+            })
+            .unwrap();
+        }
+        orig_sha = sha256_file(&live_db).unwrap().0;
+
+        // Primary fault: non-empty dir blocks key swap after DB swap.
+        let bad_key_dir = dir.join("blocking_key_dir");
+        fs::create_dir_all(&bad_key_dir).unwrap();
+        fs::write(bad_key_dir.join("sentinel.txt"), "non-empty").unwrap();
+
+        // Secondary fault: right before rollback runs, replace target_db with a directory so
+        // fs::copy(orig.db, target_db) fails during rollback!
+        let observed_rb_dir = std::sync::Mutex::new(None::<PathBuf>);
+        let hook = |t_db: &Path, rb_dir: &Path| {
+            *observed_rb_dir.lock().unwrap() = Some(rb_dir.to_path_buf());
+            let _ = fs::remove_file(t_db);
+            let _ = fs::create_dir_all(t_db);
+        };
+
+        let err = restore_backup_anchored_with_hook(
+            &snap_dir,
+            &live_db,
+            Some(&bad_key_dir),
+            Some(&pubkey),
+            true,
+            Some(&hook),
+        )
+        .unwrap_err();
+
+        let msg = err.to_string();
+        assert!(
+            msg.contains("CRITICAL: automatic rollback ALSO failed") && msg.contains("PRESERVED intact"),
+            "unexpected error message: {msg}"
+        );
+
+        let rb_dir = observed_rb_dir.lock().unwrap().clone().expect("hook ran");
+        let saved_orig = rb_dir.join("orig.db");
+        assert!(saved_orig.is_file(), "orig.db MUST remain preserved when rollback fails");
+        assert_eq!(sha256_file(&saved_orig).unwrap().0, orig_sha);
+
+        // Verify the preserved orig.db is intact and recovers the original live state!
+        let check_db = dir.join("manual_recovery.db");
+        fs::copy(&saved_orig, &check_db).unwrap();
+        let recovered = HiveNode::open_persistent("rb2-live", &check_db).unwrap();
+        assert!(recovered
+            .engrams
+            .values()
+            .any(|e| e.content.contains("MUST_BE_PRESERVED_IN_ROLLBACK_DIR")));
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -1,25 +1,26 @@
 # Workflow: HIVE MIND Commercial & Enterprise Readiness
 **Status:** active
-**Objective:** Iterate with the independent critical evaluator agent (`gpt-6.3-astra`, High) through clean GitHub Release stopping points (`v1.1.1` → `v1.2.0` → `v2.0.0`), adhering strictly to PR branch protection rules on `main`.
+**Objective:** Iterate with the independent critical evaluator agent (`gpt-6.3-astra`, High) through clean GitHub Release stopping points (`v1.1.2` → `v1.2.0` → `v2.0.0`), adhering strictly to PR branch protection rules on `main`.
 
 ## Phases
 
-### Phase 1: v1.1.1 — Trust & Verification (Closing All Checkpoint #1 P0 Gaps) — in_progress
-- [x] **1A Backup Hardening:** Anchored `--expected-pubkey` verification, zero-plaintext `manifest.json`, undeclared-artifact rejection, exclusive `.restore.lock`, equal `--force` key check, staged SHA-256 re-verification, automatic rollback on swap/parity failure (`3/3` backup tests passing).
-- [x] **1B Granular Consent & Fail-Closed Egress Audit:** Separated `allow_peer_recall`/`allow_fl_updates`/`allow_gossip`/`allow_peer_discovery`, fail-closed pre-send SQLite audit + outcome/status tracking across all outbound HTTP routes (recall, discovery, FL, gossip, vaccine attest, revocation, TAXII, MISP), monotonic `egress_lifetime_stats`, serialized wire `fields_sent`.
-- [x] **1C Zero-False-Positive UI/CLI Tours & Fail-Closed Installer:** Rewrote `/ui` & `hive tour` with balanced disposable notes, identical queries, hard assertions, measured egress delta, honest backup failure/skip states, and cleanup; hardened `scripts/install.sh` (hard-fail on bad SHA-256, pinned tag source builds, `/health` service+version verification) + `release.yml` `install.sh` asset bundling.
-- [x] **1D Frozen Equal-Information Benchmark & Relevance-Gated Scoring:** Built external SHA-256 verified corpus (`benchmarks/corpus/blind_v1.1.1.json`, 360 unique distractors), 4 equal-info arms with 95% bootstrap CIs, dual 100k exact+semantic probes, and 100k persisted SQLite E2E HTTP benchmark; fixed query-independent prior dominance bug in `engram.rs`/`node.rs`; generated `benchmarks/evidence-v1.1.1.json` (`8/8` threshold gates green).
-- [ ] **1E Ship `v1.1.1` & Evaluator Checkpoint #2:** Rebuild live `bills-mac` & 3-node Docker mesh, merge PR via `pr-automerge`, tag & publish GitHub Release `v1.1.1` + prebuilt binaries + `install.sh`, run Independent Evaluator Checkpoint #2.
+### Phase 1: v1.1.1 & v1.1.2 — Trust Closure (Independent P0 Gate Closure) — in_progress
+- [x] **1A v1.1.1 Shipped & Audited (Checkpoint #2):** Merged PR #24 (`b1cdd88`), published Release `v1.1.1`; Checkpoint #2 scored `59/100` (`+15`) and authorized focused `v1.1.2 — Trust Closure` on 6 concrete blockers.
+- [x] **1B Centralized Governed Egress (`egress.rs`):** Private `reqwest::Client` inside `GovernedHttpClient`, startup `--peers` routed through `OutboundGate::PeerDiscovery`, mandatory durable SQLite pre-send audit (`record_egress_durable`), mechanical wire-field derivation (`extract_wire_json_fields`), `confirmed_bytes_sent` migration, and receiver-observed zero-wire-hit negative test suite passing.
+- [x] **1C Single-Manifest Verified-Rollback Restore (`backup.rs`):** Consumed exact verified `BackupManifest` in-memory, verified restored original DB/key SHA-256 + `PRAGMA integrity_check` in `execute_verified_rollback`, preserved rollback copies on secondary rollback failure (tested via fault injection).
+- [x] **1D Fail-Closed Installer Matrix & Mandatory Release Evidence:** Hard-failed on existing wrong-version daemon, added 7-case CI matrix (`scripts/test-install.sh`), made version-matched `evidence-<TAG>.json` mandatory in `release.yml`.
+- [x] **1E Zero-False-Positive Demonstrations & 5-Arm Holdout Benchmark:** Added strict `#2 → #1` reranking & HTTP 403 consent assertions + negative fixtures (`tour.test.ts`), added `flat_equal_doc_signals` parity arm + unseen 60-scenario `holdout_v1.1.2.json` + 75-probe 100k E2E HTTP + 19-gate `--release-gate` (`benchmarks/evidence-v1.1.2.json`).
+- [ ] **1F Ship `v1.1.2` & Evaluator Checkpoint #2B:** Rebuild Docker mesh, merge PR via `pr-automerge`, publish GitHub Release `v1.1.2` + binaries + `install.sh` + `evidence-v1.1.2.json`, obtain Independent Evaluator Checkpoint #2B GO before opening `v1.2.0`.
 
-### Phase 2: v1.2.0 — Commercial Release (All 5 P1s) — pending
+### Phase 2: v1.2.0 — Commercial Release (All 5 P1s, gated on Checkpoint #2B GO) — pending
 - [ ] **2A** P1.1 Memory Inspection Dashboard (server-side 100k pagination/search `<500ms`, explainability, index-clean edit/pin/quarantine/forget/delete + audit).
-- [ ] **2B** P1.2 Durable Contradiction Resolution workflow + labeled conflict benchmark (`≥90%` P / `≥85%` R).
+- [ ] **2B** P1.2 Durable Contradiction Resolution workflow + held-out conflict benchmark (`≥90%` P / `≥85%` R).
 - [ ] **2C** P1.3 Structured Source Citations & Provenance + revocation propagation across derived memories/caches/exports.
-- [ ] **2D** P1.4 Real Matched-Task A/B Token & Cost Savings ROI Harness + runtime telemetry.
+- [ ] **2D** P1.4 Real Matched-Task A/B Token & Cost Savings ROI Harness (no memory vs flat RAG vs HIVE MIND, target `≥20%` net cost reduction).
 - [ ] **2E** P1.5 Lossless Cross-Agent Migration (`hive-portable-v1`, 3 ecosystems, 10k lossless round-trip).
-- [ ] **2F** Ship `v1.2.0` PR + GitHub Release → **Evaluator Checkpoint #3 (target ≥75/100)**.
+- [ ] **2F** Ship `v1.2.0` PR + GitHub Release → **Evaluator Checkpoint #3 (target ≥75/100 + zero failed mandatory gates)**.
 
-### Phase 3: v2.0.0 — Enterprise Release (P2 + Enterprise Controls) — pending
+### Phase 3: v2.0.0 — Enterprise Release (P2 + Enterprise Controls, gated on Checkpoint #3 GO) — pending
 - [ ] **3A** Deny-by-default Enterprise Identity & RBAC (scoped keys/OIDC, instant revocation, zero query-string tokens).
 - [ ] **3B** True Multi-Tenant Workspace Isolation across SQLite/HNSW/indexes/caches/WS/FL/backups/exports (negative + concurrency tests).
 - [ ] **3C** Append-Only Tamper-Evident Hash-Chained Audit Log + checkpoint verification.
@@ -27,6 +28,5 @@
 - [ ] **3E** Privacy-Preserving Organizational Learning Analytics (k-anonymity) + Commercial Integration Marketplace + `/metrics`.
 - [ ] **3F** Ship `v2.0.0` PR + GitHub Release → **Final Evaluator Sign-Off (target ≥90/100)**.
 
-## Verified Findings (v1.1.1)
-- `36/36` Rust tests (`31` `hive-core`, `5` `hive-node`), `6/6` TS tests (`hive-sdk`, `hive-forager`, `hive-mcp`), `pnpm hive demo`, `pnpm hive tour --auto`, fail-closed `install.sh` checksum rejection test, and live browser UI verification (`0` console errors, all 4 steps + cleanup green) passing.
-- `benchmarks/evidence-v1.1.1.json`: `8/8` threshold gates passed — Text-Only Equal-Info MRR@5 `0.4281 → 0.7569` (`+0.3289`, 95% CI `[+0.2664, +0.3900]`), Structured Equal-Info MRR@5 `0.7708 → 0.8593` (`+0.0885`, 95% CI `[+0.0543, +0.1240]`), 100k persisted SQLite E2E HTTP `POST /v1/recall` `p50=3.16ms` / `p95=3.43ms` (`315 QPS`, exact@5=`100%`, pure semantic paraphrase@5=`90%`, `0 B` egress).
+## Local Verification Record (v1.1.2, pre-Checkpoint #2B)
+- `38/38` Rust tests (`32` `hive-core`, `6` `hive-node`), `9/9` TS tests (`hive-sdk`, `hive-forager`, `hive-cli` negative fixtures, `hive-mcp`), `7/7` installer matrix cases (`scripts/test-install.sh`), `pnpm hive demo`, `pnpm hive tour --auto`, live `bills-mac` upgrade migration + `/ui` browser tour, and `19/19` `--release-gate` benchmark gates (`benchmarks/evidence-v1.1.2.json`).

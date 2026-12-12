@@ -7,6 +7,48 @@ import readline from "node:readline/promises";
 import { fileURLToPath } from "node:url";
 import { FederationMode, HiveClient, MemoryTier, PrivacyTier } from "@hive-mind/sdk";
 import { ForagerCoordinator, LiveHttpFetcher, MockWebNetwork } from "@hive-mind/forager";
+import {
+  assertConsentDiscoveryBlock,
+  assertOperationEgressRecorded,
+  assertRankPromotion,
+  assertZeroEgressTelemetry,
+} from "./demo-assertions.js";
+
+async function terminateProcsAndCleanup(procs: ChildProcess[], tmpDir: string): Promise<void> {
+  await Promise.all(
+    procs.map(
+      (p) =>
+        new Promise<void>((resolve) => {
+          if (p.exitCode !== null || p.killed) {
+            resolve();
+            return;
+          }
+          const timer = setTimeout(() => {
+            try {
+              p.kill("SIGKILL");
+            } catch {
+              // ignore
+            }
+            resolve();
+          }, 2500);
+          p.once("exit", () => {
+            clearTimeout(timer);
+            resolve();
+          });
+          try {
+            p.kill("SIGTERM");
+          } catch {
+            clearTimeout(timer);
+            resolve();
+          }
+        })
+    )
+  );
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+  if (fs.existsSync(tmpDir)) {
+    throw new Error(`Demo cleanup failed: temp directory still exists at ${tmpDir}`);
+  }
+}
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "../../..");
@@ -135,8 +177,13 @@ async function runDemo(): Promise<void> {
         { stdio: "ignore" }
       )
     );
+    const betaDb = path.join(tmpDir, "beta.db");
     procs.push(
-      spawn(hivedBin, ["--node-id", "hive-beta", "--port", "17802"], { stdio: "ignore" })
+      spawn(
+        hivedBin,
+        ["--node-id", "hive-beta", "--port", "17802", "--db", betaDb, "--federation-mode", "local-only"],
+        { stdio: "ignore" }
+      )
     );
 
     const alpha = new HiveClient("http://127.0.0.1:17801");
@@ -172,6 +219,9 @@ async function runDemo(): Promise<void> {
       query: "federated agent memory spreading activation embedding inversion quorum",
       hiveClient: alpha,
     });
+    if (!forage.admissionReport || forage.admissionReport.admitted <= 0 || forage.admissionReport.quarantined_injections <= 0) {
+      throw new Error("Demo assertion failed: expected Guard-Bee to admit clean fragments AND quarantine injections");
+    }
     console.log(
       `[Forager Swarm] dispatched=${forage.foragersDispatched} pages=${forage.pagesFetched} waggle_dances=${forage.waggleDances.length} barren_aborted=${forage.barrenBranchesAborted} (${forage.elapsedMs.toFixed(1)}ms)`
     );
@@ -180,17 +230,28 @@ async function runDemo(): Promise<void> {
     );
 
     // 2. Verify local-only consent blocks outbound recall & peer discovery until explicitly granted
+    let demoDiscoveryDenied = false;
+    try {
+      await alpha.registerPeer(beta.baseUrl);
+    } catch (err) {
+      assertConsentDiscoveryBlock(err);
+      demoDiscoveryDenied = true;
+    }
+    if (!demoDiscoveryDenied) {
+      throw new Error("Demo assertion failed: registerPeer succeeded under local_only!");
+    }
     const blocked = await alpha.recall({
       queryText: "federated agent memory DP centroids",
       tags: ["federated", "memory"],
       includePeers: true,
     });
     const egressBeforeConsent = await alpha.getEgressAudit(10);
-    if (blocked.peers_queried !== 0 || egressBeforeConsent.total_bytes_sent !== 0) {
-      throw new Error("local_only consent violated before opt-in!");
+    assertZeroEgressTelemetry(egressBeforeConsent, "demo pre-consent");
+    if (blocked.peers_queried !== 0 || !blocked.federation_blocked_reason) {
+      throw new Error("Demo assertion failed: local_only consent did not block outbound recall!");
     }
     console.log(
-      `[Federation Consent] default=local_only peers_queried=${blocked.peers_queried} blocked=${Boolean(blocked.federation_blocked_reason)} lifetime_bytes=${egressBeforeConsent.total_bytes_sent}`
+      `[Federation Consent] default=local_only discovery_blocked=true peers_queried=${blocked.peers_queried} blocked=true lifetime_bytes=${egressBeforeConsent.total_bytes_sent}`
     );
 
     await alpha.setFederationConsent({
@@ -214,26 +275,39 @@ async function runDemo(): Promise<void> {
       includePeers: true,
     });
     const egress = await alpha.getEgressAudit(10);
+    const peerHit = coalition.winners.find((w) => w.origin_node === "hive-beta");
+    const leakedSecret = coalition.winners.some((w) => w.content.includes("sk-beta-999888777666"));
+    if (coalition.peers_queried !== 1 || !peerHit || leakedSecret) {
+      throw new Error("Demo assertion failed: federated recall did not return scrubbed peer hit without secret leaks");
+    }
+    const recallOp = assertOperationEgressRecorded(egress, "peer_recall");
     console.log(
-      `[Federated Recall] winners=${coalition.winners.length} peers_queried=${coalition.peers_queried} index=${coalition.index_strategy} latency=${coalition.latency_ms.toFixed(2)}ms egress_bytes=${egress.total_bytes_sent}`
+      `[Federated Recall] winners=${coalition.winners.length} peers_queried=${coalition.peers_queried} index=${coalition.index_strategy} latency=${coalition.latency_ms.toFixed(2)}ms op_bytes=${recallOp.bytes_sent}`
     );
 
-    // 3. Hard-switch first recalled local engram to Perm
+    // 3. Hard-switch first recalled local engram to Perm (REQUIRED assertion, not conditional)
     const localWinner = coalition.winners.find((w) => w.origin_node === "hive-alpha");
-    if (localWinner) {
-      const sw = await alpha.hardSwitchTier(localWinner.engram_id, {
-        target: "perm",
-        lock: true,
-        quarantine: false,
-        reason: "demo_pin_to_perm",
-      });
-      console.log(
-        `[Hard Switch] ${localWinner.engram_id.slice(0, 8)} ${sw.transition.from} -> ${sw.transition.to}`
-      );
+    if (!localWinner) {
+      throw new Error("Demo assertion failed: no local winner returned for hard-switch");
     }
+    const sw = await alpha.hardSwitchTier(localWinner.engram_id, {
+      target: "perm",
+      lock: true,
+      quarantine: false,
+      reason: "demo_pin_to_perm",
+    });
+    if (sw.transition.to !== "perm") {
+      throw new Error(`Demo assertion failed: hard-switch did not reach perm (got ${sw.transition.to})`);
+    }
+    console.log(
+      `[Hard Switch] ${localWinner.engram_id.slice(0, 8)} ${sw.transition.from} -> ${sw.transition.to}`
+    );
 
     // 4. Run Byzantine-robust FL round across Alpha + Beta
     const fl = await alpha.runFlRound();
+    if (fl.round < 1 || fl.participants < 2) {
+      throw new Error(`Demo assertion failed: expected >=2 FL participants, got ${fl.participants}`);
+    }
     console.log(
       `[FL Round #${fl.round}] participants=${fl.participants} rejected_outliers=${fl.rejected_outliers.length}`
     );
@@ -261,15 +335,29 @@ async function runDemo(): Promise<void> {
       apply_if_passed: true,
       human_approved_for_public_export: true,
     });
+    const attestationsCount = Array.isArray(vac.vaccine.attestations)
+      ? vac.vaccine.attestations.length
+      : 0;
+    if (!vac.dry_run.passed || attestationsCount < 2) {
+      throw new Error("Demo assertion failed: vaccine dry-run or 2-node cryptographic quorum failed");
+    }
     const stix = await alpha.exportStix(vac.vaccine.vaccine_id);
     const osv = await alpha.exportOsv(vac.vaccine.vaccine_id);
+    if (String(stix.spec_version) !== "2.1" || String(osv.schema_version) !== "1.6.0") {
+      throw new Error("Demo assertion failed: STIX 2.1 or OSV 1.6.0 schema mismatch");
+    }
     console.log(
-      `[Digital Immune] vaccine_dry_run=${vac.dry_run.passed} stix=${String(stix.spec_version)} osv=${String(osv.schema_version)}`
+      `[Digital Immune] vaccine_dry_run=${vac.dry_run.passed} attestations=${attestationsCount} stix=${String(stix.spec_version)} osv=${String(osv.schema_version)}`
     );
 
     // 6. Verified Online SQLite Backup + Anchored Isolated Restore Probe
     const backup = await alpha.createBackup(true);
-    if (!backup.verification.passed || !backup.verification.signer_identity_anchored || !backup.verification.undeclared_artifacts_clean) {
+    if (
+      !backup.verification.passed ||
+      !backup.verification.signer_identity_anchored ||
+      !backup.verification.undeclared_artifacts_clean ||
+      !backup.verification.recall_probe_ok
+    ) {
       throw new Error(`Demo backup verification failed: ${backup.verification.errors.join("; ")}`);
     }
     console.log(
@@ -281,8 +369,7 @@ async function runDemo(): Promise<void> {
       `[Alpha Status] active=${status.active_engrams} tiers=${JSON.stringify(status.tier_counts)} antibodies=${status.antibody_count} consent=${status.federation_policy?.mode}`
     );
   } finally {
-    for (const p of procs) p.kill("SIGTERM");
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    await terminateProcsAndCleanup(procs, tmpDir);
   }
 }
 
@@ -329,8 +416,13 @@ async function runInteractiveTour(autoAdvance: boolean): Promise<void> {
         { stdio: "ignore" }
       )
     );
+    const betaDb = path.join(tmpDir, "teammate.db");
     procs.push(
-      spawn(hivedBin, ["--node-id", "teammate-b", "--port", "17812"], { stdio: "ignore" })
+      spawn(
+        hivedBin,
+        ["--node-id", "teammate-b", "--port", "17812", "--db", betaDb, "--federation-mode", "local-only"],
+        { stdio: "ignore" }
+      )
     );
 
     const alpha = new HiveClient("http://127.0.0.1:17811");
@@ -367,14 +459,10 @@ async function runInteractiveTour(autoAdvance: boolean): Promise<void> {
       sessionId: "cursor-session-2",
       tags: ["postgres"],
     });
-    const beforeGood = r1.winners.find((w) => w.engram_id === good.id);
-    const beforeBad = r1.winners.find((w) => w.engram_id === bad.id);
     const egressPre = await alpha.getEgressAudit(10);
-    if (!beforeGood || !beforeBad) {
-      throw new Error("Act 2 assertion failed: baseline recall did not retrieve both seeded memories");
-    }
-    if (r1.peers_queried !== 0 || egressPre.total_bytes_sent !== 0) {
-      throw new Error(`Act 2 assertion failed: expected 0 outbound bytes, got ${egressPre.total_bytes_sent}`);
+    assertZeroEgressTelemetry(egressPre, "Act 2 baseline");
+    if (r1.peers_queried !== 0) {
+      throw new Error(`Act 2 assertion failed: expected peers_queried=0, got ${r1.peers_queried}`);
     }
     console.log(
       `  Recalled ${r1.winners.length} memories in ${r1.latency_ms.toFixed(2)}ms (peers_queried=0, measured lifetime egress=${egressPre.total_bytes_sent}B):`
@@ -383,7 +471,7 @@ async function runInteractiveTour(autoAdvance: boolean): Promise<void> {
       console.log(`    #${i + 1} [bid=${w.bid_score.toFixed(3)} Q=${w.q_value.toFixed(2)} tier=${w.tier}] ${w.content}`);
     }
 
-    // Act 3: Learning from experience (MemRL) — re-run IDENTICAL query & assert Rank #1 + Q separation!
+    // Act 3: Learning from experience (MemRL) — re-run IDENTICAL query & assert genuine rank flip (#2 -> #1)!
     await pause("Act 3/5: Record outcome feedback (+1.0 for working fix, -1.0 for bad workaround) & re-run identical query");
     for (let s = 1; s <= 3; s++) {
       await alpha.feedback({
@@ -406,20 +494,13 @@ async function runInteractiveTour(autoAdvance: boolean): Promise<void> {
       sessionId: "grok-session-3",
       tags: ["postgres"],
     });
+    const promo = assertRankPromotion(r1.winners, r2.winners, good.id, bad.id);
     const top = r2.winners[0];
-    const afterGood = r2.winners.find((w) => w.engram_id === good.id);
-    const afterBad = r2.winners.find((w) => w.engram_id === bad.id);
-    if (!top || top.engram_id !== good.id || !afterGood || afterGood.q_value <= beforeGood.q_value) {
-      throw new Error("Act 3 assertion failed: proven fix did not rank #1 with higher Q after positive feedback");
-    }
-    if (afterBad && afterBad.q_value >= beforeBad.q_value) {
-      throw new Error("Act 3 assertion failed: bad workaround Q did not decrease after negative feedback");
-    }
     console.log(
-      `  ASSERTED Rank #1 after identical query: [bid=${top.bid_score.toFixed(3)} Q ${beforeGood.q_value.toFixed(2)}->${afterGood.q_value.toFixed(2)} tier=${top.tier}]`
+      `  ASSERTED Rank #${promo.beforeGoodRank}->#1 after identical query: [bid=${top.bid_score.toFixed(3)} Q ${promo.beforeGoodQ.toFixed(2)}->${promo.afterGoodQ.toFixed(2)} tier=${top.tier}]`
     );
     console.log(
-      `  Demoted bad workaround               : [Q ${beforeBad.q_value.toFixed(2)}->${afterBad ? afterBad.q_value.toFixed(2) : "dropped"}]`
+      `  Demoted bad workaround               : [Q ${promo.beforeBadQ.toFixed(2)}->${promo.afterBadQ !== null ? promo.afterBadQ.toFixed(2) : "dropped"}]`
     );
 
     // Act 4: Explicit Federation Consent + Outbound Egress Audit (prove BOTH discovery & recall blocked BEFORE opt-in!)
@@ -444,7 +525,8 @@ async function runInteractiveTour(autoAdvance: boolean): Promise<void> {
     let discoveryBlocked = false;
     try {
       await alpha.registerPeer(beta.baseUrl);
-    } catch {
+    } catch (err) {
+      assertConsentDiscoveryBlock(err);
       discoveryBlocked = true;
     }
     const blocked = await alpha.recall({
@@ -452,11 +534,12 @@ async function runInteractiveTour(autoAdvance: boolean): Promise<void> {
       includePeers: true,
     });
     const egressStillZero = await alpha.getEgressAudit(10);
-    if (!discoveryBlocked || blocked.peers_queried !== 0 || egressStillZero.total_bytes_sent !== 0) {
+    assertZeroEgressTelemetry(egressStillZero, "Act 4 pre-consent");
+    if (!discoveryBlocked || blocked.peers_queried !== 0 || !blocked.federation_blocked_reason) {
       throw new Error("Act 4 assertion failed: local_only mode allowed outbound peer traffic before consent!");
     }
     console.log(
-      `  Before consent : discovery_blocked=${discoveryBlocked} | peers_queried=0 | lifetime_bytes=${egressStillZero.total_bytes_sent}B`
+      `  Before consent : discovery_blocked=${discoveryBlocked} (HTTP 403) | peers_queried=0 | lifetime_bytes=${egressStillZero.total_bytes_sent}B`
     );
 
     const granted = await alpha.setFederationConsent({
@@ -474,16 +557,17 @@ async function runInteractiveTour(autoAdvance: boolean): Promise<void> {
       includePeers: true,
     });
     const egress = await alpha.getEgressAudit(5);
+    const recallOp = assertOperationEgressRecorded(egress, "peer_recall");
     const peerHit = fed.winners.find((w) => w.origin_node === "teammate-b");
     const leaked = fed.winners.some((w) => w.content.includes("sk-teammate"));
-    if (fed.peers_queried !== 1 || !peerHit || leaked || egress.total_bytes_sent <= 0) {
-      throw new Error("Act 4 assertion failed: opt-in federated recall or egress audit verification failed");
+    if (fed.peers_queried !== 1 || !peerHit || leaked) {
+      throw new Error("Act 4 assertion failed: opt-in federated recall verification failed");
     }
     console.log(`  After opt-in   : peers_queried=${fed.peers_queried} (allow_fl=${granted.allow_fl_updates}, allow_gossip=${granted.allow_gossip})`);
     console.log(`  Teammate hit   : "${peerHit.content}"`);
     console.log(`  LocalOnly leak : NO (0 leaks)`);
     console.log(
-      `  Egress Audit   : lifetime_bytes=${egress.total_bytes_sent}B | outcome=${egress.entries[0]?.outcome} | fields_sent=${JSON.stringify(egress.entries[0]?.fields_sent)}`
+      `  Egress Audit   : op_bytes=${recallOp.bytes_sent}B | outcome=${recallOp.outcome} (HTTP ${recallOp.http_status}) | fields_sent=${JSON.stringify(recallOp.fields_sent)}`
     );
 
     // Act 5: Anchored Verified Backup & Isolated Restore Proof
@@ -510,8 +594,7 @@ async function runInteractiveTour(autoAdvance: boolean): Promise<void> {
     console.log("======================================================================");
   } finally {
     rl?.close();
-    for (const p of procs) p.kill("SIGTERM");
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    await terminateProcsAndCleanup(procs, tmpDir);
   }
 }
 
@@ -818,7 +901,7 @@ async function main(): Promise<void> {
     default: {
       console.log(
         [
-          "HIVE MIND CLI (v1.1.1)",
+          "HIVE MIND CLI (v1.1.2)",
           "Commands:",
           "  init [--port 7701] [--no-mcp]                  Start local-only hived & auto-wire AI clients (Claude/Grok/Cursor)",
           "  tour [--auto]                                  Run 60-second interactive first-run walkthrough",

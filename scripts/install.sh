@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# HIVE MIND — Fail-Closed Deterministic Installer (v1.1.1)
+# HIVE MIND — Fail-Closed Deterministic Installer (v1.1.2)
 #
-# Recommended version-pinned install:
-#   curl -fsSL https://github.com/up2itnow0822/Hive-Mind/releases/download/v1.1.1/install.sh -o install.sh
-#   # Optional: verify install.sh against SHA256SUMS.txt from the release
-#   bash install.sh --version v1.1.1
+# Recommended failure-propagating version-pinned install:
+#   curl -fsSL https://github.com/up2itnow0822/Hive-Mind/releases/download/v1.1.2/install.sh -o install.sh \
+#     && curl -fsSL https://github.com/up2itnow0822/Hive-Mind/releases/download/v1.1.2/SHA256SUMS.txt -o SHA256SUMS.txt \
+#     && grep " install.sh$" SHA256SUMS.txt | (command -v sha256sum >/dev/null && sha256sum -c - || shasum -a 256 -c -) \
+#     && bash install.sh --version v1.1.2
 #
 # Options:
 #   --version <vX.Y.Z|latest>   Exact release tag to install (default: latest)
@@ -139,9 +140,13 @@ install_prebuilt_verified() {
   install -m 755 "${tmp_dir}/hived" "${BIN_DIR}/hived" \
     || fail "Failed to install hived into ${BIN_DIR}."
 
-  local ver_out
+  local ver_out expected_ver
+  expected_ver="${tag#v}"
   ver_out="$("${BIN_DIR}/hived" --version)" \
     || fail "Installed binary failed --version smoke test."
+  if ! echo "$ver_out" | grep -q "$expected_ver"; then
+    fail "Installed binary version mismatch: expected '${expected_ver}', got '${ver_out}'."
+  fi
   ok "Installed SHA-256 verified binary: ${BIN_DIR}/hived (${ver_out})"
   PREBUILT_INSTALLED=1
 }
@@ -208,7 +213,7 @@ if [[ "$NO_START" -eq 0 ]]; then
       fail "Port ${PORT} is already occupied by a non-hived service (${EXISTING_HEALTH}). Choose another --port."
     fi
     if ! echo "$EXISTING_HEALTH" | grep -q "\"version\"[[:space:]]*:[[:space:]]*\"${EXPECTED_SEMVER}\""; then
-      warn "Existing hived on ${HIVE_URL} is running a different version (${EXISTING_HEALTH}); restart it with ${BIN_DIR}/hived to activate ${EXPECTED_SEMVER}."
+      fail "Existing hived on ${HIVE_URL} is running a different version (${EXISTING_HEALTH}); stop/restart it with ${BIN_DIR}/hived to activate ${EXPECTED_SEMVER} before reporting ready."
     else
       ok "Verified running hived ${EXPECTED_SEMVER} at ${HIVE_URL}"
     fi

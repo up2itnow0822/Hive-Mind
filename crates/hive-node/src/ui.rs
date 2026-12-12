@@ -586,54 +586,71 @@ async function runLiveTour() {
   const s3 = document.getElementById('tourStep3');
   const s4 = document.getElementById('tourStep4');
   const runTag = 'tour-' + Math.random().toString(36).slice(2, 8);
-  const tourQuery = `Resolving ${runTag} connection pool exhaustion with PgBouncer`;
+  // Query intentionally shares slightly higher initial lexical overlap with the bad workaround
+  // so baseline ranks bad #1 and good #2, proving genuine MemRL reranking (#2 -> #1) after feedback!
+  const tourQuery = `How to fix ${runTag} connection pool exhaustion workaround?`;
   lastTourIds = [];
 
   try {
-    const egBefore = await apiFetch('/v1/audit/egress?limit=5').then(r => { if (!r.ok) throw new Error('egress read failed'); return r.json(); });
-    const bytesBefore = egBefore.total_bytes_sent || 0;
+    const egBeforeResp = await apiFetch('/v1/audit/egress?limit=5');
+    if (!egBeforeResp.ok) throw new Error('egress telemetry read failed: HTTP ' + egBeforeResp.status);
+    const egBefore = await egBeforeResp.json();
+    if (typeof egBefore.total_bytes_sent !== 'number') {
+      throw new Error('egress telemetry missing numeric total_bytes_sent');
+    }
+    const bytesBefore = egBefore.total_bytes_sent;
 
-    // 1. Ingest TWO perfectly balanced disposable notes (identical tier=short, kind=procedural, importance=5)
+    // 1. Ingest TWO balanced disposable notes (identical tier=short, kind=procedural, importance=5)
+    // Track each ID immediately on creation so partial failures remain cleanable.
     const rBad = await apiFetch('/v1/ingest', {
       method: 'POST', headers: {'content-type':'application/json'},
       body: JSON.stringify({
-        content: `Workaround for ${runTag} connection pool exhaustion: restart PgBouncer containers hourly.`,
+        content: `Fix ${runTag} connection pool exhaustion workaround: restart API containers every hour.`,
         kind: 'procedural', tier: 'short', privacy_tier: 'local_only', tags: ['demo-tour-disposable', runTag], importance: 5
       })
     });
     if (!rBad.ok) throw new Error('ingest bad note failed: HTTP ' + rBad.status);
     const bad = await rBad.json();
+    lastTourIds.push(bad.id);
+    document.getElementById('btnCleanupTour').style.display = 'inline-block';
 
     const rGood = await apiFetch('/v1/ingest', {
       method: 'POST', headers: {'content-type':'application/json'},
       body: JSON.stringify({
-        content: `Permanent fix for ${runTag} connection pool exhaustion: enable PgBouncer transaction pooling with max_client_conn=400.`,
+        content: `Fix ${runTag} connection pool exhaustion: enable PgBouncer transaction pooling with max_client_conn=400.`,
         kind: 'procedural', tier: 'short', privacy_tier: 'local_only', tags: ['demo-tour-disposable', runTag], importance: 5
       })
     });
     if (!rGood.ok) throw new Error('ingest good note failed: HTTP ' + rGood.status);
     const good = await rGood.json();
-    lastTourIds = [bad.id, good.id];
-    document.getElementById('btnCleanupTour').style.display = 'inline-block';
+    lastTourIds.push(good.id);
     setTourStep(s1, 'done', '1. Store Balanced Pair ✓', `Stored ${bad.id.slice(0,8)} & ${good.id.slice(0,8)} (both short/procedural/imp=5/local_only)`, '#22c55e');
 
-    // 2. Recall from Agent B & assert both IDs retrieved + measure real outbound egress delta
+    // 2. Recall from Agent B & assert both IDs retrieved, baseline bad > good, and measured egress delta == 0 B
     const rRec1 = await apiFetch('/v1/recall', {
       method: 'POST', headers: {'content-type':'application/json'},
       body: JSON.stringify({ query_text: tourQuery, tags: [runTag], session_id: 'tour-agent-b', top_k: 6, include_peers: false })
     });
     if (!rRec1.ok) throw new Error('recall failed: HTTP ' + rRec1.status);
     const rec1 = await rRec1.json();
+    const beforeGoodRank = rec1.winners.findIndex(w => w.engram_id === good.id) + 1;
+    const beforeBadRank = rec1.winners.findIndex(w => w.engram_id === bad.id) + 1;
     const hitGood1 = rec1.winners.find(w => w.engram_id === good.id);
     const hitBad1 = rec1.winners.find(w => w.engram_id === bad.id);
     if (!hitGood1 || !hitBad1) throw new Error('recall did not retrieve both seeded tour IDs');
-    const egAfter = await apiFetch('/v1/audit/egress?limit=5').then(r => { if (!r.ok) throw new Error('egress re-read failed'); return r.json(); });
-    const deltaBytes = (egAfter.total_bytes_sent || 0) - bytesBefore;
+    if (!(beforeGoodRank > 1 && beforeBadRank > 0 && beforeBadRank < beforeGoodRank)) {
+      throw new Error(`expected baseline bad (#${beforeBadRank}) ahead of good (#${beforeGoodRank}) to prove genuine reranking`);
+    }
+    const egMidResp = await apiFetch('/v1/audit/egress?limit=5');
+    if (!egMidResp.ok) throw new Error('egress re-read failed: HTTP ' + egMidResp.status);
+    const egMid = await egMidResp.json();
+    if (typeof egMid.total_bytes_sent !== 'number') throw new Error('egress re-read missing numeric total_bytes_sent');
+    const deltaBytes = egMid.total_bytes_sent - bytesBefore;
     if (deltaBytes !== 0 || rec1.peers_queried !== 0) throw new Error(`unexpected outbound traffic: ${deltaBytes}B, peers=${rec1.peers_queried}`);
     pulseIds = new Set([good.id, bad.id]);
-    setTourStep(s2, 'done', '2. Cross-Agent Recall ✓', `Both IDs recalled in ${rec1.latency_ms.toFixed(2)}ms · measured egress delta = ${deltaBytes} B`, '#22c55e');
+    setTourStep(s2, 'done', '2. Baseline Recall ✓', `Baseline: bad #${beforeBadRank}, fix #${beforeGoodRank} (${rec1.latency_ms.toFixed(2)}ms · egress Δ=${deltaBytes} B)`, '#22c55e');
 
-    // 3. Apply +1.0 to proven fix & -1.0 to failed workaround, then re-run IDENTICAL query and assert Rank #1 + Q shift
+    // 3. Apply +1.0 to proven fix & -1.0 to bad workaround, re-run IDENTICAL query, assert strict rank jump (#2 -> #1)!
     for (let i = 0; i < 3; i++) {
       const fbG = await apiFetch('/v1/feedback', {
         method: 'POST', headers: {'content-type':'application/json'},
@@ -652,27 +669,35 @@ async function runLiveTour() {
     });
     if (!rRec2.ok) throw new Error('post-feedback recall failed: HTTP ' + rRec2.status);
     const rec2 = await rRec2.json();
-    const top2 = rec2.winners[0];
+    const afterGoodRank = rec2.winners.findIndex(w => w.engram_id === good.id) + 1;
     const hitGood2 = rec2.winners.find(w => w.engram_id === good.id);
     const hitBad2 = rec2.winners.find(w => w.engram_id === bad.id);
-    if (!top2 || top2.engram_id !== good.id || !hitGood2 || hitGood2.q_value <= hitGood1.q_value) {
-      throw new Error('feedback did not lift proven fix to Rank #1 with higher Q');
+    if (afterGoodRank !== 1 || !(afterGoodRank < beforeGoodRank) || !hitGood2 || hitGood2.q_value <= hitGood1.q_value) {
+      throw new Error(`feedback did not rerank proven fix to #1 (before=#${beforeGoodRank}, after=#${afterGoodRank})`);
     }
     if (hitBad2 && hitBad2.q_value >= hitBad1.q_value) {
       throw new Error('negative feedback did not demote bad workaround Q');
     }
-    setTourStep(s3, 'done', '3. Outcome Learning ✓', `Proven fix Rank #1 · Q ${hitGood1.q_value.toFixed(2)}→${hitGood2.q_value.toFixed(2)} vs bad ${hitBad1.q_value.toFixed(2)}→${hitBad2 ? hitBad2.q_value.toFixed(2) : 'demoted'}`, '#22c55e');
+    const egEndResp = await apiFetch('/v1/audit/egress?limit=5');
+    if (!egEndResp.ok) throw new Error('final egress telemetry check failed');
+    const egEnd = await egEndResp.json();
+    if (typeof egEnd.total_bytes_sent !== 'number' || (egEnd.total_bytes_sent - bytesBefore) !== 0) {
+      throw new Error('unexpected egress delta during learning phase');
+    }
+    setTourStep(s3, 'done', '3. Outcome Reranking ✓', `Fix promoted #${beforeGoodRank}→#1 · Q ${hitGood1.q_value.toFixed(2)}→${hitGood2.q_value.toFixed(2)} vs bad ${hitBad1.q_value.toFixed(2)}→${hitBad2 ? hitBad2.q_value.toFixed(2) : 'demoted'} (egress Δ=0 B)`, '#22c55e');
 
-    // 4. Anchored online backup (NEVER report green checkmark unless passed && anchored!)
+    // 4. Anchored online backup — ONLY treat explicit unconfigured `--backup-dir` (HTTP 400) as SKIPPED; all other errors FAIL!
     const bResp = await apiFetch('/v1/admin/backup', {
       method: 'POST', headers: {'content-type':'application/json'},
       body: JSON.stringify({ include_key: false })
     });
-    if (bResp.status === 400 || bResp.status === 403) {
+    if (!bResp.ok) {
       const msg = await bResp.text();
-      setTourStep(s4, 'warn', '4. Anchored Backup ⚠ SKIPPED', msg, '#fbbf24');
-    } else if (!bResp.ok) {
-      setTourStep(s4, 'fail', '4. Anchored Backup ✗ FAILED', `HTTP ${bResp.status}: ${await bResp.text()}`, '#f87171');
+      if (bResp.status === 400 && msg.includes('--backup-dir')) {
+        setTourStep(s4, 'warn', '4. Anchored Backup ⚠ SKIPPED', msg, '#fbbf24');
+      } else {
+        setTourStep(s4, 'fail', '4. Anchored Backup ✗ FAILED', `HTTP ${bResp.status}: ${msg}`, '#f87171');
+      }
     } else {
       const bRep = await bResp.json();
       const v = bRep.verification || {};
@@ -689,14 +714,29 @@ async function runLiveTour() {
 }
 
 async function cleanupTourNotes() {
+  const remaining = [];
   for (const id of lastTourIds) {
-    await apiFetch(`/v1/engrams/${encodeURIComponent(id)}/hard-switch`, {
-      method: 'POST', headers: {'content-type':'application/json'},
-      body: JSON.stringify({ target: 'archived', lock: false, quarantine: false, reason: 'tour_cleanup' })
-    });
+    try {
+      const r = await apiFetch(`/v1/engrams/${encodeURIComponent(id)}/hard-switch`, {
+        method: 'POST', headers: {'content-type':'application/json'},
+        body: JSON.stringify({ target: 'archived', lock: false, quarantine: false, reason: 'tour_cleanup' })
+      });
+      if (!r.ok) {
+        remaining.push(id);
+        continue;
+      }
+      const res = await r.json();
+      if (res?.transition?.to !== 'archived') {
+        remaining.push(id);
+      }
+    } catch {
+      remaining.push(id);
+    }
   }
-  lastTourIds = [];
-  document.getElementById('btnCleanupTour').style.display = 'none';
+  lastTourIds = remaining;
+  if (remaining.length === 0) {
+    document.getElementById('btnCleanupTour').style.display = 'none';
+  }
   refreshAll();
 }
 

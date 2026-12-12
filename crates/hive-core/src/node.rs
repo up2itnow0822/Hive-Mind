@@ -285,6 +285,22 @@ impl HiveNode {
         Ok(policy)
     }
 
+    /// Returns true if this node is backed by a persistent SQLite database on disk.
+    pub fn has_durable_store(&self) -> bool {
+        self.store.is_some()
+    }
+
+    /// Strict durable egress audit recording: refuses (`Err`) whenever no persistent SQLite store
+    /// is attached OR the SQLite write transaction fails. Used by all governed HTTP outbound paths.
+    pub fn record_egress_durable(&mut self, entry: EgressAuditEntry) -> HiveResult<String> {
+        if self.store.is_none() {
+            return Err(HiveError::Storage(
+                "refusing governed outbound egress: durable SQLite store (--db) is required for mandatory audit logging".into(),
+            ));
+        }
+        self.record_egress(entry)
+    }
+
     /// Durably records an outbound egress intent or blocked attempt BEFORE any network send.
     /// Fails closed (returns `Err`) if persistent SQLite logging fails so unaudited transmissions
     /// cannot occur silently.
@@ -343,6 +359,12 @@ impl HiveNode {
             store.update_egress_audit_outcome(id, outcome, http_status)?;
         }
         if let Some(e) = self.egress_audit.iter_mut().find(|e| e.id == id) {
+            if outcome == "sent" && e.outcome != "sent" && e.allowed {
+                self.egress_stats.confirmed_bytes_sent = self
+                    .egress_stats
+                    .confirmed_bytes_sent
+                    .saturating_add(e.bytes_sent as u64);
+            }
             e.outcome = outcome.to_string();
             e.http_status = http_status;
         }
@@ -2386,25 +2408,41 @@ impl HiveNode {
     }
 }
 
-/// Derives an exact, wire-accurate inventory of every serialized JSON field in an outbound
-/// `QueryPacket`, explicitly labeling scrubbed/redacted/empty metadata fields so audit logs never
-/// omit transmitted identifiers like `query_id` or `caller_zone`.
-pub fn describe_wire_query_fields(payload: &serde_json::Value, strip_meta: bool) -> Vec<String> {
+/// Mechanically derives an exact, sorted top-level key inventory from ANY serialized outbound JSON
+/// wire payload. For `QueryPacket` payloads, explicitly annotates scrubbed/redacted/empty fields.
+pub fn extract_wire_json_fields(
+    payload: &serde_json::Value,
+    is_query_packet: bool,
+    strip_meta: bool,
+) -> Vec<String> {
     let Some(map) = payload.as_object() else {
         return Vec::new();
     };
     let mut keys: Vec<String> = map
         .keys()
-        .map(|k| match k.as_str() {
-            "query_text" => "query_text(scrubbed)".to_string(),
-            "session_id" if strip_meta => "session_id(redacted)".to_string(),
-            "tags" if strip_meta => "tags(empty)".to_string(),
-            "desired_kind" if strip_meta => "desired_kind(null)".to_string(),
-            other => other.to_string(),
+        .map(|k| {
+            if is_query_packet {
+                match k.as_str() {
+                    "query_text" => "query_text(scrubbed)".to_string(),
+                    "session_id" if strip_meta => "session_id(redacted)".to_string(),
+                    "tags" if strip_meta => "tags(empty)".to_string(),
+                    "desired_kind" if strip_meta => "desired_kind(null)".to_string(),
+                    other => other.to_string(),
+                }
+            } else {
+                k.to_string()
+            }
         })
         .collect();
     keys.sort();
     keys
+}
+
+/// Derives an exact, wire-accurate inventory of every serialized JSON field in an outbound
+/// `QueryPacket`, explicitly labeling scrubbed/redacted/empty metadata fields so audit logs never
+/// omit transmitted identifiers like `query_id` or `caller_zone`.
+pub fn describe_wire_query_fields(payload: &serde_json::Value, strip_meta: bool) -> Vec<String> {
+    extract_wire_json_fields(payload, true, strip_meta)
 }
 
 fn normalize_claim_key(claim: &str) -> String {
