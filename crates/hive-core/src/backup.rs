@@ -1,4 +1,4 @@
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -11,12 +11,17 @@ use crate::node::HiveNode;
 use crate::security::ProvenanceSigner;
 use crate::types::{now_unix_secs, HiveError, HiveResult, QueryPacket, SlaBudget};
 
-const BACKUP_FORMAT_VERSION: &str = "1.1.0";
+const BACKUP_FORMAT_VERSION: &str = "1.1.1";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BackupRecallProbe {
-    pub query_text: String,
     pub expected_engram_id: String,
+    /// SHA-256 of the expected engram's UTF-8 content (zero plaintext excerpt stored in manifest.json).
+    #[serde(default)]
+    pub content_sha256: String,
+    /// Legacy v1.1.0 compatibility field (never written in v1.1.1+).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query_text: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -46,7 +51,13 @@ pub struct BackupManifest {
 impl BackupManifest {
     pub fn canonical_signing_payload(&self) -> String {
         let probe_part = match &self.sample_recall_probe {
-            Some(p) => format!("{}:{}", p.expected_engram_id, p.query_text),
+            Some(p) => {
+                if !p.content_sha256.is_empty() {
+                    format!("{}:sha256:{}", p.expected_engram_id, p.content_sha256)
+                } else {
+                    format!("{}:{}", p.expected_engram_id, p.query_text.as_deref().unwrap_or(""))
+                }
+            }
             None => String::new(),
         };
         format!(
@@ -92,7 +103,10 @@ pub struct BackupVerificationReport {
     pub snapshot_dir: String,
     pub backup_id: String,
     pub node_id: String,
+    pub signer_pubkey_hex: String,
+    pub signer_identity_anchored: bool,
     pub signature_valid: bool,
+    pub undeclared_artifacts_clean: bool,
     pub db_sha256_valid: bool,
     pub key_sha256_valid: bool,
     pub sqlite_integrity_ok: bool,
@@ -102,6 +116,8 @@ pub struct BackupVerificationReport {
     pub active_engram_count: usize,
     pub fl_round: u64,
     pub checks: Vec<String>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
     pub errors: Vec<String>,
 }
 
@@ -123,6 +139,45 @@ pub struct BackupRestoreReport {
     pub restored_engram_count: usize,
     pub restored_active_count: usize,
     pub restored_fl_round: u64,
+}
+
+/// Exclusive lockfile guard preventing concurrent restores onto the same target database.
+struct RestoreLockGuard {
+    lock_path: PathBuf,
+}
+
+impl RestoreLockGuard {
+    fn acquire(target_db: &Path) -> HiveResult<Self> {
+        let lock_path = PathBuf::from(format!("{}.restore.lock", target_db.display()));
+        if let Some(parent) = lock_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+            .map_err(|e| {
+                HiveError::Storage(format!(
+                    "could not acquire exclusive restore lock '{}': {e}",
+                    lock_path.display()
+                ))
+            })?;
+        Ok(Self { lock_path })
+    }
+}
+
+impl Drop for RestoreLockGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.lock_path);
+    }
+}
+
+fn sha256_bytes(data: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    hex::encode(hasher.finalize())
 }
 
 fn sha256_file(path: &Path) -> HiveResult<(String, u64)> {
@@ -172,8 +227,8 @@ fn set_owner_only_perms(_path: &Path) -> HiveResult<()> {
 }
 
 /// Creates a transactionally consistent online SQLite snapshot from a live `HiveNode`,
-/// signs its manifest with the node's Ed25519 identity key, and immediately executes an
-/// isolated restore-and-recall verification check before returning.
+/// signs its manifest (containing zero plaintext memory excerpts) with the node's Ed25519 key,
+/// and immediately runs an anchored, isolated restore-and-recall verification check.
 pub fn create_verified_backup_from_node(
     node: &HiveNode,
     out_root: impl AsRef<Path>,
@@ -202,19 +257,24 @@ pub fn create_verified_backup_from_node(
     let mut includes_identity_key = false;
     let mut key_sha256 = None;
     if include_key {
-        if let Some(kp) = &node.key_path {
-            if kp.is_file() {
-                let dest_key = snapshot_dir.join("identity.ed25519.key");
-                fs::copy(kp, &dest_key)?;
-                set_owner_only_perms(&dest_key)?;
-                let (khash, _) = sha256_file(&dest_key)?;
-                includes_identity_key = true;
-                key_sha256 = Some(khash);
-            }
+        let kp = node.key_path.as_ref().ok_or_else(|| {
+            HiveError::Storage("include_key requested but node has no persistent key_path".into())
+        })?;
+        if !kp.is_file() {
+            return Err(HiveError::Storage(format!(
+                "include_key requested but key file '{}' does not exist",
+                kp.display()
+            )));
         }
+        let dest_key = snapshot_dir.join("identity.ed25519.key");
+        fs::copy(kp, &dest_key)?;
+        set_owner_only_perms(&dest_key)?;
+        let (khash, _) = sha256_file(&dest_key)?;
+        includes_identity_key = true;
+        key_sha256 = Some(khash);
     }
 
-    // Select a deterministic high-Q active engram for live restore recall verification
+    // Store ONLY engram ID + content SHA-256 (zero plaintext excerpt leaked into manifest.json)
     let sample_recall_probe = node
         .engrams
         .values()
@@ -225,16 +285,18 @@ pub fn create_verified_backup_from_node(
                 .then_with(|| a.id.cmp(&b.id))
         })
         .map(|e| BackupRecallProbe {
-            query_text: e.content.chars().take(120).collect(),
             expected_engram_id: e.id.clone(),
+            content_sha256: sha256_bytes(e.content.as_bytes()),
+            query_text: None,
         });
 
+    let pubkey = node.signer.public_key_hex().to_string();
     let mut manifest = BackupManifest {
         format_version: BACKUP_FORMAT_VERSION.to_string(),
         backup_id,
         node_id: node.node_id.clone(),
         created_at: now_unix_secs(),
-        public_key_hex: node.signer.public_key_hex().to_string(),
+        public_key_hex: pubkey.clone(),
         db_sha256,
         db_bytes,
         includes_identity_key,
@@ -256,7 +318,8 @@ pub fn create_verified_backup_from_node(
     fs::write(&manifest_tmp, serde_json::to_vec_pretty(&manifest)?)?;
     fs::rename(&manifest_tmp, &manifest_path)?;
 
-    let verification = verify_backup(&snapshot_dir)?;
+    // Anchor verification strictly to this node's own Ed25519 public key
+    let verification = verify_backup_anchored(&snapshot_dir, Some(&pubkey))?;
     Ok(BackupCreateReport {
         snapshot_name,
         snapshot_dir: snapshot_dir.display().to_string(),
@@ -265,8 +328,8 @@ pub fn create_verified_backup_from_node(
     })
 }
 
-/// Creates a verified snapshot directly from an on-disk SQLite database path (safe even if `hived`
-/// is running in WAL mode against the same database).
+/// Creates a verified snapshot directly from an on-disk SQLite database path (safe even while `hived`
+/// is actively running in WAL mode).
 pub fn create_verified_backup_from_path(
     node_id: &str,
     db_path: impl AsRef<Path>,
@@ -291,9 +354,22 @@ pub fn create_verified_backup_from_path(
     create_verified_backup_from_node(&node, out_root, include_key)
 }
 
-/// Independently verifies a snapshot bundle by checking its Ed25519 signature, SHA-256 checksums,
-/// SQLite `PRAGMA integrity_check`, isolated `HiveNode` restore parity, and live HNSW recall probe.
+/// Convenience wrapper verifying snapshot integrity without external signer key anchoring.
+/// Prefer `verify_backup_anchored(snapshot_dir, Some(expected_pubkey_hex))` whenever the expected
+/// node public key is known.
 pub fn verify_backup(snapshot_dir: impl AsRef<Path>) -> HiveResult<BackupVerificationReport> {
+    verify_backup_anchored(snapshot_dir, None)
+}
+
+/// Independently verifies a snapshot bundle:
+/// 1. Anchored Ed25519 signer check (when `expected_pubkey_hex` is supplied) + signature check.
+/// 2. Strict undeclared-artifact rejection (fails if any unexpected or undeclared key file exists).
+/// 3. SHA-256 verification of `state.db` and declared `identity.ed25519.key`.
+/// 4. Isolated copy -> `PRAGMA integrity_check` -> live `HiveNode` restore parity + live HNSW recall probe.
+pub fn verify_backup_anchored(
+    snapshot_dir: impl AsRef<Path>,
+    expected_pubkey_hex: Option<&str>,
+) -> HiveResult<BackupVerificationReport> {
     let snap = snapshot_dir.as_ref();
     let manifest_path = snap.join("manifest.json");
     let db_path = snap.join("state.db");
@@ -308,22 +384,73 @@ pub fn verify_backup(snapshot_dir: impl AsRef<Path>) -> HiveResult<BackupVerific
     let manifest: BackupManifest = serde_json::from_str(&raw_manifest)?;
 
     let mut checks = Vec::new();
+    let mut warnings = Vec::new();
     let mut errors = Vec::new();
 
-    // 1. Ed25519 cryptographic signature check over canonical manifest payload
-    let signature_valid = ProvenanceSigner::verify_with_public_key(
+    // 1. Anchored signer identity + Ed25519 signature check
+    let signer_identity_anchored = match expected_pubkey_hex {
+        Some(expected) => {
+            if manifest.public_key_hex.eq_ignore_ascii_case(expected.trim()) {
+                checks.push(format!(
+                    "signer_identity_anchored: OK ({}...)",
+                    &manifest.public_key_hex[..manifest.public_key_hex.len().min(12)]
+                ));
+                true
+            } else {
+                errors.push(format!(
+                    "signer public key mismatch: expected '{}', manifest declared '{}'",
+                    expected.trim(),
+                    manifest.public_key_hex
+                ));
+                false
+            }
+        }
+        None => {
+            warnings.push(
+                "Manifest signature checked against self-contained public key only; supply --expected-pubkey to anchor signer identity."
+                    .into(),
+            );
+            false
+        }
+    };
+
+    let raw_sig_valid = ProvenanceSigner::verify_with_public_key(
         &manifest.public_key_hex,
         &manifest.node_id,
         &manifest.canonical_signing_payload(),
         &manifest.manifest_signature_hex,
     );
-    if signature_valid {
+    let signature_valid = raw_sig_valid && (expected_pubkey_hex.is_none() || signer_identity_anchored);
+    if raw_sig_valid {
         checks.push("ed25519_manifest_signature: OK".into());
     } else {
         errors.push("Ed25519 manifest signature verification failed (possible tampering)".into());
     }
 
-    // 2. SHA-256 integrity of state.db
+    // 2. Strict undeclared-artifact scan (defeats injected undeclared keys or rogue files)
+    let mut unexpected_files: Vec<String> = Vec::new();
+    if let Ok(rd) = fs::read_dir(snap) {
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let allowed = name == "manifest.json"
+                || name == "state.db"
+                || (manifest.includes_identity_key && name == "identity.ed25519.key");
+            if !allowed {
+                unexpected_files.push(name);
+            }
+        }
+    }
+    let undeclared_artifacts_clean = unexpected_files.is_empty();
+    if undeclared_artifacts_clean {
+        checks.push("snapshot_artifact_inventory: OK (zero undeclared files)".into());
+    } else {
+        errors.push(format!(
+            "undeclared artifact(s) found in snapshot directory: {}",
+            unexpected_files.join(", ")
+        ));
+    }
+
+    // 3. SHA-256 integrity of state.db
     let db_sha256_valid = match sha256_file(&db_path) {
         Ok((digest, bytes)) => {
             if digest == manifest.db_sha256 && bytes == manifest.db_bytes {
@@ -343,12 +470,29 @@ pub fn verify_backup(snapshot_dir: impl AsRef<Path>) -> HiveResult<BackupVerific
         }
     };
 
-    // 3. Optional Ed25519 key checksum verification
+    // 4. Optional declared Ed25519 key checksum verification
     let key_sha256_valid = if manifest.includes_identity_key {
         match (&manifest.key_sha256, sha256_file(&key_path)) {
             (Some(expected), Ok((actual, _))) if actual == *expected => {
-                checks.push("identity_key_sha256: OK".into());
-                true
+                // Also verify that the bundled private key corresponds to manifest.public_key_hex!
+                match ProvenanceSigner::load_or_generate(manifest.node_id.clone(), &key_path) {
+                    Ok(loaded) if loaded.public_key_hex() == manifest.public_key_hex => {
+                        checks.push("identity_key_sha256_and_pubkey_match: OK".into());
+                        true
+                    }
+                    Ok(loaded) => {
+                        errors.push(format!(
+                            "identity.ed25519.key derives pubkey '{}' != manifest pubkey '{}'",
+                            loaded.public_key_hex(),
+                            manifest.public_key_hex
+                        ));
+                        false
+                    }
+                    Err(e) => {
+                        errors.push(format!("identity.ed25519.key invalid: {e}"));
+                        false
+                    }
+                }
             }
             (Some(expected), Ok((actual, _))) => {
                 errors.push(format!(
@@ -366,11 +510,16 @@ pub fn verify_backup(snapshot_dir: impl AsRef<Path>) -> HiveResult<BackupVerific
             }
         }
     } else {
-        checks.push("identity_key: not bundled (db-only snapshot)".into());
-        true
+        if key_path.exists() {
+            errors.push("undeclared identity.ed25519.key present while includes_identity_key=false".into());
+            false
+        } else {
+            checks.push("identity_key: not bundled (db-only snapshot)".into());
+            true
+        }
     };
 
-    // 4. Isolated copy -> PRAGMA integrity_check -> live HiveNode restore + count & recall check
+    // 5. Isolated copy -> PRAGMA integrity_check -> live HiveNode restore + count & recall check
     let temp_dir = std::env::temp_dir().join(format!("hive_verify_{}", uuid::Uuid::new_v4()));
     let mut sqlite_integrity_ok = false;
     let mut counts_match = false;
@@ -414,6 +563,7 @@ pub fn verify_backup(snapshot_dir: impl AsRef<Path>) -> HiveResult<BackupVerific
                         let parity = restored_engrams == manifest.engram_count
                             && restored_active == manifest.active_engram_count
                             && restored_fl == manifest.fl_round
+                            && restored.immune.antibodies.len() == manifest.antibody_count
                             && restored.vaccines.len() == manifest.vaccine_count
                             && restored.revocations.len() == manifest.revocation_count
                             && restored.peer_reputation.len() == manifest.peer_count;
@@ -430,26 +580,53 @@ pub fn verify_backup(snapshot_dir: impl AsRef<Path>) -> HiveResult<BackupVerific
                         }
 
                         if let Some(probe) = &manifest.sample_recall_probe {
-                            let mut q = QueryPacket::local(&probe.query_text, "backup-verify");
-                            q.top_k = 10;
-                            q.sla = SlaBudget::Deep;
-                            let coalition = restored.local_auction(&q);
-                            if coalition
-                                .winners
-                                .iter()
-                                .any(|w| w.engram_id == probe.expected_engram_id)
-                            {
-                                recall_probe_ok = true;
-                                checks.push(format!(
-                                    "isolated_hnsw_recall_probe: OK (recalled {} in {:.2}ms)",
-                                    &probe.expected_engram_id[..probe.expected_engram_id.len().min(8)],
-                                    coalition.latency_ms
-                                ));
-                            } else {
-                                errors.push(format!(
-                                    "recall probe did not retrieve expected engram '{}'",
-                                    probe.expected_engram_id
-                                ));
+                            let target_actor = restored.engrams.get(&probe.expected_engram_id).cloned();
+                            match target_actor {
+                                Some(actor) => {
+                                    let content_ok = if !probe.content_sha256.is_empty() {
+                                        sha256_bytes(actor.content.as_bytes()) == probe.content_sha256
+                                    } else {
+                                        true
+                                    };
+                                    if !content_ok {
+                                        errors.push(format!(
+                                            "probe engram '{}' content SHA-256 mismatch",
+                                            probe.expected_engram_id
+                                        ));
+                                    } else {
+                                        let q_text: String = probe
+                                            .query_text
+                                            .clone()
+                                            .unwrap_or_else(|| actor.content.chars().take(120).collect());
+                                        let mut q = QueryPacket::local(&q_text, "backup-verify");
+                                        q.top_k = 10;
+                                        q.sla = SlaBudget::Deep;
+                                        let coalition = restored.local_auction(&q);
+                                        if coalition
+                                            .winners
+                                            .iter()
+                                            .any(|w| w.engram_id == probe.expected_engram_id)
+                                        {
+                                            recall_probe_ok = true;
+                                            checks.push(format!(
+                                                "isolated_hnsw_recall_probe: OK (recalled {} in {:.2}ms)",
+                                                &probe.expected_engram_id[..probe.expected_engram_id.len().min(8)],
+                                                coalition.latency_ms
+                                            ));
+                                        } else {
+                                            errors.push(format!(
+                                                "recall probe did not retrieve expected engram '{}'",
+                                                probe.expected_engram_id
+                                            ));
+                                        }
+                                    }
+                                }
+                                None => {
+                                    errors.push(format!(
+                                        "probe engram '{}' missing from restored DB",
+                                        probe.expected_engram_id
+                                    ));
+                                }
                             }
                         } else {
                             recall_probe_ok = true;
@@ -466,6 +643,7 @@ pub fn verify_backup(snapshot_dir: impl AsRef<Path>) -> HiveResult<BackupVerific
     }
 
     let passed = signature_valid
+        && undeclared_artifacts_clean
         && db_sha256_valid
         && key_sha256_valid
         && sqlite_integrity_ok
@@ -477,7 +655,10 @@ pub fn verify_backup(snapshot_dir: impl AsRef<Path>) -> HiveResult<BackupVerific
         snapshot_dir: snap.display().to_string(),
         backup_id: manifest.backup_id,
         node_id: manifest.node_id,
+        signer_pubkey_hex: manifest.public_key_hex,
+        signer_identity_anchored,
         signature_valid,
+        undeclared_artifacts_clean,
         db_sha256_valid,
         key_sha256_valid,
         sqlite_integrity_ok,
@@ -487,21 +668,31 @@ pub fn verify_backup(snapshot_dir: impl AsRef<Path>) -> HiveResult<BackupVerific
         active_engram_count: restored_active,
         fl_round: restored_fl,
         checks,
+        warnings,
         errors,
     })
 }
 
-/// Restores a verified snapshot atomically onto `target_db_path` (and optional `target_key_path`).
-/// Refuses to restore any snapshot that fails `verify_backup`, and refuses to overwrite an
-/// existing database unless `force == true`.
 pub fn restore_backup(
     snapshot_dir: impl AsRef<Path>,
     target_db_path: impl AsRef<Path>,
     target_key_path: Option<&Path>,
     force: bool,
 ) -> HiveResult<BackupRestoreReport> {
+    restore_backup_anchored(snapshot_dir, target_db_path, target_key_path, None, force)
+}
+
+/// Restores a verified snapshot with exclusive locking, staged SHA-256 verification, strict
+/// declared-key-only recovery, existing-key overwrite protection, and automatic rollback on failure.
+pub fn restore_backup_anchored(
+    snapshot_dir: impl AsRef<Path>,
+    target_db_path: impl AsRef<Path>,
+    target_key_path: Option<&Path>,
+    expected_pubkey_hex: Option<&str>,
+    force: bool,
+) -> HiveResult<BackupRestoreReport> {
     let snap = snapshot_dir.as_ref();
-    let verification = verify_backup(snap)?;
+    let verification = verify_backup_anchored(snap, expected_pubkey_hex)?;
     if !verification.passed {
         return Err(HiveError::Security(format!(
             "refusing to restore unverified/corrupt backup '{}': {}",
@@ -510,53 +701,180 @@ pub fn restore_backup(
         )));
     }
 
+    let manifest: BackupManifest = serde_json::from_str(&fs::read_to_string(snap.join("manifest.json"))?)?;
     let target_db = target_db_path.as_ref();
+    let dest_key_opt: Option<PathBuf> = if manifest.includes_identity_key {
+        Some(match target_key_path {
+            Some(p) => p.to_path_buf(),
+            None => target_db.with_extension("ed25519.key"),
+        })
+    } else {
+        None
+    };
+
+    // Acquire exclusive target lock BEFORE checking or modifying targets
+    let _lock = RestoreLockGuard::acquire(target_db)?;
+
     if target_db.exists() && !force {
         return Err(HiveError::InvalidTransition(format!(
             "target database '{}' already exists (pass --force to overwrite)",
             target_db.display()
         )));
     }
+    if let Some(ref dk) = dest_key_opt {
+        if dk.exists() && !force {
+            return Err(HiveError::InvalidTransition(format!(
+                "target identity key '{}' already exists (pass --force to overwrite)",
+                dk.display()
+            )));
+        }
+    }
+
     if let Some(parent) = target_db.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
         }
     }
-
-    let tmp_db = PathBuf::from(format!("{}.restore.tmp", target_db.display()));
-    fs::copy(snap.join("state.db"), &tmp_db)?;
-    // Remove stale WAL/SHM sidecar files before atomic swap so SQLite opens cleanly
-    let _ = fs::remove_file(format!("{}-wal", target_db.display()));
-    let _ = fs::remove_file(format!("{}-shm", target_db.display()));
-    fs::rename(&tmp_db, target_db)?;
-
-    let mut restored_key_path = None;
-    let snap_key = snap.join("identity.ed25519.key");
-    if snap_key.is_file() {
-        let dest_key = match target_key_path {
-            Some(p) => p.to_path_buf(),
-            None => target_db.with_extension("ed25519.key"),
-        };
-        if let Some(parent) = dest_key.parent() {
+    if let Some(ref dk) = dest_key_opt {
+        if let Some(parent) = dk.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent)?;
             }
         }
-        let tmp_key = PathBuf::from(format!("{}.restore.tmp", dest_key.display()));
-        fs::copy(&snap_key, &tmp_key)?;
-        set_owner_only_perms(&tmp_key)?;
-        fs::rename(&tmp_key, &dest_key)?;
-        restored_key_path = Some(dest_key.display().to_string());
     }
 
-    // Final live open sanity check on the restored target path
-    let live_check = HiveNode::open_persistent_full(
-        &verification.node_id,
+    // 1. Stage files and re-verify staged SHA-256 digests BEFORE modifying live targets
+    let tmp_db = PathBuf::from(format!("{}.restore.tmp", target_db.display()));
+    fs::copy(snap.join("state.db"), &tmp_db)?;
+    let (staged_db_hash, staged_db_bytes) = sha256_file(&tmp_db)?;
+    if staged_db_hash != manifest.db_sha256 || staged_db_bytes != manifest.db_bytes {
+        let _ = fs::remove_file(&tmp_db);
+        return Err(HiveError::Security(
+            "staged state.db failed SHA-256 re-verification before swap".into(),
+        ));
+    }
+
+    let tmp_key_opt = if let Some(ref dk) = dest_key_opt {
+        let tk = PathBuf::from(format!("{}.restore.tmp", dk.display()));
+        fs::copy(snap.join("identity.ed25519.key"), &tk)?;
+        set_owner_only_perms(&tk)?;
+        let (staged_key_hash, _) = sha256_file(&tk)?;
+        if Some(staged_key_hash) != manifest.key_sha256 {
+            let _ = fs::remove_file(&tmp_db);
+            let _ = fs::remove_file(&tk);
+            return Err(HiveError::Security(
+                "staged identity.ed25519.key failed SHA-256 re-verification before swap".into(),
+            ));
+        }
+        Some(tk)
+    } else {
+        None
+    };
+
+    // 2. Capture rollback snapshot of any pre-existing live files
+    let rollback_dir = target_db
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(format!(".hive-restore-rollback-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&rollback_dir)?;
+
+    let wal_path = PathBuf::from(format!("{}-wal", target_db.display()));
+    let shm_path = PathBuf::from(format!("{}-shm", target_db.display()));
+    let had_db = target_db.is_file();
+    let had_wal = wal_path.is_file();
+    let had_shm = shm_path.is_file();
+    let had_key = dest_key_opt.as_ref().map(|k| k.is_file()).unwrap_or(false);
+
+    if had_db {
+        fs::copy(target_db, rollback_dir.join("orig.db"))?;
+    }
+    if had_wal {
+        fs::copy(&wal_path, rollback_dir.join("orig.db-wal"))?;
+    }
+    if had_shm {
+        fs::copy(&shm_path, rollback_dir.join("orig.db-shm"))?;
+    }
+    if let (true, Some(ref dk)) = (had_key, &dest_key_opt) {
+        fs::copy(dk, rollback_dir.join("orig.key"))?;
+        set_owner_only_perms(&rollback_dir.join("orig.key"))?;
+    }
+
+    let rollback = || {
+        if had_db {
+            let _ = fs::copy(rollback_dir.join("orig.db"), target_db);
+        } else {
+            let _ = fs::remove_file(target_db);
+        }
+        if had_wal {
+            let _ = fs::copy(rollback_dir.join("orig.db-wal"), &wal_path);
+        } else {
+            let _ = fs::remove_file(&wal_path);
+        }
+        if had_shm {
+            let _ = fs::copy(rollback_dir.join("orig.db-shm"), &shm_path);
+        } else {
+            let _ = fs::remove_file(&shm_path);
+        }
+        if let Some(ref dk) = dest_key_opt {
+            if had_key {
+                let _ = fs::copy(rollback_dir.join("orig.key"), dk);
+                let _ = set_owner_only_perms(dk);
+            } else {
+                let _ = fs::remove_file(dk);
+            }
+        }
+        let _ = fs::remove_file(&tmp_db);
+        if let Some(ref tk) = tmp_key_opt {
+            let _ = fs::remove_file(tk);
+        }
+        let _ = fs::remove_dir_all(&rollback_dir);
+    };
+
+    // 3. Coordinated swap + post-restore live verification (rolls back automatically on any failure)
+    let _ = fs::remove_file(&wal_path);
+    let _ = fs::remove_file(&shm_path);
+    if let Err(e) = fs::rename(&tmp_db, target_db) {
+        rollback();
+        return Err(HiveError::Io(e));
+    }
+
+    let mut restored_key_path = None;
+    if let (Some(ref tk), Some(ref dk)) = (&tmp_key_opt, &dest_key_opt) {
+        if let Err(e) = fs::rename(tk, dk) {
+            rollback();
+            return Err(HiveError::Io(e));
+        }
+        restored_key_path = Some(dk.display().to_string());
+    }
+
+    let live_check = match HiveNode::open_persistent_full(
+        &manifest.node_id,
         target_db,
         restored_key_path.as_deref(),
         std::sync::Arc::new(crate::LocalHashEmbedder::default()),
         std::sync::Arc::new(crate::HeuristicConsolidator),
-    )?;
+    ) {
+        Ok(n) => n,
+        Err(e) => {
+            rollback();
+            return Err(e);
+        }
+    };
+
+    let pubkey_ok = !manifest.includes_identity_key
+        || live_check.signer.public_key_hex() == manifest.public_key_hex;
+    if live_check.engrams.len() != manifest.engram_count
+        || live_check.active_count() != manifest.active_engram_count
+        || live_check.fl_round != manifest.fl_round
+        || !pubkey_ok
+    {
+        rollback();
+        return Err(HiveError::Storage(
+            "post-restore live verification failed parity check; rolled back to previous state".into(),
+        ));
+    }
+
+    let _ = fs::remove_dir_all(&rollback_dir);
 
     Ok(BackupRestoreReport {
         snapshot_dir: snap.display().to_string(),
@@ -627,6 +945,7 @@ mod tests {
         let restored_db = dir.join("recovered").join("restored.db");
 
         let original_pubkey;
+        let snap_dir;
         {
             let mut node = HiveNode::open_persistent("backup-node", &src_db).unwrap();
             original_pubkey = node.signer.public_key_hex().to_string();
@@ -657,6 +976,8 @@ mod tests {
 
             let created = create_verified_backup_from_node(&node, &backup_root, true).unwrap();
             assert!(created.verification.passed, "{:?}", created.verification.errors);
+            assert!(created.verification.signer_identity_anchored);
+            assert!(created.verification.undeclared_artifacts_clean);
             assert!(created.verification.signature_valid);
             assert!(created.verification.db_sha256_valid);
             assert!(created.verification.key_sha256_valid);
@@ -664,21 +985,42 @@ mod tests {
             assert!(created.verification.counts_match);
             assert!(created.verification.recall_probe_ok);
 
-            let listed = list_backups(&backup_root).unwrap();
-            assert_eq!(listed.len(), 1);
-            assert_eq!(listed[0].engram_count, 2);
+            // Confirm ZERO plaintext memory content leaked into manifest.json!
+            let manifest_raw = fs::read_to_string(PathBuf::from(&created.snapshot_dir).join("manifest.json")).unwrap();
+            assert!(!manifest_raw.contains("Always checkpoint SQLite WAL"));
 
+            snap_dir = created.snapshot_dir.clone();
+
+            // Wrong expected pubkey MUST fail verification & restore
+            let wrong_v = verify_backup_anchored(&snap_dir, Some("0000deadbeef")).unwrap();
+            assert!(!wrong_v.passed);
+            assert!(!wrong_v.signer_identity_anchored);
+            assert!(restore_backup_anchored(&snap_dir, &restored_db, None, Some("0000deadbeef"), false).is_err());
+
+            // Correct anchored pubkey succeeds
             let restored_rep =
-                restore_backup(&created.snapshot_dir, &restored_db, None, false).unwrap();
+                restore_backup_anchored(&snap_dir, &restored_db, None, Some(&original_pubkey), false).unwrap();
             assert_eq!(restored_rep.restored_engram_count, 2);
             assert!(restored_rep.restored_key_path.is_some());
+
+            // Refuses overwriting existing target key without --force
+            let second_db = dir.join("recovered").join("second.db");
+            let existing_key = restored_db.with_extension("ed25519.key");
+            assert!(restore_backup_anchored(
+                &snap_dir,
+                &second_db,
+                Some(&existing_key),
+                Some(&original_pubkey),
+                false
+            )
+            .is_err());
         }
 
-        // Open restored DB and verify identity key, federation consent, and recall parity
         let mut recovered = HiveNode::open_persistent("backup-node", &restored_db).unwrap();
         assert_eq!(recovered.signer.public_key_hex(), original_pubkey);
         assert_eq!(recovered.engrams.len(), 2);
         assert!(recovered.federation_policy.allow_peer_recall);
+        assert!(!recovered.federation_policy.allow_fl_updates);
         let q = QueryPacket::local("SQLite WAL verify SHA-256 backup", "dr-test");
         let res = recovered.local_auction(&q);
         assert!(!res.winners.is_empty());
@@ -688,7 +1030,7 @@ mod tests {
     }
 
     #[test]
-    fn tampered_backup_is_rejected_by_verify_and_restore() {
+    fn tampered_and_undeclared_artifact_backups_are_rejected() {
         let dir = std::env::temp_dir().join(format!("hive_backup_tamper_{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         let src_db = dir.join("source.db");
@@ -711,7 +1053,17 @@ mod tests {
         let created = create_verified_backup_from_node(&node, &backup_root, false).unwrap();
         assert!(created.verification.passed);
 
-        // Corrupt 1 byte of state.db
+        // 1. Dropping an undeclared identity.ed25519.key into a db-only snapshot MUST fail verification & restore
+        let injected_key = PathBuf::from(&created.snapshot_dir).join("identity.ed25519.key");
+        fs::write(&injected_key, "0000000000000000000000000000000000000000000000000000000000000000").unwrap();
+        let v_undeclared = verify_backup(&created.snapshot_dir).unwrap();
+        assert!(!v_undeclared.passed);
+        assert!(!v_undeclared.undeclared_artifacts_clean);
+        assert!(restore_backup(&created.snapshot_dir, &target_db, None, true).is_err());
+        assert!(!target_db.exists());
+        let _ = fs::remove_file(&injected_key);
+
+        // 2. Corrupting 1 byte of state.db MUST fail verification & restore
         let snap_db = PathBuf::from(&created.snapshot_dir).join("state.db");
         let mut raw = fs::read(&snap_db).unwrap();
         let mid = raw.len() / 2;
@@ -725,6 +1077,87 @@ mod tests {
         let restore_err = restore_backup(&created.snapshot_dir, &target_db, None, true);
         assert!(restore_err.is_err());
         assert!(!target_db.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restore_exclusive_lock_and_automatic_rollback_on_swap_failure() {
+        let dir = std::env::temp_dir().join(format!("hive_backup_rb_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let src_db = dir.join("source.db");
+        let live_db = dir.join("live.db");
+        let backup_root = dir.join("backups");
+
+        let pubkey;
+        let snap_dir;
+        {
+            let mut src = HiveNode::open_persistent("rb-src", &src_db).unwrap();
+            pubkey = src.signer.public_key_hex().to_string();
+            src.ingest(IngestRequest {
+                content: "Backup snapshot state ALPHA".into(),
+                abstract_form: None,
+                kind: MemoryKind::Fact,
+                tier: MemoryTier::Long,
+                privacy_tier: PrivacyTier::LocalOnly,
+                tags: vec!["alpha".into()],
+                importance: 8,
+                source_peer: None,
+            })
+            .unwrap();
+            let created = create_verified_backup_from_node(&src, &backup_root, true).unwrap();
+            assert!(created.verification.passed);
+            snap_dir = created.snapshot_dir;
+        }
+
+        // Seed an existing live DB with distinct data that MUST survive if restore fails mid-swap
+        {
+            let mut live = HiveNode::open_persistent("rb-live", &live_db).unwrap();
+            live.ingest(IngestRequest {
+                content: "Pre-existing live state ORIGINAL_PRESERVED".into(),
+                abstract_form: None,
+                kind: MemoryKind::Fact,
+                tier: MemoryTier::Perm,
+                privacy_tier: PrivacyTier::LocalOnly,
+                tags: vec!["original".into()],
+                importance: 10,
+                source_peer: None,
+            })
+            .unwrap();
+        }
+
+        // 1. Exclusive lock contention must reject concurrent restore without touching live_db
+        {
+            let _held_lock = RestoreLockGuard::acquire(&live_db).unwrap();
+            let err = restore_backup_anchored(&snap_dir, &live_db, None, Some(&pubkey), true);
+            assert!(err.is_err(), "concurrent restore must fail while lock is held");
+        }
+
+        // 2. Simulate mid-swap failure after state.db replacement by passing a non-empty directory
+        // as target_key_path so fs::rename(tmp_key, bad_key_target) fails after DB swap.
+        let bad_key_dir = dir.join("blocking_key_dir");
+        fs::create_dir_all(&bad_key_dir).unwrap();
+        fs::write(bad_key_dir.join("sentinel.txt"), "non-empty").unwrap();
+
+        let swap_err = restore_backup_anchored(
+            &snap_dir,
+            &live_db,
+            Some(&bad_key_dir),
+            Some(&pubkey),
+            true,
+        );
+        assert!(swap_err.is_err(), "expected swap failure on non-empty directory target");
+
+        // 3. Verify live_db was automatically rolled back to ORIGINAL_PRESERVED!
+        let recovered_live = HiveNode::open_persistent("rb-live", &live_db).unwrap();
+        assert_eq!(recovered_live.engrams.len(), 1);
+        assert!(
+            recovered_live
+                .engrams
+                .values()
+                .any(|e| e.content.contains("ORIGINAL_PRESERVED")),
+            "automatic rollback must preserve original live DB content after swap failure"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -274,6 +274,9 @@ pub struct FederationPolicy {
     pub allow_peer_recall: bool,
     pub allow_fl_updates: bool,
     pub allow_gossip: bool,
+    /// Explicitly gates outbound `GET <peer>/v1/federation/manifest` during peer registration.
+    #[serde(default)]
+    pub allow_peer_discovery: bool,
     /// When true (default), tags, desired_kind, and session_id are stripped before any outbound peer query.
     #[serde(default = "default_strip_metadata")]
     pub strip_query_metadata: bool,
@@ -292,18 +295,21 @@ impl FederationPolicy {
             allow_peer_recall: false,
             allow_fl_updates: false,
             allow_gossip: false,
+            allow_peer_discovery: false,
             strip_query_metadata: true,
             updated_at: now_unix_secs(),
             updated_by: "default".to_string(),
         }
     }
 
+    /// Explicitly opts into per-query peer recall ONLY (`allow_fl_updates=false`, `allow_gossip=false`).
     pub fn explicit_opt_in() -> Self {
         Self {
             mode: FederationMode::ExplicitOptIn,
             allow_peer_recall: true,
-            allow_fl_updates: true,
+            allow_fl_updates: false,
             allow_gossip: false,
+            allow_peer_discovery: true,
             strip_query_metadata: true,
             updated_at: now_unix_secs(),
             updated_by: "operator".to_string(),
@@ -316,6 +322,7 @@ impl FederationPolicy {
             allow_peer_recall: true,
             allow_fl_updates: true,
             allow_gossip: true,
+            allow_peer_discovery: true,
             strip_query_metadata: true,
             updated_at: now_unix_secs(),
             updated_by: "operator".to_string(),
@@ -340,6 +347,19 @@ impl Default for FederationPolicy {
     }
 }
 
+fn default_outcome() -> String {
+    "sent".to_string()
+}
+
+/// Monotonic lifetime counters across all outbound egress events (never shrinks on ring/table pruning).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EgressLifetimeStats {
+    pub total_events: u64,
+    pub allowed_events: u64,
+    pub blocked_events: u64,
+    pub total_bytes_sent: u64,
+}
+
 /// Operator-visible record of every allowed or blocked outbound payload crossing the node boundary.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EgressAuditEntry {
@@ -354,6 +374,11 @@ pub struct EgressAuditEntry {
     pub payload_preview: String,
     pub metadata_stripped: bool,
     pub allowed: bool,
+    /// Lifecycle outcome: `pending` (pre-send intent) -> `sent` | `blocked` | `http_error` | `network_error`.
+    #[serde(default = "default_outcome")]
+    pub outcome: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }

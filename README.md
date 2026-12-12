@@ -23,24 +23,30 @@ Every time you switch between **Claude Code**, **Cursor**, **Grok**, **Claude De
 **HIVE MIND** runs a fast, private memory node on your own machine (or across your team's sovereign machines) that:
 
 - **Follows you across every AI assistant** via native MCP (`11` tools, `3` resources), REST, CLI, and TypeScript SDK.
-- **Learns from real outcomes** — fixes that worked automatically rise in ranking and memory tier; failed workarounds and superseded decisions drop out of the way.
-- **Stays strictly local-only by default** — zero bytes leave your machine unless you grant explicit federation consent, backed by an operator-visible **Outbound Egress Audit Log** ([PRIVACY.md](./PRIVACY.md)).
-- **Protects your operational history** with **verified online SQLite backups** (Ed25519-signed manifests, SHA-256 checksums, and automatic isolated restore + recall verification).
-- **Scales cleanly from 1,000 to 100,000+ memories** in ~2 ms using a native Rust core with hybrid HNSW + rare-token wakeup, optional peer federation, and strictly defensive prompt-injection protection ([SECURITY.md](./SECURITY.md)).
+- **Learns from real outcomes** — relevance-gated MemRL reinforcement lifts fixes that worked and demotes failed workarounds or superseded decisions without allowing reinforced memories from one topic to hijack unrelated queries.
+- **Stays strictly local-only by default** — zero peer-federation bytes leave `hived` unless you grant explicit granular consent (`peer_recall`, `fl_updates`, `gossip`, `peer_discovery`), enforced with fail-closed durable pre-send SQLite logging and monotonic lifetime counters ([PRIVACY.md](./PRIVACY.md)).
+- **Protects your operational history** with **verified online SQLite backups** — Ed25519-signed zero-plaintext manifests, anchored `--expected-pubkey` identity checks, undeclared-artifact rejection, exclusive restore locking, staged SHA-256 re-verification, and automatic rollback on swap or parity failure.
+- **Scales cleanly to 100,000 persisted memories** — measured end-to-end HTTP `POST /v1/recall` at `p50 = 3.16ms` / `p95 = 3.43ms` (`315 QPS`) on Apple Silicon (`macos/aarch64`, 18 CPUs) with `100%` exact-ID recall@5 and `90%` pure semantic-paraphrase recall@5 (see hardware qualification below).
 
 ---
 
 ## 5-Minute Quick Start
 
-### Option A: One-Command Install (macOS & Linux)
+### Option A: Version-Pinned Fail-Closed Install (macOS & Linux)
 
-Installs `hived` (verified prebuilt release binary when available, or automatic source build), starts a persistent **local-only** node on `http://127.0.0.1:7701`, configures your backup folder, and prints the live dashboard URL:
+Downloads the release-pinned `install.sh` and prebuilt `hived` tarball for `v1.1.1`, verifies SHA-256 against `SHA256SUMS.txt` (hard-failing immediately on mismatch with zero fallback to `main`), verifies `/health` service identity and version, and starts a persistent **local-only** node on `http://127.0.0.1:7701`:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/up2itnow0822/Hive-Mind/main/scripts/install.sh | bash
+curl -fsSL https://github.com/up2itnow0822/Hive-Mind/releases/download/v1.1.1/install.sh -o install.sh
+curl -fsSL https://github.com/up2itnow0822/Hive-Mind/releases/download/v1.1.1/SHA256SUMS.txt -o SHA256SUMS.txt
+# Optional: verify install.sh digest before running (macOS: shasum -a 256 -c; Linux: sha256sum -c)
+grep " install.sh$" SHA256SUMS.txt | (command -v sha256sum >/dev/null && sha256sum -c - || shasum -a 256 -c -)
+bash install.sh --version v1.1.1
 ```
 
-Then open **`http://127.0.0.1:7701/ui`** and click **"60s Interactive Tour"** to see cross-agent recall, outcome learning, local-only privacy enforcement, and verified backup live on your node.
+> **Distribution Integrity Note:** `SHA256SUMS.txt` published alongside GitHub Release artifacts guarantees transport integrity against corruption or partial downloads; independent Sigstore/cosign publisher attestations are planned for a future release.
+
+Then open **`http://127.0.0.1:7701/ui`** and click **"Run Live 4-Step Walkthrough"** to execute an asserted live demonstration (two balanced disposable notes, identical before/after queries, measured egress byte delta, verified Rank #1 learning shift, anchored backup verification, and 1-click cleanup).
 
 ### Option B: Developer Checkout + Interactive 60-Second Tour
 
@@ -53,7 +59,7 @@ cd Hive-Mind
 cargo build --release -p hive-node
 pnpm install --frozen-lockfile && pnpm -r build
 
-# 1. Experience the 60-second interactive walkthrough (no configuration needed)
+# 1. Experience the asserted 60-second interactive walkthrough in an isolated temp workspace
 pnpm hive tour
 
 # 2. Start your persistent local-only node & auto-wire Claude Code / Grok / Cursor / Claude Desktop
@@ -71,31 +77,32 @@ pnpm hive init
 
 ## Verified Operational Workflows
 
-### 1. Explicit Federation Consent & Outbound Egress Audit
+### 1. Granular Federation Consent & Durable Pre-Send Egress Audit
 
-Federation is **disabled (`local_only`) by default**. Nothing crosses your node boundary until you opt in:
+Federation is **disabled (`local_only`) by default**. Peer recall, federated learning updates, background gossip, and remote peer discovery are independently gated; outbound network calls **fail closed** if durable SQLite pre-send audit logging fails:
 
 ```bash
-# Inspect current consent policy (defaults to mode="local_only", strip_query_metadata=true)
+# Inspect current consent policy (defaults to mode="local_only", all 4 outbound gates false, strip_query_metadata=true)
 pnpm hive consent status
 
-# Opt into explicit per-query peer recall (metadata tags & session_id still stripped by default)
+# Opt into peer recall + discovery ONLY (FL updates and gossip remain false unless explicitly flagged)
 pnpm hive consent explicit-opt-in
+# Optional granular flags: pnpm hive consent explicit-opt-in --allow-fl --allow-gossip
 
 # Recall strictly locally (default) vs explicitly including peers
 pnpm hive recall "Postgres connection pool exhaustion fix"
 pnpm hive recall "staging deploy WAL checkpointing" --include-peers
 
-# Inspect every allowed or blocked byte that crossed your node boundary
+# Inspect monotonic lifetime egress totals + recent audited outbound/blocked records
 pnpm hive egress --limit 25
 ```
 
-### 2. Verified Backup & Restore (Local Disk or NAS)
+### 2. Anchored Verified Backup & Rollback-Safe Restore (Local Disk or NAS)
 
-Snapshots use SQLite's native **Online Backup API** (WAL-safe while `hived` is running), sign `manifest.json` with your node's Ed25519 key, compute SHA-256 digests, and immediately verify the backup by booting an isolated temp `HiveNode` and executing a live HNSW recall probe:
+Snapshots use SQLite's native **Online Backup API** (WAL-safe while `hived` is running), write a **zero-plaintext** `manifest.json` signed with your node's Ed25519 key, reject any undeclared snapshot files, verify SHA-256 digests + SQLite `PRAGMA integrity_check` + isolated restore + live HNSW recall probe, and restore under an exclusive target lock with automatic rollback on swap or post-restore parity failure:
 
 ```bash
-# Trigger a verified online backup via the running daemon (writes to ~/.hive-mind/backups)
+# Trigger a verified online backup via the running daemon (anchored to node's own Ed25519 key)
 pnpm hive backup create --include-key
 
 # Or create an offline/WAL-safe backup directly to a mounted NAS volume
@@ -105,52 +112,69 @@ pnpm hive backup create --include-key
   --out /Volumes/NAS/hive-backups \
   --include-key
 
-# Independently verify any snapshot (Ed25519 sig + SHA-256 + SQLite integrity + counts + live recall)
-./target/release/hived backup verify --snapshot /Volumes/NAS/hive-backups/<SNAPSHOT_DIR>
+# Verify any snapshot anchored to your expected Ed25519 public key (hex)
+./target/release/hived backup verify \
+  --snapshot /Volumes/NAS/hive-backups/<SNAPSHOT_DIR> \
+  --expected-pubkey <NODE_ED25519_PUBKEY_HEX>
 
-# Atomically restore (refuses unverified or tampered snapshots)
+# Restore safely with exclusive locking, staged SHA-256 re-check, and automatic rollback on failure
 ./target/release/hived backup restore \
   --snapshot /Volumes/NAS/hive-backups/<SNAPSHOT_DIR> \
-  --db ~/.hive-mind/recovered.db --force
+  --db ~/.hive-mind/recovered.db \
+  --expected-pubkey <NODE_ED25519_PUBKEY_HEX> \
+  --force
 ```
 
 ---
 
-## Independent Benchmarks & Hardware Qualification (`v1.1.0`)
+## Independent Benchmarks & Hardware Qualification (`v1.1.1`)
 
-Reproduce every number locally with `cargo run --release -p hive-bench -- --scale-max 100000 --queries 200` (pass `--json` for machine-readable output or `--scale-max 1000000` for 1M-memory scale testing).
+Full machine-readable evidence for this release is version-pinned in [`benchmarks/evidence-v1.1.1.json`](./benchmarks/evidence-v1.1.1.json) using the SHA-256 verified external corpus [`benchmarks/corpus/blind_v1.1.1.json`](./benchmarks/corpus/blind_v1.1.1.json) (`benchmarks/MANIFEST.sha256`). Reproduce locally—or substitute your own external corpus with `--corpus <path>`:
 
-### 1. Scale & Latency (`24` domains · `200` measured queries/scale after `25` warmup)
+```bash
+cargo build --release -p hive-node -p hive-bench
+./target/release/hive-bench --scale-max 100000 --e2e-n 100000 --queries 200 --hived-bin ./target/release/hived --check-thresholds
+```
 
-| Scale (`N`) | Strategy | Apple Silicon (`macos/aarch64`, 18 CPUs) | Needle Recall@5 | Ingest Rate |
-|---|---|---|---|---|
-| `1,000` | `exact_f32` | `p50 = 1.25ms` · `p95 = 1.36ms` · `p99 = 1.40ms` (`793 QPS`) | **100%** | `8,551/s` |
-| `10,000` | `quantized_int8` | `p50 = 1.94ms` · `p95 = 2.09ms` · `p99 = 2.22ms` (`514 QPS`) | **100%** | `9,009/s` |
-| `50,000` | `hnsw_ann` | `p50 = 1.75ms` · `p95 = 1.91ms` · `p99 = 2.03ms` (`566 QPS`) | **100%** | `9,113/s` |
-| `100,000` | `hnsw_ann` | `p50 = 1.96ms` · `p95 = 2.15ms` · `p99 = 2.22ms` (`505 QPS`) | **100%** | `8,534/s` |
+### 1. Scale, Dual-Probe Accuracy & End-to-End HTTP Latency (`200` measured queries after `25` warmup)
 
-> **Hardware Qualification:** Shared virtualized CI runners (`ubuntu-latest`, 4 vCPUs) typically measure **~3–4× higher latency** than local Apple Silicon hardware (e.g., `~6 ms` p95 at 15k on `ubuntu-latest` vs `~1.7–2.2 ms` locally). Always evaluate `hive-bench` on your target deployment hardware.
+Evaluated on `macos/aarch64` (Apple Silicon, 18 logical CPUs, release profile) against combinatorial realistic distractors (`48` subsystems × `20` ops actions × `16` metric patterns × `12` environments), measuring **both** exact-ID needle Recall@5 (`10` needles) **and** pure semantic-paraphrase Recall@5 (`20` facts with **zero** unique sigils or numeric IDs):
 
-### 2. Untouched 120-Scenario Blind Retrieval Corpus (`+ 500` shared distractors)
+| Workload | Population (`N`) | Strategy | Latency (`macos/aarch64`, 18 CPUs) | Exact-ID R@5 | Pure Semantic Paraphrase R@5 |
+|---|---:|---|---|---:|---:|
+| Internal `local_auction` | `1,000` | `exact_f32` | `p50=1.99ms` · `p95=2.38ms` · `p99=2.51ms` (`500 QPS`) | `100.0%` | `100.0%` |
+| Internal `local_auction` | `10,000` | `quantized_int8` | `p50=3.44ms` · `p95=4.38ms` · `p99=4.98ms` (`286 QPS`) | `100.0%` | `100.0%` |
+| Internal `local_auction` | `50,000` | `hnsw_ann` | `p50=2.55ms` · `p95=3.07ms` · `p99=3.34ms` (`383 QPS`) | `100.0%` | `95.0%` |
+| Internal `local_auction` | `100,000` | `hnsw_ann` | `p50=3.21ms` · `p95=5.43ms` · `p99=5.82ms` (`276 QPS`) | `100.0%` | `90.0%` |
+| **End-to-End HTTP `POST /v1/recall`** | **`100,000`** *(persisted SQLite)* | `hnsw_ann` | **`p50=3.16ms` · `p95=3.43ms` · `p99=3.51ms` (`315 QPS`)** | **`100.0%`** | **`90.0%`** |
 
-Freshly authored in [`crates/hive-bench/src/blind_corpus.rs`](./crates/hive-bench/src/blind_corpus.rs) with **zero scoring-weight tuning against the corpus**, using the zero-dependency 64-dim local embedder head-to-head against a Flat Cosine RAG baseline on the exact same corpus:
+> **Hardware & Boot Qualification:** Cold startup of `hived` loading `100,000` persisted SQLite memories and rebuilding HNSW measured `17.9s` on Apple Silicon (`0 B` outbound egress in `local_only` mode). Shared virtualized CI runners (`ubuntu-latest`, 4 vCPUs) typically observe **~3–4× higher recall latency** than local Apple Silicon. Always benchmark on your target deployment hardware.
 
-| Category (`20` scenarios each) | Flat Cosine R@1 | HIVE MIND R@1 | Flat MRR | HIVE MRR |
-|---|---:|---:|---:|---:|
-| `project_histories` | `60.0%` | `55.0%` | `0.6750` | `0.6625` |
-| `contradictions_and_outdated` | `40.0%` | **`100.0%`** | `0.6083` | **`1.0000`** |
-| `long_documents` | `45.0%` | **`55.0%`** | `0.4725` | **`0.6658`** |
-| `multihop_causal` | `0.0%` | **`25.0%`** | `0.0000` | **`0.4058`** |
-| `failure_learning` | `30.0%` | **`80.0%`** | `0.5167` | **`0.8917`** |
-| `cross_agent_handoff` | `45.0%` | **`50.0%`** | `0.4750` | **`0.6792`** |
-| **OVERALL (`120` blind scenarios)** | **`36.7%`** | **`60.8%`** *(+24.1 pts)* | **`0.4579`** | **`0.7175`** *(+56.7%)* |
+### 2. Frozen Equal-Information Blind Retrieval (`120` scenarios + `360` unique non-repetitive distractors)
 
-- **Overall Recall@5:** Flat Cosine RAG `56.7%` vs. **HIVE MIND `91.7%`** (`+35.0 pts`)
-- **Overall NDCG@5:** Flat Cosine RAG `0.4859` vs. **HIVE MIND `0.7672`** (`+57.9%`)
+Loaded from external SHA-256 verified [`benchmarks/corpus/blind_v1.1.1.json`](./benchmarks/corpus/blind_v1.1.1.json) (`sha256: 9f610b3a5eaba5b8...`), comparing **four strictly equal-information arms** with `1,000`-resample paired 95% bootstrap confidence intervals (zero-dependency 64-dim local embedder, uniform `Deep` SLA):
+
+- **Text-Only Arms (zero tags, zero `desired_kind`):** `Flat Cosine (text-only)` vs. `HIVE MIND (text-only, metadata ablated)`
+- **Structured Arms (identical `query_tags` + `desired_kind`):** `Flat Cosine + Tag/Kind` vs. `HIVE MIND (structured)`
+
+| Category (`20` scenarios each) | Flat Text R@1 | **HIVE Text R@1** | Flat Struct R@1 | **HIVE Struct R@1** | HIVE Struct R@5 |
+|---|---:|---:|---:|---:|---:|
+| `project_histories` | `40.0%` | **`70.0%`** | `90.0%` | `90.0%` | `100.0%` |
+| `contradictions_and_outdated` | `40.0%` | **`100.0%`** | `80.0%` | **`100.0%`** | `100.0%` |
+| `long_documents` | `50.0%` | **`85.0%`** | **`100.0%`** | `95.0%` | `100.0%` |
+| `multihop_causal` *(2-hop disjoint vocab)* | `0.0%` | `0.0%` | `0.0%` | `0.0%` | **`90.0%`** *(vs Flat `5.0%`)* |
+| `failure_learning` | `25.0%` | **`95.0%`** | `65.0%` | **`100.0%`** | `100.0%` |
+| `cross_agent_handoff` | `30.0%` | **`55.0%`** | `95.0%` | `95.0%` | `100.0%` |
+| **OVERALL (`120` blind scenarios)** | **`30.8%`** | **`67.5%`** | **`71.7%`** | **`80.0%`** | **`98.3%`** |
+
+- **Text-Only Equal-Information Lift (`HIVE` vs `Flat`):** Recall@1 `+36.7 pts` (`95% CI [+28.3, +45.0]`), Recall@5 `58.3% → 91.7%`, **MRR@5 `0.4281 → 0.7569`** (`+0.3289`, `95% CI [+0.2664, +0.3900]`).
+- **Structured Equal-Information Lift (`HIVE` vs `Flat + Tag/Kind`):** Recall@1 `+8.3 pts` (`95% CI [+2.5, +15.0]`), Recall@5 `82.5% → 98.3%`, **MRR@5 `0.7708 → 0.8593`** (`+0.0885`, `95% CI [+0.0543, +0.1240]`).
+- **HIVE Metadata Ablation (`Structured - Text-Only`):** `+0.1024` MRR@5 (`95% CI [+0.0644, +0.1443]`).
+- **Published Limitations:** On 2-hop `multihop_causal` queries where the remediation shares zero vocabulary with the symptom, the Symptom ranks #1, Root Cause #2, and Remediation arrives at Rank #3–#5 (`R@1 = 0.0%`, `R@5 = 90.0%` vs Flat `5.0%`). On `long_documents` structured queries, Flat+Tag/Kind edges out HIVE on R@1 (`100.0%` vs `95.0%`, tied at `100.0%` R@5).
 
 ### 3. Controlled Privacy, FL & Immune Audit
 
-- **Cross-Node Privacy Audit (`300` recalls / `2,400` bids):** `0` `LocalOnly` leaks · `0` raw PII/secret leaks · `0` query metadata leaks (`strip_query_metadata=true`) · `4` coarse DP centroids for `50` shareable cells (`max_cos_to_LocalOnly = 0.436`, `mean_DP_L2 = 0.501`). See [PRIVACY.md](./PRIVACY.md) for exact scope and caveats.
+- **Cross-Node Privacy Audit (`300` recalls / `2,400` bids):** `0` `LocalOnly` leaks · `0` raw PII/secret leaks · `0` query metadata leaks (`strip_query_metadata=true`) · `4` coarse DP centroids for `50` shareable cells (`max_cos_to_LocalOnly = 0.435`, `mean_DP_L2 = 0.495`). Empirical controlled-condition audit; see [PRIVACY.md](./PRIVACY.md) for exact scope and third-party audit caveats.
 - **Byzantine FL Poisoning Defense (`Multi-Krum` / `TrimmedMean`):** `3/3` attacker rounds rejected (`100%`).
 - **Digital Immune System:** Canary dry-run `0` benign false positives · `1/1` first-contact peer injection blocked · scrubbed `STIX 2.1` + `OSV 1.6.0` verified.
 
@@ -163,18 +187,18 @@ flowchart LR
   subgraph Clients["AI Agents & Operator Control Plane"]
     MCP["Claude Code · Cursor · Grok · Claude Desktop (MCP stdio)"]
     CLI["Hive CLI & TypeScript SDK"]
-    UI["Control Plane UI & 60s Tour (/ui)"]
+    UI["Control Plane UI & Asserted 60s Tour (/ui)"]
   end
 
   subgraph Node["Sovereign HiveNode (hived — Rust + Tokio + Axum)"]
-    API["REST + WebSocket + Consent Gate + Egress Audit"]
-    CORE["Micro-Actor Engine (MemRL + Hybrid HNSW/Rare-Token + Stigmergy)"]
+    API["REST + WebSocket + Granular Consent Gate + Pre-Send Egress Audit"]
+    CORE["Micro-Actor Engine (Relevance-Gated MemRL + Hybrid HNSW/Rare-Token + Stigmergy)"]
     TIERS["Self-Evolving Tiers + Hard Switch + Nurse-Bee Consolidation"]
     IMMUNE["Guard-Bee Quarantine & Digital Immune Registry"]
-    STORE["SQLite WAL + Online Verified Backups + 0600 Ed25519 Key"]
+    STORE["SQLite WAL + Anchored Rollback-Safe Backups + 0600 Ed25519 Key"]
   end
 
-  subgraph Optional["Optional Opt-In Ecosystem (Off by Default)"]
+  subgraph Optional["Optional Opt-In Ecosystem (All Off by Default)"]
     OLLAMA["Local Ollama SLM (e.g. llama3.2:3b)"]
     FORAGE["Research Forager Swarm (Guard-Bee Gated)"]
     PEERS["Trusted Peer Nodes (Mutual Ed25519 + Replay Nonce + DP Gossip)"]
@@ -188,16 +212,16 @@ flowchart LR
   TIERS -.-> OLLAMA
   FORAGE -.->|"Untrusted Temp/Short"| IMMUNE
   IMMUNE --> CORE
-  API -.->|"Explicit Consent Only (Audited)"| PEERS
+  API -.->|"Fail-Closed Pre-Audited Consent Only"| PEERS
   IMMUNE -.->|"Human-Approved & Scrubbed"| INTEL
 ```
 
 | Core Subsystem | Location | Role |
 |---|---|---|
-| **Virtual Micro-Actor Memories** | `crates/hive-core/src/engram.rs` | 12-feature utility policy `(theta_fed + delta_i) · x`, MemRL Q-values, relevance-gated spreading activation with ACT-R fan-in damping |
-| **Hybrid HNSW + Rare-Token Index** | `crates/hive-core/src/hnsw.rs` | Incremental Rust `int8` HNSW ANN (Malkov & Yashunin Alg. 4) paired with a bounded O(1) discriminative token index for 100% exact-ID wakeup at 100k+ scale |
+| **Virtual Micro-Actor Memories** | `crates/hive-core/src/engram.rs` | Relevance-gated 12-feature utility policy `(theta_fed + delta_i) · x`, MemRL Q-values, spreading activation with ACT-R fan-in damping |
+| **Hybrid HNSW + Rare-Token Index** | `crates/hive-core/src/hnsw.rs` | Incremental Rust `int8` HNSW ANN (Malkov & Yashunin Alg. 4) paired with a bounded O(1) discriminative token index |
 | **Self-Evolving Tiers & Consolidation** | `crates/hive-core/src/tiers.rs`, `consolidator.rs` | Autonomous hysteresis evolution (`Temp` ↔ `Short` ↔ `Medium` ↔ `Long` ↔ `Archived` with autophagy) + 1-click `HardSwitch(Perm \| Temp)` + optional local Ollama Nurse-Bee distillation |
-| **Consent, Egress Audit & Backups** | `crates/hive-core/src/backup.rs`, `store.rs`, `api.rs` | Persistent `FederationPolicy`, `egress_audit` SQLite log, and SQLite Online Backup API + Ed25519 manifest + isolated restore-and-recall verification |
+| **Consent, Egress Audit & Backups** | `crates/hive-core/src/backup.rs`, `store.rs`, `api.rs` | Granular `FederationPolicy`, fail-closed pre-send `egress_audit` + monotonic `egress_lifetime_stats`, and anchored rollback-safe SQLite Online Backups |
 | **Strictly Defensive Immune System** | `crates/hive-core/src/security.rs`, `vaccine.rs`, `taxii.rs` | Mutual Ed25519 HTTP auth + replay nonces, Guard-Bee prompt-injection quarantine, Web-of-Trust peer co-signing, signed revocation, STIX 2.1 / OSV / TAXII / MISP |
 | **Forager Swarm, SDK, MCP & CLI** | `packages/hive-{sdk,forager,mcp,cli}` | Zod-validated TS SDK, SSRF-hardened concurrent web foragers, native stdio MCP server, and `hive init / tour / consent / egress / backup` CLI |
 
@@ -252,9 +276,10 @@ Launches `hive-alpha` (`:7711`), `hive-beta` (`:7712`), and `hive-gamma` (`:7713
 
 ## Documentation & Community
 
-- [PRIVACY.md](./PRIVACY.md) — Explicit federation consent, egress matrix, and formal privacy boundaries
+- [PRIVACY.md](./PRIVACY.md) — Granular federation consent, fail-closed egress audit matrix, and formal privacy boundaries
 - [SECURITY.md](./SECURITY.md) — Strictly defensive security model and vulnerability disclosure
-- [CHANGELOG.md](./CHANGELOG.md) — Release history (`v1.0.0` → `v1.1.0`)
+- [CHANGELOG.md](./CHANGELOG.md) — Release history (`v1.0.0` → `v1.1.1`)
+- [benchmarks/evidence-v1.1.1.json](./benchmarks/evidence-v1.1.1.json) — Version-pinned benchmark & threshold verification bundle
 - [CONTRIBUTING.md](./CONTRIBUTING.md) — Development setup, testing requirements, and PR guidelines
 - [CODE_OF_CONDUCT.md](./CODE_OF_CONDUCT.md) — Community standards
 - [AGENTS.md](./AGENTS.md) — Engineering contract for AI coding agents & contributors

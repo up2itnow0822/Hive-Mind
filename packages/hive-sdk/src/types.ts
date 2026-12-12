@@ -95,11 +95,20 @@ export const FederationPolicySchema = z.object({
   allow_peer_recall: z.boolean(),
   allow_fl_updates: z.boolean(),
   allow_gossip: z.boolean(),
+  allow_peer_discovery: z.boolean().default(false),
   strip_query_metadata: z.boolean().default(true),
   updated_at: z.number(),
   updated_by: z.string(),
 });
 export type FederationPolicy = z.infer<typeof FederationPolicySchema>;
+
+export const EgressLifetimeStatsSchema = z.object({
+  total_events: z.number(),
+  allowed_events: z.number(),
+  blocked_events: z.number(),
+  total_bytes_sent: z.number(),
+});
+export type EgressLifetimeStats = z.infer<typeof EgressLifetimeStatsSchema>;
 
 export const EgressAuditEntrySchema = z.object({
   id: z.string(),
@@ -113,6 +122,8 @@ export const EgressAuditEntrySchema = z.object({
   payload_preview: z.string(),
   metadata_stripped: z.boolean(),
   allowed: z.boolean(),
+  outcome: z.string().default("sent"),
+  http_status: z.number().nullable().optional(),
   reason: z.string().nullable().optional(),
 });
 export type EgressAuditEntry = z.infer<typeof EgressAuditEntrySchema>;
@@ -120,8 +131,12 @@ export type EgressAuditEntry = z.infer<typeof EgressAuditEntrySchema>;
 export const EgressAuditReportSchema = z.object({
   federation_policy: FederationPolicySchema,
   count: z.number(),
+  window_count: z.number().optional(),
+  window_limit: z.number().optional(),
+  truncated: z.boolean().optional(),
   blocked_count: z.number(),
   total_bytes_sent: z.number(),
+  lifetime: EgressLifetimeStatsSchema.optional(),
   entries: z.array(EgressAuditEntrySchema),
 });
 export type EgressAuditReport = z.infer<typeof EgressAuditReportSchema>;
@@ -230,7 +245,10 @@ export const BackupVerificationReportSchema = z.object({
   snapshot_dir: z.string(),
   backup_id: z.string(),
   node_id: z.string(),
+  signer_pubkey_hex: z.string().optional(),
+  signer_identity_anchored: z.boolean().optional(),
   signature_valid: z.boolean(),
+  undeclared_artifacts_clean: z.boolean().optional(),
   db_sha256_valid: z.boolean(),
   key_sha256_valid: z.boolean(),
   sqlite_integrity_ok: z.boolean(),
@@ -240,6 +258,7 @@ export const BackupVerificationReportSchema = z.object({
   active_engram_count: z.number(),
   fl_round: z.number(),
   checks: z.array(z.string()),
+  warnings: z.array(z.string()).optional(),
   errors: z.array(z.string()),
 });
 export type BackupVerificationReport = z.infer<typeof BackupVerificationReportSchema>;

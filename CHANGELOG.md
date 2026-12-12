@@ -4,6 +4,32 @@ All notable changes to **HIVE MIND** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.1] - 2026-12-12 — Trust & Verification
+
+Closes every Checkpoint #1 P0 verification gap across backup integrity, granular consent & fail-closed egress accounting, deterministic installation, non-false-positive demonstrations, and equal-information retrieval benchmarking.
+
+### Fixed & Hardened
+- **Anchored Backup Identity, Undeclared-Artifact Rejection & Rollback-Safe Restore (`P0.4`):**
+  - Removed plaintext memory query excerpts from new backup `manifest.json` probes (storing only `(expected_engram_id, content_sha256)`).
+  - Added `verify_backup_anchored` and `restore_backup_anchored` (`--expected-pubkey <HEX>` in `hived backup verify|restore`; automatic own-key anchoring in `POST /v1/admin/backup/verify`).
+  - Rejected any undeclared files inside snapshot directories (including injected `identity.ed25519.key` when `includes_identity_key=false`) and verified bundled private keys derive `manifest.public_key_hex`.
+  - Added exclusive `.restore.lock` locking, equal `--force` protection for existing identity keys, staged SHA-256 re-verification before swap, and automatic rollback to pre-restore DB/WAL/SHM/key state if swap or post-restore parity fails (covered by crash/swap-failure rollback unit tests).
+- **Granular Consent Separation & Fail-Closed Pre-Send Egress Audit (`P0.3`):**
+  - Separated `allow_peer_recall`, `allow_fl_updates`, `allow_gossip`, and `allow_peer_discovery` cleanly (`explicit_opt_in` enables peer recall + discovery ONLY and keeps `allow_fl_updates=false` and `allow_gossip=false`).
+  - Made `record_egress` return `HiveResult<String>` and moved audit recording strictly **before** outbound HTTP dispatch across peer recall, peer discovery (`POST /v1/federation/peers`), FL rounds, gossip manifest/status/antibody/revocation sync, vaccine attestation, revocation broadcast, TAXII 2.1, and MISP push — failing closed if SQLite audit persistence fails, then recording delivery `outcome` (`sent` / `http_error` / `network_error`) and `http_status`.
+  - Added monotonic `egress_lifetime_stats` SQLite table returned alongside bounded window metadata (`window_count`, `window_limit`, `truncated`) in `GET /v1/audit/egress`, SDK, CLI, MCP, and `/ui`.
+  - Derived `fields_sent` directly from serialized outbound wire JSON so `query_id`, `caller_zone`, `tags(empty)`, `session_id(redacted)`, and `desired_kind(null)` are reported accurately.
+- **Zero-False-Positive UI & CLI First-Run Demonstrations (`P0.5`):**
+  - Rewrote `/ui` **"Run Live 4-Step Walkthrough"** to store two balanced disposable notes (`short`/`procedural`/`importance=5`/`local_only`), run identical before/after queries, assert real HTTP responses, measure live lifetime egress byte delta, assert Rank #1 + Q-value flip (`0.60 → 0.81` vs `0.60 → 0.28`), surface honest `⚠ SKIPPED` / `✗ FAILED` backup states (never false green), and provide a 1-click **"Archive Tour Notes"** cleanup button.
+  - Upgraded `pnpm hive tour` with equal-metadata balanced candidates, identical before/after queries with hard `throw` assertions, blocked discovery/recall verification (`0 B`) before consent, and anchored backup verification.
+- **Fail-Closed Version-Pinned Installer (`P0.1`):**
+  - Hardened `scripts/install.sh` to abort immediately on SHA-256 mismatch, missing checksum, extraction failure, or install failure (zero fallback to mutable `main`), check out only exact pinned Git release tags (`refs/tags/<tag>`) when `--from-source` or `--allow-source-fallback` is explicitly requested, and verify `GET /health` returns both `service == "hived"` and matching `version`.
+  - Updated `.github/workflows/release.yml` to publish `install.sh` directly as a versioned GitHub Release asset included in `SHA256SUMS.txt`.
+- **Relevance-Gated Micro-Actor Scoring & Frozen Equal-Information Benchmark (`P0.2`):**
+  - Externalized frozen SHA-256 verified blind corpus (`benchmarks/corpus/blind_v1.1.1.json` + `benchmarks/MANIFEST.sha256`) with 360 genuinely unique non-repetitive distractors and 4 strictly matched arms (`flat_text_only`, `hive_text_only`, `flat_structured`, `hive_structured`) with 1,000-resample paired 95% bootstrap CIs and enforceable `--check-thresholds` gates.
+  - Diagnosed and fixed query-independent prior dominance in `EngramActor::compute_bid` and Stage-1 wakeup (which previously allowed heavily reinforced memories from unrelated topics to outrank fresh relevant queries), lifting equal-information text-only Recall@1 from `30.8%` (Flat) to **`67.5%`** (HIVE, `+0.3289` MRR@5, `95% CI [+0.2664, +0.3900]`), structured Recall@1 from `71.7%` (Flat+Tag/Kind) to **`80.0%`** (HIVE, `98.3%` R@5, `+0.0885` MRR@5, `95% CI [+0.0543, +0.1240]`), and 100k pure semantic-paraphrase Recall@5 from `80.0%` to **`90.0%`**.
+  - Added dual 100k scale probes (exact-ID needles `100%` + zero-sigil pure semantic paraphrases `90%`) and live **End-to-End Client-to-Daemon HTTP `POST /v1/recall`** benchmarking on 100,000 persisted SQLite memories (`p50=3.16ms`, `p95=3.43ms`, `315 QPS`, `0 B` egress on Apple Silicon), archived in `benchmarks/evidence-v1.1.1.json`.
+
 ## [1.1.0] - 2026-12-12
 
 ### Added

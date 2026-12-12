@@ -95,10 +95,28 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          git init --object-format=sha256 repo-src
+          git -C repo-src remote add origin "https://github.com/${{ github.repository }}.git"
+          AUTH_B64=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')
+          git -C repo-src -c "http.https://github.com/.extraHeader=AUTHORIZATION: basic ${AUTH_B64}" \
+            fetch --no-tags --depth=1 origin "refs/tags/${TAG}"
+          git -C repo-src checkout --detach FETCH_HEAD
+          cp repo-src/scripts/install.sh all-dist/install.sh
+          if [ -f "repo-src/benchmarks/evidence-${TAG}.json" ]; then
+            cp "repo-src/benchmarks/evidence-${TAG}.json" "all-dist/evidence-${TAG}.json"
+          fi
           cd all-dist
+          sha256sum install.sh > install.sh.sha256
+          if [ -f "evidence-${TAG}.json" ]; then
+            sha256sum "evidence-${TAG}.json" > "evidence-${TAG}.json.sha256"
+          fi
           cat *.sha256 | sort > SHA256SUMS.txt
           cat SHA256SUMS.txt
           if ! gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
             gh release create "$TAG" --repo "${{ github.repository }}" --title "HIVE MIND ${TAG}" --generate-notes
           fi
-          gh release upload "$TAG" --repo "${{ github.repository }}" --clobber *.tar.gz SHA256SUMS.txt
+          UPLOAD_FILES=(*.tar.gz install.sh SHA256SUMS.txt)
+          if [ -f "evidence-${TAG}.json" ]; then
+            UPLOAD_FILES+=("evidence-${TAG}.json")
+          fi
+          gh release upload "$TAG" --repo "${{ github.repository }}" --clobber "${UPLOAD_FILES[@]}"

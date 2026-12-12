@@ -6,8 +6,8 @@ mod ui;
 
 use clap::{Parser, Subcommand};
 use hive_core::{
-    create_verified_backup_from_path, restore_backup, verify_backup, FederationMode,
-    FederationPolicy, HiveNode, ProvenanceSigner,
+    create_verified_backup_from_path, restore_backup_anchored, verify_backup_anchored,
+    FederationMode, FederationPolicy, HiveNode, ProvenanceSigner,
 };
 use tracing_subscriber::EnvFilter;
 
@@ -45,13 +45,16 @@ enum BackupCommand {
         #[arg(long, default_value_t = false)]
         include_key: bool,
     },
-    /// Verify Ed25519 signature, SHA-256 digests, SQLite integrity, counts, and live recall in isolation
+    /// Verify Ed25519 signature, SHA-256 digests, undeclared artifacts, SQLite integrity, counts, and live recall
     Verify {
         /// Path to the snapshot directory containing manifest.json and state.db
         #[arg(long)]
         snapshot: String,
+        /// Expected Ed25519 signer public key hex to cryptographically anchor backup authenticity
+        #[arg(long)]
+        expected_pubkey: Option<String>,
     },
-    /// Verify and atomically restore a snapshot to a target SQLite database path
+    /// Verify and rollback-safely restore a snapshot to a target SQLite database path
     Restore {
         /// Path to the verified snapshot directory
         #[arg(long)]
@@ -62,7 +65,10 @@ enum BackupCommand {
         /// Optional target Ed25519 keyfile path (defaults to <db>.ed25519.key when bundled)
         #[arg(long)]
         key_file: Option<String>,
-        /// Overwrite an existing target database file
+        /// Expected Ed25519 signer public key hex to anchor authenticity before restoring
+        #[arg(long)]
+        expected_pubkey: Option<String>,
+        /// Overwrite an existing target database or identity key file
         #[arg(long, default_value_t = false)]
         force: bool,
     },
@@ -180,8 +186,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     std::process::exit(2);
                 }
             }
-            BackupCommand::Verify { snapshot } => {
-                let rep = verify_backup(&snapshot)?;
+            BackupCommand::Verify {
+                snapshot,
+                expected_pubkey,
+            } => {
+                let rep = verify_backup_anchored(&snapshot, expected_pubkey.as_deref())?;
                 println!("{}", serde_json::to_string_pretty(&rep)?);
                 if !rep.passed {
                     std::process::exit(2);
@@ -191,12 +200,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 snapshot,
                 db,
                 key_file,
+                expected_pubkey,
                 force,
             } => {
-                let rep = restore_backup(
+                let rep = restore_backup_anchored(
                     &snapshot,
                     &db,
                     key_file.as_deref().map(std::path::Path::new),
+                    expected_pubkey.as_deref(),
                     force,
                 )?;
                 println!("{}", serde_json::to_string_pretty(&rep)?);

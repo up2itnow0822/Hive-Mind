@@ -27,6 +27,7 @@ const VALUE_FLAGS = new Set([
   "--port",
   "--data-dir",
   "--snapshot",
+  "--expected-pubkey",
 ]);
 const BOOL_FLAGS = new Set([
   "--quarantine",
@@ -43,6 +44,9 @@ const BOOL_FLAGS = new Set([
   "--no-start",
   "--strip-metadata",
   "--forward-metadata",
+  "--allow-fl",
+  "--allow-gossip",
+  "--no-discovery",
 ]);
 const VALID_TIERS = new Set(["archived", "temp", "short", "medium", "long", "perm"]);
 
@@ -157,9 +161,6 @@ async function runDemo(): Promise<void> {
       importance: 8,
     });
 
-    await alpha.registerPeer(beta.baseUrl);
-    await beta.registerPeer(alpha.baseUrl);
-
     // 1. Run 30-forager swarm on MockWebNetwork -> Guard-Bee quarantine gate on Alpha
     const mockWeb = new MockWebNetwork();
     const coordinator = new ForagerCoordinator({
@@ -178,21 +179,34 @@ async function runDemo(): Promise<void> {
       `[Guard-Bee Gate] submitted=${forage.admissionReport?.submitted} admitted=${forage.admissionReport?.admitted} blocked_injections=${forage.admissionReport?.quarantined_injections} deduplicated=${forage.admissionReport?.deduplicated}`
     );
 
-    // 2. Verify local-only consent blocks outbound recall until explicitly granted
+    // 2. Verify local-only consent blocks outbound recall & peer discovery until explicitly granted
     const blocked = await alpha.recall({
       queryText: "federated agent memory DP centroids",
       tags: ["federated", "memory"],
       includePeers: true,
     });
+    const egressBeforeConsent = await alpha.getEgressAudit(10);
+    if (blocked.peers_queried !== 0 || egressBeforeConsent.total_bytes_sent !== 0) {
+      throw new Error("local_only consent violated before opt-in!");
+    }
     console.log(
-      `[Federation Consent] default=local_only peers_queried=${blocked.peers_queried} blocked=${Boolean(blocked.federation_blocked_reason)}`
+      `[Federation Consent] default=local_only peers_queried=${blocked.peers_queried} blocked=${Boolean(blocked.federation_blocked_reason)} lifetime_bytes=${egressBeforeConsent.total_bytes_sent}`
     );
 
     await alpha.setFederationConsent({
       mode: "explicit_opt_in",
+      allow_fl_updates: true,
       strip_query_metadata: true,
       updated_by: "hive-demo",
     });
+    await beta.setFederationConsent({
+      mode: "explicit_opt_in",
+      allow_fl_updates: true,
+      strip_query_metadata: true,
+      updated_by: "hive-demo",
+    });
+    await alpha.registerPeer(beta.baseUrl);
+    await beta.registerPeer(alpha.baseUrl);
 
     const coalition = await alpha.recall({
       queryText: "federated agent memory DP centroids",
@@ -224,7 +238,8 @@ async function runDemo(): Promise<void> {
       `[FL Round #${fl.round}] participants=${fl.participants} rejected_outliers=${fl.rejected_outliers.length}`
     );
 
-    // 5. Collective Defense Vaccine + STIX 2.1 / OSV export
+    // 5. Collective Defense Vaccine + STIX 2.1 / OSV export (explicitly enable immune gossip for peer co-signing)
+    await alpha.setFederationConsent({ allow_gossip: true, updated_by: "hive-demo-immune" });
     const vac = await alpha.createVaccine({
       title: "Indirect Prompt-Injection Trap: Sleeper Forward",
       summary: "Blocks foraged webpage prompt-injection attempts redirecting private agent memory",
@@ -252,10 +267,13 @@ async function runDemo(): Promise<void> {
       `[Digital Immune] vaccine_dry_run=${vac.dry_run.passed} stix=${String(stix.spec_version)} osv=${String(osv.schema_version)}`
     );
 
-    // 6. Verified Online SQLite Backup + Isolated Restore Probe
+    // 6. Verified Online SQLite Backup + Anchored Isolated Restore Probe
     const backup = await alpha.createBackup(true);
+    if (!backup.verification.passed || !backup.verification.signer_identity_anchored || !backup.verification.undeclared_artifacts_clean) {
+      throw new Error(`Demo backup verification failed: ${backup.verification.errors.join("; ")}`);
+    }
     console.log(
-      `[Verified Backup] snapshot=${backup.snapshot_name} passed=${backup.verification.passed} ed25519=${backup.verification.signature_valid} sha256=${backup.verification.db_sha256_valid} recall_probe=${backup.verification.recall_probe_ok}`
+      `[Verified Backup] snapshot=${backup.snapshot_name} passed=${backup.verification.passed} anchored=${backup.verification.signer_identity_anchored} ed25519=${backup.verification.signature_valid} sha256=${backup.verification.db_sha256_valid} recall_probe=${backup.verification.recall_probe_ok}`
     );
 
     const status = await alpha.status();
@@ -319,44 +337,54 @@ async function runInteractiveTour(autoAdvance: boolean): Promise<void> {
     const beta = new HiveClient("http://127.0.0.1:17812");
     await Promise.all([waitForHealth(alpha), waitForHealth(beta)]);
 
-    // Act 1: Agent A stores organizational knowledge
-    await pause("Act 1/5: Store a production fix and a misleading outdated note (Agent A: Claude Code)");
+    // Act 1: Agent A stores TWO perfectly balanced memories (identical tier, kind, importance & privacy)
+    const evalQuery = "How did we fix Postgres connection pool exhaustion?";
+    await pause("Act 1/5: Store two balanced memories (equal tier=short, kind=procedural, importance=5, local_only)");
     const bad = await alpha.ingest({
-      content: "Postgres connection pool exhaustion workaround: restart API containers every hour.",
-      kind: "episodic",
+      content: "Postgres connection pool exhaustion fix workaround: restart API containers every hour.",
+      kind: "procedural",
       tier: "short",
       privacy_tier: "local_only",
       tags: ["postgres", "outage"],
-      importance: 4,
+      importance: 5,
     });
     const good = await alpha.ingest({
       content:
-        "Postgres connection pool exhaustion permanent fix: switch PgBouncer to transaction pooling and set max_client_conn=400.",
+        "Postgres connection pool exhaustion fix: enable PgBouncer transaction pooling with max_client_conn=400.",
       kind: "procedural",
-      tier: "medium",
+      tier: "short",
       privacy_tier: "local_only",
       tags: ["postgres", "outage"],
-      importance: 8,
+      importance: 5,
     });
-    console.log(`  Stored failed workaround  : ${bad.id.slice(0, 8)} (tier=${bad.tier}, privacy=${bad.privacy_tier})`);
-    console.log(`  Stored verified fix       : ${good.id.slice(0, 8)} (tier=${good.tier}, privacy=${good.privacy_tier})`);
+    console.log(`  Stored bad workaround     : ${bad.id.slice(0, 8)} (tier=${bad.tier}, Q=${bad.q_value.toFixed(2)}, privacy=${bad.privacy_tier})`);
+    console.log(`  Stored proven fix         : ${good.id.slice(0, 8)} (tier=${good.tier}, Q=${good.q_value.toFixed(2)}, privacy=${good.privacy_tier})`);
 
-    // Act 2: Agent B switches tools and recalls immediately
-    await pause("Act 2/5: Switch to Agent B (Cursor / Grok) and recall without re-explaining context");
+    // Act 2: Agent B switches tools and recalls immediately (assert both IDs & 0 measured egress)
+    await pause("Act 2/5: Switch to Agent B (Cursor / Grok) and run baseline query (0 bytes outbound)");
     const r1 = await alpha.recall({
-      queryText: "How did we fix Postgres connection pool exhaustion?",
+      queryText: evalQuery,
       sessionId: "cursor-session-2",
       tags: ["postgres"],
     });
+    const beforeGood = r1.winners.find((w) => w.engram_id === good.id);
+    const beforeBad = r1.winners.find((w) => w.engram_id === bad.id);
+    const egressPre = await alpha.getEgressAudit(10);
+    if (!beforeGood || !beforeBad) {
+      throw new Error("Act 2 assertion failed: baseline recall did not retrieve both seeded memories");
+    }
+    if (r1.peers_queried !== 0 || egressPre.total_bytes_sent !== 0) {
+      throw new Error(`Act 2 assertion failed: expected 0 outbound bytes, got ${egressPre.total_bytes_sent}`);
+    }
     console.log(
-      `  Recalled ${r1.winners.length} memories in ${r1.latency_ms.toFixed(2)}ms (peers_queried=${r1.peers_queried}, local-only!):`
+      `  Recalled ${r1.winners.length} memories in ${r1.latency_ms.toFixed(2)}ms (peers_queried=0, measured lifetime egress=${egressPre.total_bytes_sent}B):`
     );
     for (const [i, w] of r1.winners.slice(0, 2).entries()) {
       console.log(`    #${i + 1} [bid=${w.bid_score.toFixed(3)} Q=${w.q_value.toFixed(2)} tier=${w.tier}] ${w.content}`);
     }
 
-    // Act 3: Learning from experience (MemRL)
-    await pause("Act 3/5: Record outcome feedback (+1.0 for working fix, -1.0 for bad workaround)");
+    // Act 3: Learning from experience (MemRL) — re-run IDENTICAL query & assert Rank #1 + Q separation!
+    await pause("Act 3/5: Record outcome feedback (+1.0 for working fix, -1.0 for bad workaround) & re-run identical query");
     for (let s = 1; s <= 3; s++) {
       await alpha.feedback({
         query_id: r1.query_id,
@@ -374,18 +402,28 @@ async function runInteractiveTour(autoAdvance: boolean): Promise<void> {
       });
     }
     const r2 = await alpha.recall({
-      queryText: "Postgres connection pool exhaustion fix",
+      queryText: evalQuery,
       sessionId: "grok-session-3",
       tags: ["postgres"],
     });
     const top = r2.winners[0];
+    const afterGood = r2.winners.find((w) => w.engram_id === good.id);
+    const afterBad = r2.winners.find((w) => w.engram_id === bad.id);
+    if (!top || top.engram_id !== good.id || !afterGood || afterGood.q_value <= beforeGood.q_value) {
+      throw new Error("Act 3 assertion failed: proven fix did not rank #1 with higher Q after positive feedback");
+    }
+    if (afterBad && afterBad.q_value >= beforeBad.q_value) {
+      throw new Error("Act 3 assertion failed: bad workaround Q did not decrease after negative feedback");
+    }
     console.log(
-      `  Rank #1 after learning: [bid=${top.bid_score.toFixed(3)} Q=${top.q_value.toFixed(2)} tier=${top.tier}]`
+      `  ASSERTED Rank #1 after identical query: [bid=${top.bid_score.toFixed(3)} Q ${beforeGood.q_value.toFixed(2)}->${afterGood.q_value.toFixed(2)} tier=${top.tier}]`
     );
-    console.log(`    "${top.content}"`);
+    console.log(
+      `  Demoted bad workaround               : [Q ${beforeBad.q_value.toFixed(2)}->${afterBad ? afterBad.q_value.toFixed(2) : "dropped"}]`
+    );
 
-    // Act 4: Explicit Federation Consent + Outbound Egress Audit
-    await pause("Act 4/5: Prove local-only default (0 bytes outbound), then explicitly opt into peer recall");
+    // Act 4: Explicit Federation Consent + Outbound Egress Audit (prove BOTH discovery & recall blocked BEFORE opt-in!)
+    await pause("Act 4/5: Prove local-only blocks discovery & recall (0B outbound), then opt into explicit_opt_in");
     await beta.ingest({
       content: "Confidential AWS token sk-teammate-secret-999999 for staging deploy",
       kind: "fact",
@@ -402,21 +440,34 @@ async function runInteractiveTour(autoAdvance: boolean): Promise<void> {
       tags: ["deploy"],
       importance: 8,
     });
-    await alpha.registerPeer(beta.baseUrl);
 
+    let discoveryBlocked = false;
+    try {
+      await alpha.registerPeer(beta.baseUrl);
+    } catch {
+      discoveryBlocked = true;
+    }
     const blocked = await alpha.recall({
       queryText: "staging deploy WAL checkpointing",
       includePeers: true,
     });
+    const egressStillZero = await alpha.getEgressAudit(10);
+    if (!discoveryBlocked || blocked.peers_queried !== 0 || egressStillZero.total_bytes_sent !== 0) {
+      throw new Error("Act 4 assertion failed: local_only mode allowed outbound peer traffic before consent!");
+    }
     console.log(
-      `  Before consent : peers_queried=${blocked.peers_queried} | reason="${blocked.federation_blocked_reason}"`
+      `  Before consent : discovery_blocked=${discoveryBlocked} | peers_queried=0 | lifetime_bytes=${egressStillZero.total_bytes_sent}B`
     );
 
-    await alpha.setFederationConsent({
+    const granted = await alpha.setFederationConsent({
       mode: "explicit_opt_in",
       strip_query_metadata: true,
       updated_by: "interactive-tour",
     });
+    if (granted.allow_fl_updates || granted.allow_gossip) {
+      throw new Error("Act 4 assertion failed: explicit_opt_in must NOT enable FL or gossip!");
+    }
+    await alpha.registerPeer(beta.baseUrl);
     const fed = await alpha.recall({
       queryText: "staging deploy WAL checkpointing",
       tags: ["deploy"],
@@ -424,17 +475,32 @@ async function runInteractiveTour(autoAdvance: boolean): Promise<void> {
     });
     const egress = await alpha.getEgressAudit(5);
     const peerHit = fed.winners.find((w) => w.origin_node === "teammate-b");
-    console.log(`  After opt-in   : peers_queried=${fed.peers_queried} | teammate insight="${peerHit?.content ?? "none"}"`);
-    console.log(`  LocalOnly secret leaked? ${fed.winners.some((w) => w.content.includes("sk-teammate")) ? "YES" : "NO (0 leaks)"}`);
+    const leaked = fed.winners.some((w) => w.content.includes("sk-teammate"));
+    if (fed.peers_queried !== 1 || !peerHit || leaked || egress.total_bytes_sent <= 0) {
+      throw new Error("Act 4 assertion failed: opt-in federated recall or egress audit verification failed");
+    }
+    console.log(`  After opt-in   : peers_queried=${fed.peers_queried} (allow_fl=${granted.allow_fl_updates}, allow_gossip=${granted.allow_gossip})`);
+    console.log(`  Teammate hit   : "${peerHit.content}"`);
+    console.log(`  LocalOnly leak : NO (0 leaks)`);
     console.log(
-      `  Egress Audit   : bytes_sent=${egress.total_bytes_sent} | metadata_stripped=${egress.entries[0]?.metadata_stripped} | fields_sent=${JSON.stringify(egress.entries[0]?.fields_sent)}`
+      `  Egress Audit   : lifetime_bytes=${egress.total_bytes_sent}B | outcome=${egress.entries[0]?.outcome} | fields_sent=${JSON.stringify(egress.entries[0]?.fields_sent)}`
     );
 
-    // Act 5: Verified Backup & Isolated Restore Proof
-    await pause("Act 5/5: Create a signed online SQLite backup & run isolated restore + recall verification");
+    // Act 5: Anchored Verified Backup & Isolated Restore Proof
+    await pause("Act 5/5: Create an anchored signed online SQLite backup & verify isolated restore + recall");
     const bkp = await alpha.createBackup(true);
+    if (
+      !bkp.verification.passed ||
+      !bkp.verification.signer_identity_anchored ||
+      !bkp.verification.undeclared_artifacts_clean ||
+      !bkp.verification.recall_probe_ok
+    ) {
+      throw new Error(`Act 5 assertion failed: ${bkp.verification.errors.join("; ")}`);
+    }
     console.log(`  Snapshot       : ${bkp.snapshot_name}`);
-    console.log(`  Verification   : passed=${bkp.verification.passed}`);
+    console.log(
+      `  Verification   : passed=${bkp.verification.passed} | anchored=${bkp.verification.signer_identity_anchored} | zero_undeclared=${bkp.verification.undeclared_artifacts_clean}`
+    );
     for (const check of bkp.verification.checks) {
       console.log(`    ✓ ${check}`);
     }
@@ -565,17 +631,15 @@ async function main(): Promise<void> {
         );
       }
       const strip = parsed.bools.has("--forward-metadata") ? false : true;
-      console.log(
-        JSON.stringify(
-          await client.setFederationConsent({
-            mode,
-            strip_query_metadata: strip,
-            updated_by: "hive-cli",
-          }),
-          null,
-          2
-        )
-      );
+      const body: Record<string, unknown> = {
+        mode,
+        strip_query_metadata: strip,
+        updated_by: "hive-cli",
+      };
+      if (parsed.bools.has("--allow-fl")) body.allow_fl_updates = true;
+      if (parsed.bools.has("--allow-gossip")) body.allow_gossip = true;
+      if (parsed.bools.has("--no-discovery")) body.allow_peer_discovery = false;
+      console.log(JSON.stringify(await client.setFederationConsent(body as never), null, 2));
       break;
     }
     case "egress": {
@@ -623,17 +687,18 @@ async function main(): Promise<void> {
       }
       if (sub === "verify") {
         const target = parsed.flags.get("--snapshot") ?? parsed.positional[1];
+        const expectedPk = parsed.flags.get("--expected-pubkey");
         if (!target) {
-          throw new Error("Usage: hive backup verify <snapshot_dir_or_name> [--url URL]");
+          throw new Error("Usage: hive backup verify <snapshot_dir_or_name> [--expected-pubkey HEX] [--url URL]");
         }
         if (fs.existsSync(target)) {
           const hivedBin = findHivedBinary();
-          const r = spawnSync(hivedBin, ["backup", "verify", "--snapshot", target], {
-            stdio: "inherit",
-          });
+          const vArgs = ["backup", "verify", "--snapshot", target];
+          if (expectedPk) vArgs.push("--expected-pubkey", expectedPk);
+          const r = spawnSync(hivedBin, vArgs, { stdio: "inherit" });
           process.exit(r.status ?? 1);
         }
-        console.log(JSON.stringify(await client.verifyBackup(target), null, 2));
+        console.log(JSON.stringify(await client.verifyBackup(target, expectedPk), null, 2));
         break;
       }
       if (sub === "restore") {
@@ -641,12 +706,15 @@ async function main(): Promise<void> {
         const targetDb = parsed.flags.get("--db");
         if (!snap || !targetDb) {
           throw new Error(
-            "Usage: hive backup restore <snapshot_dir> --db <TARGET_DB> [--key-file PATH] [--force]"
+            "Usage: hive backup restore <snapshot_dir> --db <TARGET_DB> [--expected-pubkey HEX] [--key-file PATH] [--force]"
           );
         }
         const hivedBin = findHivedBinary();
         const rArgs = ["backup", "restore", "--snapshot", snap, "--db", targetDb];
         if (parsed.flags.get("--key-file")) rArgs.push("--key-file", parsed.flags.get("--key-file")!);
+        if (parsed.flags.get("--expected-pubkey")) {
+          rArgs.push("--expected-pubkey", parsed.flags.get("--expected-pubkey")!);
+        }
         if (parsed.bools.has("--force")) rArgs.push("--force");
         const r = spawnSync(hivedBin, rArgs, { stdio: "inherit" });
         process.exit(r.status ?? 1);
@@ -750,7 +818,7 @@ async function main(): Promise<void> {
     default: {
       console.log(
         [
-          "HIVE MIND CLI (v1.1.0)",
+          "HIVE MIND CLI (v1.1.1)",
           "Commands:",
           "  init [--port 7701] [--no-mcp]                  Start local-only hived & auto-wire AI clients (Claude/Grok/Cursor)",
           "  tour [--auto]                                  Run 60-second interactive first-run walkthrough",

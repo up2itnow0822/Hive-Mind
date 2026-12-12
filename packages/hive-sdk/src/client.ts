@@ -61,7 +61,7 @@ export class HiveClient {
     return (await resp.json()) as T;
   }
 
-  async health(): Promise<{ ok: boolean; service: string }> {
+  async health(): Promise<{ ok: boolean; service: string; version?: string }> {
     return this.requestJson("/health");
   }
 
@@ -189,6 +189,7 @@ export class HiveClient {
     allow_peer_recall?: boolean;
     allow_fl_updates?: boolean;
     allow_gossip?: boolean;
+    allow_peer_discovery?: boolean;
     strip_query_metadata?: boolean;
     updated_by?: string;
   }): Promise<FederationPolicy> {
@@ -322,10 +323,16 @@ export class HiveClient {
     return BackupSummarySchema.array().parse(raw);
   }
 
-  async verifyBackup(snapshotName: string): Promise<BackupVerificationReport> {
+  async verifyBackup(
+    snapshotName: string,
+    expectedPubkeyHex?: string
+  ): Promise<BackupVerificationReport> {
     const raw = await this.requestJson<unknown>("/v1/admin/backup/verify", {
       method: "POST",
-      body: JSON.stringify({ snapshot_name: snapshotName }),
+      body: JSON.stringify({
+        snapshot_name: snapshotName,
+        ...(expectedPubkeyHex ? { expected_pubkey_hex: expectedPubkeyHex } : {}),
+      }),
     });
     return BackupVerificationReportSchema.parse(raw);
   }

@@ -23,10 +23,10 @@ use crate::store::{
 use crate::taxii::{build_taxii21_envelope, export_misp_event};
 use crate::tiers::{plan_autophagy, HardSwitchRequest, TierEvolutionPolicy, TierTransition};
 use crate::types::{
-    now_unix_secs, CoarseRoutingManifest, EdgeType, EgressAuditEntry, FederationMode,
-    FederationPolicy, FeedbackEvent, ForageAdmissionItem, ForageAdmissionReport, ForageCandidate,
-    HiveError, HiveEvent, HiveResult, MemoryKind, MemoryTier, PolicyUpdatePacket, PrivacyTier,
-    QueryPacket, RecallBid, RecallCoalition, TlpMarking, TrustZone, FEATURE_DIM,
+    now_unix_secs, CoarseRoutingManifest, EdgeType, EgressAuditEntry, EgressLifetimeStats,
+    FederationMode, FederationPolicy, FeedbackEvent, ForageAdmissionItem, ForageAdmissionReport,
+    ForageCandidate, HiveError, HiveEvent, HiveResult, MemoryKind, MemoryTier, PolicyUpdatePacket,
+    PrivacyTier, QueryPacket, RecallBid, RecallCoalition, TlpMarking, TrustZone, FEATURE_DIM,
 };
 use crate::vaccine::{
     apply_verified_vaccine, dry_run_verify_vaccine, export_osv_advisory, export_stix21_bundle,
@@ -194,6 +194,7 @@ pub struct HiveNode {
     pub revocations: HashMap<String, VaccineRevocation>,
     pub federation_policy: FederationPolicy,
     pub egress_audit: Vec<EgressAuditEntry>,
+    pub egress_stats: EgressLifetimeStats,
     pub events: Vec<HiveEvent>,
     mutation_epoch: u64,
     cached_manifest: Option<(u64, Option<String>, CoarseRoutingManifest)>,
@@ -250,6 +251,7 @@ impl HiveNode {
             revocations: HashMap::new(),
             federation_policy: FederationPolicy::local_only(),
             egress_audit: Vec::new(),
+            egress_stats: EgressLifetimeStats::default(),
             events: Vec::new(),
             mutation_epoch: 0,
             cached_manifest: None,
@@ -267,6 +269,7 @@ impl HiveNode {
             policy.allow_peer_recall = false;
             policy.allow_fl_updates = false;
             policy.allow_gossip = false;
+            policy.allow_peer_discovery = false;
         }
         if let Some(store) = &self.store {
             store.save_federation_policy(&policy)?;
@@ -282,19 +285,40 @@ impl HiveNode {
         Ok(policy)
     }
 
-    pub fn record_egress(&mut self, mut entry: EgressAuditEntry) {
+    /// Durably records an outbound egress intent or blocked attempt BEFORE any network send.
+    /// Fails closed (returns `Err`) if persistent SQLite logging fails so unaudited transmissions
+    /// cannot occur silently.
+    pub fn record_egress(&mut self, mut entry: EgressAuditEntry) -> HiveResult<String> {
         if entry.id.is_empty() {
             entry.id = uuid::Uuid::new_v4().to_string();
         }
         if entry.timestamp == 0 {
             entry.timestamp = now_unix_secs();
         }
+        if entry.outcome.is_empty() {
+            entry.outcome = if entry.allowed {
+                "pending".to_string()
+            } else {
+                "blocked".to_string()
+            };
+        }
         // Guarantee payload preview never retains raw secrets/PII
         let (scrubbed_preview, _) = self.sentry.scrub(&entry.payload_preview);
         entry.payload_preview = scrubbed_preview.chars().take(160).collect();
 
         if let Some(store) = &self.store {
-            let _ = store.append_egress_audit(&entry);
+            store.append_egress_audit(&entry)?;
+        }
+        let id = entry.id.clone();
+        self.egress_stats.total_events = self.egress_stats.total_events.saturating_add(1);
+        if entry.allowed {
+            self.egress_stats.allowed_events = self.egress_stats.allowed_events.saturating_add(1);
+            self.egress_stats.total_bytes_sent = self
+                .egress_stats
+                .total_bytes_sent
+                .saturating_add(entry.bytes_sent as u64);
+        } else {
+            self.egress_stats.blocked_events = self.egress_stats.blocked_events.saturating_add(1);
         }
         self.push_event(HiveEvent::EgressRecorded {
             kind: entry.kind.clone(),
@@ -306,6 +330,32 @@ impl HiveNode {
         if self.egress_audit.len() > MAX_INMEM_EGRESS_AUDIT {
             self.egress_audit.truncate(MAX_INMEM_EGRESS_AUDIT);
         }
+        Ok(id)
+    }
+
+    pub fn update_egress_outcome(
+        &mut self,
+        id: &str,
+        outcome: &str,
+        http_status: Option<u16>,
+    ) -> HiveResult<()> {
+        if let Some(store) = &self.store {
+            store.update_egress_audit_outcome(id, outcome, http_status)?;
+        }
+        if let Some(e) = self.egress_audit.iter_mut().find(|e| e.id == id) {
+            e.outcome = outcome.to_string();
+            e.http_status = http_status;
+        }
+        Ok(())
+    }
+
+    pub fn egress_lifetime_stats(&self) -> EgressLifetimeStats {
+        if let Some(store) = &self.store {
+            if let Ok(stats) = store.load_egress_lifetime_stats() {
+                return stats;
+            }
+        }
+        self.egress_stats.clone()
     }
 
     pub fn recent_egress_audit(&self, limit: usize) -> Vec<EgressAuditEntry> {
@@ -432,6 +482,9 @@ impl HiveNode {
         }
         if let Ok(audit) = store.load_recent_egress_audit(MAX_INMEM_EGRESS_AUDIT) {
             node.egress_audit = audit;
+        }
+        if let Ok(stats) = store.load_egress_lifetime_stats() {
+            node.egress_stats = stats;
         }
         node.store = Some(store);
         Ok(node)
@@ -885,7 +938,8 @@ impl HiveNode {
                         {
                             continue;
                         }
-                        let s = e.quantized.dot(query_qvec) + 0.12 * e.q_value;
+                        let sim = e.quantized.dot(query_qvec).max(0.0);
+                    let s = sim * (0.88 + 0.24 * e.q_value);
                         scored.push((s, e.id.clone()));
                     }
                 }
@@ -899,7 +953,8 @@ impl HiveNode {
                     if external && e.privacy_tier == PrivacyTier::LocalOnly {
                         continue;
                     }
-                    let s = e.quantized.dot(query_qvec) + 0.12 * e.q_value;
+                    let sim = e.quantized.dot(query_qvec).max(0.0);
+                    let s = sim * (0.88 + 0.24 * e.q_value);
                     scored.push((s, e.id.clone()));
                 }
                 scored.sort_by(|a, b| b.0.total_cmp(&a.0));
@@ -940,7 +995,8 @@ impl HiveNode {
                     if external && e.privacy_tier == PrivacyTier::LocalOnly {
                         continue;
                     }
-                    let s = cosine_f32(&e.embedding, query_vec) + 0.12 * e.q_value;
+                    let sim = cosine_f32(&e.embedding, query_vec).max(0.0);
+                    let s = sim * (0.88 + 0.24 * e.q_value);
                     scored.push((s, e.id.clone()));
                 }
                 scored.sort_by(|a, b| b.0.total_cmp(&a.0));
@@ -996,7 +1052,7 @@ impl HiveNode {
                 "Outbound peer recall blocked: federation mode is '{}' (allow_peer_recall=false). Enable explicit opt-in consent first.",
                 self.federation_policy.mode.as_str()
             );
-            self.record_egress(EgressAuditEntry {
+            let _ = self.record_egress(EgressAuditEntry {
                 id: uuid::Uuid::new_v4().to_string(),
                 timestamp: now_unix_secs(),
                 direction: "outbound".into(),
@@ -1008,6 +1064,8 @@ impl HiveNode {
                 payload_preview: query.query_text.clone(),
                 metadata_stripped: self.federation_policy.strip_query_metadata,
                 allowed: false,
+                outcome: "blocked".into(),
+                http_status: None,
                 reason: Some(reason.clone()),
             });
             local_res.federation_blocked_reason = Some(reason);
@@ -1044,17 +1102,9 @@ impl HiveNode {
             top_k: query.top_k,
             include_peers: false,
         };
-        let outbound_bytes = serde_json::to_vec(&remote_query).map(|v| v.len()).unwrap_or(0);
-        let mut fields_sent = vec!["scrubbed_query_text".to_string(), "sla".to_string(), "top_k".to_string()];
-        if !strip_meta {
-            if remote_query.desired_kind.is_some() {
-                fields_sent.push("desired_kind".to_string());
-            }
-            if !remote_query.tags.is_empty() {
-                fields_sent.push("tags".to_string());
-            }
-            fields_sent.push("session_id".to_string());
-        }
+        let outbound_val = serde_json::to_value(&remote_query).unwrap_or(serde_json::Value::Null);
+        let outbound_bytes = serde_json::to_vec(&outbound_val).map(|v| v.len()).unwrap_or(0);
+        let fields_sent = describe_wire_query_fields(&outbound_val, strip_meta);
 
         let mut remote_bids = Vec::new();
         let mut queried = 0usize;
@@ -1065,9 +1115,9 @@ impl HiveNode {
             if self.immune.is_peer_shunned(&peer.node_id) {
                 continue;
             }
-            queried += 1;
             let expected_peer_id = peer.node_id.clone();
-            self.record_egress(EgressAuditEntry {
+            // Fail closed: durably record pre-send audit intent BEFORE touching peer
+            let Ok(audit_id) = self.record_egress(EgressAuditEntry {
                 id: uuid::Uuid::new_v4().to_string(),
                 timestamp: now_unix_secs(),
                 direction: "outbound".into(),
@@ -1079,9 +1129,17 @@ impl HiveNode {
                 payload_preview: sanitized_q.clone(),
                 metadata_stripped: strip_meta,
                 allowed: true,
+                outcome: "pending".into(),
+                http_status: None,
                 reason: None,
-            });
+            }) else {
+                local_res.federation_blocked_reason =
+                    Some("Outbound peer recall aborted: durable egress audit write failed".into());
+                return local_res;
+            };
+            queried += 1;
             let res = peer.local_auction(&remote_query);
+            let _ = self.update_egress_outcome(&audit_id, "sent", Some(200));
             for mut bid in res.winners {
                 // Enforce origin_node matches queried peer to prevent cross-peer framing
                 bid.origin_node = expected_peer_id.clone();
@@ -2323,9 +2381,30 @@ impl HiveNode {
             peer_reputation: self.peer_reputation.clone(),
             pending_fl_samples: self.accumulated_samples,
             federation_policy: self.federation_policy.clone(),
-            egress_event_count: self.egress_audit.len(),
+            egress_event_count: self.egress_lifetime_stats().total_events as usize,
         }
     }
+}
+
+/// Derives an exact, wire-accurate inventory of every serialized JSON field in an outbound
+/// `QueryPacket`, explicitly labeling scrubbed/redacted/empty metadata fields so audit logs never
+/// omit transmitted identifiers like `query_id` or `caller_zone`.
+pub fn describe_wire_query_fields(payload: &serde_json::Value, strip_meta: bool) -> Vec<String> {
+    let Some(map) = payload.as_object() else {
+        return Vec::new();
+    };
+    let mut keys: Vec<String> = map
+        .keys()
+        .map(|k| match k.as_str() {
+            "query_text" => "query_text(scrubbed)".to_string(),
+            "session_id" if strip_meta => "session_id(redacted)".to_string(),
+            "tags" if strip_meta => "tags(empty)".to_string(),
+            "desired_kind" if strip_meta => "desired_kind(null)".to_string(),
+            other => other.to_string(),
+        })
+        .collect();
+    keys.sort();
+    keys
 }
 
 fn normalize_claim_key(claim: &str) -> String {
@@ -2409,8 +2488,14 @@ mod tests {
         let audit = node_a.recent_egress_audit(10);
         assert_eq!(audit.len(), 2);
         assert!(audit[0].allowed);
+        assert_eq!(audit[0].outcome, "sent");
         assert!(audit[0].metadata_stripped);
         assert!(audit[0].bytes_sent > 0);
+        // Exact wire inventory includes query_id & caller_zone and marks stripped fields explicitly
+        assert!(audit[0].fields_sent.contains(&"query_id".to_string()));
+        assert!(audit[0].fields_sent.contains(&"caller_zone".to_string()));
+        assert!(audit[0].fields_sent.contains(&"tags(empty)".to_string()));
+        assert!(audit[0].fields_sent.contains(&"session_id(redacted)".to_string()));
         assert!(!audit[0].fields_sent.contains(&"tags".to_string()));
         assert!(!audit[0].fields_sent.contains(&"session_id".to_string()));
     }

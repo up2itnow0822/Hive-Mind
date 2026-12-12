@@ -15,8 +15,9 @@ pub mod vaccine;
 
 pub use backup::{
     create_verified_backup_from_node, create_verified_backup_from_path, list_backups,
-    restore_backup, verify_backup, BackupCreateReport, BackupManifest, BackupRecallProbe,
-    BackupRestoreReport, BackupSummary, BackupVerificationReport,
+    restore_backup, restore_backup_anchored, verify_backup, verify_backup_anchored,
+    BackupCreateReport, BackupManifest, BackupRecallProbe, BackupRestoreReport, BackupSummary,
+    BackupVerificationReport,
 };
 pub use embeddings::{cosine_f32, Embedder, LocalHashEmbedder, QuantizedVec};
 pub use engram::{default_federated_policy, EngramActor};
@@ -25,8 +26,8 @@ pub use federation::{
 };
 pub use hnsw::HnswIndex;
 pub use node::{
-    HeuristicConsolidator, HiveNode, IngestRequest, MitosisSplitResult, NodeStatus,
-    SleepConsolidator, SleepCycleReport,
+    describe_wire_query_fields, HeuristicConsolidator, HiveNode, IngestRequest, MitosisSplitResult,
+    NodeStatus, SleepConsolidator, SleepCycleReport,
 };
 pub use reconfig::{HomeostaticController, IndexStrategy, RuntimeProfile, TelemetrySummary};
 pub use security::{
@@ -38,10 +39,10 @@ pub use store::{HiveStore, ImportedMemoryEntry};
 pub use tiers::{HardSwitchRequest, TierEvolutionPolicy, TierTransition};
 pub use types::{
     now_unix_secs, CoarseRoutingManifest, ContradictionAlert, EdgeType, EgressAuditEntry,
-    EngramEdge, FederationMode, FederationPolicy, FeedbackEvent, ForageAdmissionReport,
-    ForageCandidate, HiveError, HiveEvent, HiveResult, MemoryKind, MemoryTier, PolicyUpdatePacket,
-    PrivacyTier, QueryPacket, RecallBid, RecallCoalition, SlaBudget, TlpMarking, TrustZone,
-    FEATURE_DIM,
+    EgressLifetimeStats, EngramEdge, FederationMode, FederationPolicy, FeedbackEvent,
+    ForageAdmissionReport, ForageCandidate, HiveError, HiveEvent, HiveResult, MemoryKind,
+    MemoryTier, PolicyUpdatePacket, PrivacyTier, QueryPacket, RecallBid, RecallCoalition,
+    SlaBudget, TlpMarking, TrustZone, FEATURE_DIM,
 };
 pub use taxii::{build_taxii21_envelope, export_misp_event, MispPushRequest, TaxiiPushRequest};
 pub use vaccine::{

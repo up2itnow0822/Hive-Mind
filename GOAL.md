@@ -1,53 +1,50 @@
 <!-- ue:goal v1 -->
-# Goal: HIVE MIND v1.0 Production-Ready Federated Agent Memory System
+# Goal: HIVE MIND Commercial & Enterprise Readiness (v1.1.1 → v1.2.0 → v2.0.0)
 
 **Status:** active
-**Phase:** review
-**Current version:** v1.0
+**Phase:** iterating
+**Current version:** v1.1.1
 **Empty review rounds:** 0
-**Next review:** none
-**Schedule reviews:** ask
+**Next review:** Evaluator Checkpoint #2 (on v1.1.1)
+**Schedule reviews:** per release checkpoint
 **Set:** 2026-12-12
 
 ## Objective
-> The Hive Mind memory application is a 100% completed, production ready software, with User Acceptance Testing successfully completed and all bugs resolved. Complete all Phases of development, testing, security, auto improve loop, and UAT. For UAT you should supervise ChatGPT 6.3 Astra High as it acts like a user. Be sure the testing stays out of the weeds and remains relevant. You are approved to load the app on other local machines and connect other applications like Claude and GrokBot to it.
+> Update GitHub following upgrades at good stopping points. Adhere to the merger rules for PRs going to main. Continue working with the evaluator agent to get this project ready for commercial and enterprise use.
 
-Sharpened v1.0 target: Deliver a production-hardened, turnkey **HIVE MIND** platform (Rust core + daemon + TypeScript SDK/Forager/MCP/CLI + Docker multi-node mesh) with persistent Ed25519 identity & Sybil-resistant Web-of-Trust authentication, sub-2ms incremental HNSW recall scaling cleanly across restarts, real local SLM (Ollama) Nurse-Bee sleep consolidation & live mitosis, peer-to-peer gossip sync, interactive force-directed live swarm visualizer UI, verified security hardening, measurable Karpathy-style `/auto-improve` quality gains, live connections to Claude and GrokBot (`grok`), and passing end-user UAT supervised with **ChatGPT 6.3 Astra High** with zero unresolved bugs.
-
-## Market map
-- **Best of:**
-  - **Mem0 / Zep (Graphiti)** — turnkey developer SDKs, temporal knowledge graphs, fast production retrieval APIs.
-  - **Letta (MemGPT) / A-MEM / MemRL** — self-editing memory tiers, Zettelkasten dynamic linking, utility-based Q-value retrieval RL.
-  - **OpenMined Syft Hub / FedRAG / DecentMem** — data-sovereign federated retrieval across trust boundaries without centralizing raw private data.
-  - **MISP / OpenCTI / STIX-TAXII** — structured collective cyber threat-intelligence sharing.
-- **Combination nobody offers:** A local-first Rust+TS memory runtime unifying **virtual micro-actor memories** (self-evolving `Temp`↔`Short`↔`Medium`↔`Long`↔`Perm` + hard switches), **homeostatic self-reconfiguration** (exact/int8/HNSW), **DP + Byzantine-robust FL** over micro-agent policies, **privacy-safe federated recall** with Ed25519 Web-of-Trust auth, **Research Forager Bee swarms** behind a Guard-Bee prompt-injection quarantine gate, and a **Collective Defense Digital Immune System** (quorum-signed Vaccines + TAXII 2.1 / MISP / STIX / OSV) exposed natively via MCP.
-- **Open ground:** Treating every memory unit as an autonomous, privacy-enforcing micro-actor that participates in both federated policy learning and collective cyber-immune inoculation across sovereign agent installs (Claude, Grok, Codex, Antigravity).
-
-## Assumptions
-- "GrokBot" refers to the locally installed `grok` CLI (`grok 1.0.70`, which supports `grok mcp add/list/doctor`).
-- "ChatGPT 6.3 Astra High" is invoked via the locally configured `codex exec -c 'model="gpt-6.3-astra"' -c 'model_reasoning_effort="high"'` (verified responding `READY`).
-- Remote Tailscale peers (`bills-macbook-pro`, `desktop-kas00du`, `dh2300`) currently reject non-interactive SSH (`Permission denied`); we will deploy & verify a live multi-node Docker mesh + Tailscale-listening local daemon + turnkey one-line remote installer script, and explicitly surface SSH authorization as the only remaining external host step.
-- Standing PR automerge approval applies to all PRs on `up2itnow0822/Hive-Mind` once branch protection checks (`build` + review checks) are green and threads resolved.
+Multi-milestone commercial & enterprise delivery plan gated by independent read-only adversarial reviews from `gpt-6.3-astra` (High):
+1. **`v1.1.1` — Trust & Verification (P0 Hardening):** Close every Checkpoint #1 P0 defect (anchored rollback-safe backup/restore, granular consent & fail-closed pre-send egress audit, zero-false-positive UI/CLI tours, fail-closed version-pinned installer, frozen equal-information benchmark + E2E HTTP 100k daemon latency + relevance-gated scoring fix, honest docs & evidence bundle) → GitHub Release `v1.1.1` → **Evaluator Checkpoint #2**.
+2. **`v1.2.0` — Commercial Release (All 5 P1s):** Server-side paginated 100k Memory Inspection Dashboard with explainability & guaranteed index-clean mutation, Durable Contradiction Resolution workflow (≥90% precision / ≥85% recall on labeled conflict corpus), Structured Source Citations & Provenance with revocation propagation, Real Matched-Task A/B Token & Cost Savings ROI Harness, and Lossless Cross-Agent Migration (`hive-portable-v1`, 3 agent ecosystems, 10k lossless round-trip) → GitHub Release `v1.2.0` → **Evaluator Checkpoint #3 (target ≥75/100)**.
+3. **`v2.0.0` — Enterprise Release (All P2s + Enterprise Controls):** Deny-by-default Enterprise Identity & RBAC (instant revocation, zero query-string tokens), True Multi-Tenant Workspace Isolation across storage/HNSW/indexes/caches/events/FL/backups/exports, Append-Only Tamper-Evident Hash-Chained Audit Log, Managed Fleet Administration (1,000-node scale test + drift/staged-rollout/revocation), Privacy-Preserving Organizational Learning Analytics (k-anonymity), and Signed Commercial Integration Marketplace + `/metrics` Prometheus exporter → GitHub Release `v2.0.0` → **Final Evaluator Sign-Off (target ≥90/100)**.
 
 ## Versions
-### v1.0 — Production-Ready HIVE MIND Platform, Security Hardened, Auto-Improved, Connected & UAT-Passed (live: 2026-12-12)
-- [x] **Phase 3 Production Core (3A–3E):** Persistent `0600` Ed25519 keystores, mutual Ed25519 peer auth + replay/rate-limit protection, Web-of-Trust quorum + Vaccine Revocation, incremental HNSW ANN index + full cross-restart SQLite persistence, real Ollama SLM Nurse-Bee consolidation + live mitosis, peer gossip sync, Docker multi-node mesh, and live force-directed Swarm Graph UI — evidence: PR #4 (`3508e01`), 31/31 Rust tests, 6/6 TS tests, `hive-bench` (`p95=1.83ms` at 15k engrams), and live 3-node Docker Compose mesh passing all assertions.
-- [x] **Independent Security & Bug Audit Resolved:** Adversarial read-only security review identified 25 line-verified findings (5 Critical, 10 High, 8 Medium, 2 Low) covering auth/CORS, SSRF/redirects, cryptographic vaccine quorum, read-only `--import-dir` DB bridge, `OsRng` DP + manifest caching, `LocalOnly` consolidation privacy, `TrimmedMean` N=3 Byzantine defense, `NaN`/`Inf` rejection, exact-match revocation, and CSP/XSS — evidence: all 25/25 findings fixed & regression-tested in PR #5 (`46c45f2`).
-- [x] **Karpathy `/auto-improve` Loop Completed:** Frozen external 27-scenario train/held-out/canary objective harness (`scorecard.py` SHA-256 verified) run across isolated git worktrees; Round 1 rejected & archived, Round 2 (`r2_subtoken_calibrated_causal_policy`) accepted with `+0.0670` held-out NDCG@5/MRR gain (`0.9312 -> 0.9982`, MRR `1.0000` across all 27 tasks, `+59%` cold-start FL bid gap, 15k HNSW `p95=1.83ms`) — evidence: `.autoimprove/report.md` and merged PR #6 (`8261c75`).
-- [x] **Live Multi-Node Deployment & Real SLM Consolidation:** Persistent local `bills-mac` daemon running at `http://127.0.0.1:7701` (`~/.hive-mind/bills-mac.db`), live Ollama `llama3.2:3b` Nurse-Bee consolidation verified distilling real `Long`/`LocalOnly` procedural rules, and 3-node mutual-Ed25519 Docker Compose mesh (`hive-alpha`, `hive-beta`, `hive-gamma` on `127.0.0.1:7711-7713`) verified healthy with cross-container federated recall (0 privacy leaks), 3-node FL round, 2-node Ed25519 quorum vaccine, gossip antibody sync, and signed revocation broadcast — evidence: live health checks & E2E verification outputs.
-- [x] **Live App Integrations (Claude, GrokBot, Cursor, Claude Desktop, UI):** HIVE MIND MCP server wired and verified connected in Claude Code (`claude mcp list` -> `✔ Connected`), Grok CLI (`grok mcp doctor` -> `handshake OK`, `10 tools discovered`), Cursor (`~/.cursor/mcp.json`), and Claude Desktop (`claude_desktop_config.json`), plus live browser visual inspection of `http://127.0.0.1:7701/ui` passing with 0 console/page errors — evidence: live CLI/doctor outputs & host-verified browser check.
-- [x] **Supervised UAT Passed with ChatGPT 6.3 Astra High:** Real-user, out-of-the-weeds UAT conducted by `gpt-6.3-astra` (High) across 8 practical journeys; Round 1 found 0 Blockers, 0 Majors, 3 Minors (`BUG-01` CLI arg parsing, `BUG-02` privacy-cap warning, `BUG-03` minimal REST defaults), all 3 fixed in PR #7 (`703d7e7`), and Round 2 live re-verification signed off **8/8 PASS — 0 Open Bugs** — evidence: Astra High Round 1 & Round 2 UAT reports + PR #7 (`703d7e7`).
-- [x] **Turnkey & Green on `main`:** All PRs (#1–#7) merged to `up2itnow0822/Hive-Mind` `main` via `pr-automerge`, GitHub Actions `CI/build` green on `main`, 31/31 Rust tests & 6/6 TS tests freshly re-verified on `main` — evidence: `git log`, `gh run list --branch main`, fresh test run.
+### v1.0.0 — Production Core, Security Audit, `/auto-improve`, Live Integrations & Astra UAT (live: 2026-12-12)
+- [x] Full Rust + TS platform, 25/25 security findings resolved, Karpathy `/auto-improve`, live Ollama + 3-node Docker mesh, Claude/Grok/Cursor/Claude Desktop MCP wiring, Astra High UAT 8/8 PASS (PRs #1–#9, `eb03b5a`).
 
-## Review log
-- (v1.0 shipped 2026-12-12; ready for post-launch operating-evidence review rounds once used in real workflows)
+### v1.1.0 — Initial P0 Commercialization Foundation (live: 2026-12-12)
+- [x] Local-only consent defaults, SQLite Online Backups, initial 120-scenario blind & 100k HNSW scale benchmark, cross-platform release binaries, `hive tour` & `/ui` tour, buyer-repositioned README (PRs #22–#23, `f5b91da`).
+- [x] Independent Evaluator Checkpoint #1 completed (`44/100`, NO-GO for commercial release yet; identified concrete P0 verification gaps leading to `v1.1.1`).
 
-## Blockers
-- **Remote LAN SSH authorization (non-blocking for v1.0 build/Docker mesh):** `bills-macbook-pro` (`100.78.155.121`) and `dh2300` (`100.124.33.127`) returned `Permission denied (publickey,password)` over non-interactive SSH from `bills-mac`. Mitigated via live 3-node Docker Compose multi-host mesh (`127.0.0.1:7711-7713`) + persistent local daemon (`http://127.0.0.1:7701`) + turnkey 1-command `scripts/install-node.sh` ready to run on remote Tailscale hosts once SSH keys are authorized.
+### v1.1.1 — Trust & Verification (ready to PR/release: 2026-12-12)
+- [x] **P0.4 Backup Identity Anchoring & Rollback-Safe Restore:** Zero-plaintext `manifest.json`, `--expected-pubkey` verification, undeclared-artifact rejection, exclusive `.restore.lock`, equal `--force` key protection, staged SHA-256 re-check, automatic swap-failure rollback (`3/3` backup unit tests passing).
+- [x] **P0.3 Granular Consent & Fail-Closed Pre-Send Egress Audit:** Independent `allow_peer_recall`/`allow_fl_updates`/`allow_gossip`/`allow_peer_discovery` gates (`explicit_opt_in` keeps FL & gossip off), fail-closed pre-send SQLite audit + delivery `outcome`/`http_status` across ALL outbound HTTP routes (recall, peer discovery, FL, gossip, vaccine attestation, revocation, TAXII, MISP), monotonic `egress_lifetime_stats`, exact wire-derived `fields_sent`.
+- [x] **P0.5 Zero-False-Positive UI & CLI Tours:** Balanced disposable notes, identical before/after queries with hard assertions, measured egress delta, genuine Rank #1 Q-flip, honest error/skip backup states, 1-click UI cleanup (`Archive Tour Notes`), live browser-verified on `http://127.0.0.1:7701/ui` (`0` console errors).
+- [x] **P0.1 Fail-Closed Deterministic Installer:** `scripts/install.sh` hard-fails on SHA-256 mismatch (verified via live tampered-checksum test), pins source builds to exact `refs/tags/<tag>`, verifies `/health` `service=="hived"` + matching `version`; `release.yml` bundles `install.sh` + digest in `SHA256SUMS.txt`.
+- [x] **P0.2 Frozen Equal-Information Benchmark & Relevance-Gated Scoring Fix:** External SHA-256 corpus (`benchmarks/corpus/blind_v1.1.1.json`, 360 unique distractors), 4 equal-info arms with 95% bootstrap CIs (`Text-Only MRR +0.3289 [+0.2664, +0.3900]`, `Structured MRR +0.0885 [+0.0543, +0.1240]`), 100k exact-ID (`100%`) + pure semantic-paraphrase (`90%`), live 100k persisted SQLite E2E HTTP `POST /v1/recall` (`p50=3.16ms`, `p95=3.43ms`, `315 QPS`, `0 B` egress), `8/8` threshold gates green, archived in `benchmarks/evidence-v1.1.1.json`.
+- [ ] Merge `v1.1.1` PR via `pr-automerge`, publish GitHub Release `v1.1.1` + binaries + `install.sh`, and run **Evaluator Checkpoint #2**.
+
+### v1.2.0 — Commercial Release (P1.1–P1.5) (next)
+- [ ] P1.1 Server-side 100k Memory Inspection Dashboard + explainability + guaranteed index-clean mutation.
+- [ ] P1.2 Durable Contradiction Resolution workflow + labeled conflict corpus (`≥90%` P / `≥85%` R).
+- [ ] P1.3 Structured Source Citations & Provenance + revocation propagation.
+- [ ] P1.4 Matched-Task A/B Token & Cost Savings ROI Harness + runtime telemetry.
+- [ ] P1.5 Lossless Cross-Agent Migration (`hive-portable-v1`, 3 agent ecosystems, 10k lossless round-trip).
+- [ ] Merge `v1.2.0` PR + GitHub Release `v1.2.0` → **Evaluator Checkpoint #3 (target ≥75/100)**.
+
+### v2.0.0 — Enterprise Release (P2 + Enterprise Controls) (upcoming)
+- [ ] Enterprise Identity & Deny-by-Default RBAC + Multi-Tenant Isolation + Tamper-Evident Hash-Chained Audit Log + Managed Fleet Administration (1k nodes) + Privacy-Preserving Organizational Learning Analytics + Signed Integration Marketplace + `/metrics` → GitHub Release `v2.0.0` → **Final Evaluator Sign-Off (target ≥90/100)**.
 
 ## Work log
-- 2026-12-12 — Phase 1 & Phase 2 completed and merged to `main` (PRs #1–#3, `f17178a`).
-- 2026-12-12 — Phase 3 production core (HNSW, mutual Ed25519 auth, Web-of-Trust revocation, Ollama consolidator, gossip, Docker mesh, Canvas UI) merged in PR #4 (`3508e01`).
-- 2026-12-12 — Independent adversarial security audit (25/25 findings fixed) merged in PR #5 (`46c45f2`).
-- 2026-12-12 — Karpathy `/auto-improve` loop (`+0.0670` held-out NDCG@5/MRR, MRR `1.0000`) merged in PR #6 (`8261c75`).
-- 2026-12-12 — Live deployment, Ollama consolidation, Claude/GrokBot/Cursor/Claude Desktop MCP wiring, browser UI verification, and supervised ChatGPT 6.3 Astra High UAT completed; all 3 Minor UAT bugs + Dockerfile/UI polish fixed in PR #7 (`703d7e7`) and signed off **8/8 PASS — 0 Open Bugs**.
+- 2026-12-12 — Completed v1.0.0 (PRs #1–#9) and v1.1.0 (PRs #22–#23).
+- 2026-12-12 — Ran Independent Evaluator Checkpoint #1 on v1.1.0 (`44/100`, NO-GO; 0 PASS / 2 PARTIAL / 3 FAIL on P0s).
+- 2026-12-12 — Built & verified complete `v1.1.1` Trust & Verification hardening (`36/36` Rust tests, `6/6` TS tests, fail-closed `install.sh` test, live browser UI tour verification, `8/8` `hive-bench --check-thresholds` gates passing on 100k E2E HTTP + equal-info frozen blind corpus).

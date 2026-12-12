@@ -166,7 +166,7 @@ export const MCP_TOOLS = [
   {
     name: "hive_federation_audit",
     description:
-      "Inspect the node's explicit federation consent policy and operator-visible outbound egress audit log (every allowed or blocked payload crossing the node boundary).",
+      "Inspect the node's granular federation consent policy, monotonic lifetime outbound counters, and recent bounded outbound egress audit entries (up to limit<=500).",
     inputSchema: {
       type: "object",
       properties: {
@@ -192,7 +192,8 @@ export const MCP_RESOURCES = [
   {
     uri: "hive://egress-audit",
     name: "Outbound Federation Egress Audit Log",
-    description: "Operator-visible record of federation consent settings and every allowed or blocked outbound transmission.",
+    description:
+      "Granular federation consent policy, monotonic lifetime outbound totals, and the 50 most recent outbound egress audit entries (use hive_federation_audit with limit up to 500 for larger windows).",
     mimeType: "application/json",
   },
 ] as const;
@@ -225,7 +226,7 @@ export class HiveMcpServer {
               },
               serverInfo: {
                 name: "hive-mind-mcp",
-                version: "1.1.0",
+                version: "1.1.1",
               },
             },
           };
