@@ -12,18 +12,18 @@ use crate::types::{
 /// Tuned as a sensible cold-start prior; refined continuously via MemRL + Federated Learning.
 pub fn default_federated_policy() -> [f32; FEATURE_DIM] {
     [
-        2.40,  // 0: semantic vector cosine similarity
+        2.45,  // 0: semantic vector cosine similarity
         1.25,  // 1: lexical / tag overlap
-        1.65,  // 2: MemRL learned Q utility
-        0.55,  // 3: recency decay
-        1.50,  // 4: incoming spreading activation + stigmergy pheromone
-        0.70,  // 5: normalized importance
-        0.60,  // 6: provenance trust
-        -1.40, // 7: contradiction penalty
+        1.75,  // 2: MemRL learned Q utility
+        0.45,  // 3: recency decay
+        2.15,  // 4: incoming spreading activation + stigmergy pheromone
+        0.75,  // 5: normalized importance
+        0.55,  // 6: provenance trust
+        -1.50, // 7: contradiction penalty
         -0.55, // 8: redundancy penalty
         -0.45, // 9: cross-boundary privacy friction
-        0.40,  // 10: memory kind alignment
-        -2.35, // 11: bias term
+        0.95,  // 10: memory kind alignment
+        -3.05, // 11: calibrated bias term (keeps cold-start bids in high-sensitivity linear sigmoid band)
     ]
 }
 
@@ -217,7 +217,7 @@ impl EngramActor {
         };
         let sim_lex = (content_lex * 0.7 + tag_lex * 0.3).clamp(0.0, 1.0);
         let topic_pheromone = stigmergy.topic_boost(&self.tags);
-        let activation_feat = (incoming_activation + 0.35 * topic_pheromone).clamp(0.0, 1.8);
+        let activation_feat = (incoming_activation + 0.35 * topic_pheromone).clamp(0.0, 2.0);
         let privacy_friction = if q.caller_zone.is_local() {
             0.0
         } else {
@@ -261,7 +261,8 @@ impl EngramActor {
         sigmoid(logit)
     }
 
-    /// Generates outgoing spreading-activation messages weighted by edge weight + stigmergy pheromone.
+    /// Generates outgoing spreading-activation messages weighted by edge weight,
+    /// causal/refinement edge boost, and stigmergy pheromone.
     pub fn spread_activation(
         &self,
         bid_score: f32,
@@ -276,7 +277,11 @@ impl EngramActor {
             .filter(|e| e.edge_type != EdgeType::Contradicts && e.weight > 0.05)
             .map(|e| {
                 let pher = stigmergy.edge_strength(&self.id, &e.target_id);
-                let eff = (e.weight + pheromone_weight * pher).clamp(0.0, 2.0);
+                let causal_mult = match e.edge_type {
+                    EdgeType::Causes | EdgeType::Refines | EdgeType::Shortcut => 1.35,
+                    _ => 1.0,
+                };
+                let eff = ((e.weight * causal_mult) + pheromone_weight * pher).clamp(0.0, 2.2);
                 (eff, e)
             })
             .collect();
@@ -287,7 +292,7 @@ impl EngramActor {
             .map(|(eff, edge)| ActivationMessage {
                 from_id: self.id.clone(),
                 target_id: edge.target_id.clone(),
-                energy: (damping * bid_score * eff).clamp(0.0, 1.5),
+                energy: (damping * bid_score * eff).clamp(0.0, 1.8),
                 edge_type: edge.edge_type,
             })
             .collect()

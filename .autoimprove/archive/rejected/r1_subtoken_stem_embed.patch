@@ -1,0 +1,191 @@
+diff --git a/crates/hive-core/src/embeddings.rs b/crates/hive-core/src/embeddings.rs
+index ffd6e18..90d753f 100644
+--- a/crates/hive-core/src/embeddings.rs
++++ b/crates/hive-core/src/embeddings.rs
+@@ -88,10 +88,24 @@ impl Embedder for LocalHashEmbedder {
+             // Unigram token gets strongest weight
+             self.accumulate_feature(&mut vec, tok, 1.5);
+ 
++            // Light morphological stem feature bridges inflections (retry/retrying/retries, fail/failures)
++            let stem = light_stem(tok);
++            if stem != *tok && stem.len() >= 3 {
++                self.accumulate_feature(&mut vec, &format!("st:{stem}"), 1.15);
++            } else {
++                self.accumulate_feature(&mut vec, &format!("st:{tok}"), 0.85);
++            }
++
++            // Prefix-6 anchor for long technical roots (e.g., postgresql/postgres, serialization/serialized)
++            if tok.len() >= 7 {
++                let p6: String = tok.chars().take(6).collect();
++                self.accumulate_feature(&mut vec, &format!("p6:{p6}"), 0.65);
++            }
++
+             // Word bigrams preserve phrase semantics
+             if i + 1 < tokens.len() {
+                 let bigram = format!("{}_{}", tok, tokens[i + 1]);
+-                self.accumulate_feature(&mut vec, &bigram, 1.0);
++                self.accumulate_feature(&mut vec, &bigram, 0.9);
+             }
+ 
+             // Character 3-grams provide fuzzy / morphological matching
+@@ -99,7 +113,7 @@ impl Embedder for LocalHashEmbedder {
+             if chars.len() >= 3 {
+                 for win in chars.windows(3) {
+                     let gram: String = win.iter().collect();
+-                    self.accumulate_feature(&mut vec, &format!("c3:{gram}"), 0.35);
++                    self.accumulate_feature(&mut vec, &format!("c3:{gram}"), 0.30);
+                 }
+             }
+         }
+@@ -109,21 +123,144 @@ impl Embedder for LocalHashEmbedder {
+     }
+ }
+ 
++/// Deterministic lightweight English suffix stemmer (zero external deps, O(len)).
++pub fn light_stem(tok: &str) -> String {
++    let s = tok;
++    if s.len() <= 3 {
++        return s.to_string();
++    }
++    if let Some(base) = s.strip_suffix("ation") {
++        if base.len() >= 3 {
++            return base.to_string();
++        }
++    }
++    if let Some(base) = s.strip_suffix("ition") {
++        if base.len() >= 3 {
++            return base.to_string();
++        }
++    }
++    if let Some(base) = s.strip_suffix("ying") {
++        if base.len() >= 3 {
++            return format!("{base}y");
++        }
++    }
++    if let Some(base) = s.strip_suffix("ing") {
++        if base.len() >= 3 {
++            return base.to_string();
++        }
++    }
++    if let Some(base) = s.strip_suffix("ied") {
++        if base.len() >= 3 {
++            return format!("{base}y");
++        }
++    }
++    if let Some(base) = s.strip_suffix("ies") {
++        if base.len() >= 3 {
++            return format!("{base}y");
++        }
++    }
++    if let Some(base) = s.strip_suffix("ed") {
++        if base.len() >= 3 {
++            return base.to_string();
++        }
++    }
++    if let Some(base) = s.strip_suffix("ly") {
++        if base.len() >= 4 {
++            return base.to_string();
++        }
++    }
++    if let Some(base) = s.strip_suffix("es") {
++        if base.len() >= 3 {
++            return base.to_string();
++        }
++    }
++    if let Some(base) = s.strip_suffix('s') {
++        if base.len() >= 3 && !base.ends_with('s') {
++            return base.to_string();
++        }
++    }
++    s.to_string()
++}
++
++fn split_camel_case(ident: &str) -> Vec<String> {
++    let mut parts = Vec::new();
++    let mut cur = String::new();
++    let chars: Vec<char> = ident.chars().collect();
++    for (idx, &ch) in chars.iter().enumerate() {
++        let prev = idx.checked_sub(1).map(|i| chars[i]);
++        let next = chars.get(idx + 1).copied();
++        let boundary = if let Some(p) = prev {
++            (p.is_lowercase() && ch.is_uppercase())
++                || (p.is_uppercase() && ch.is_uppercase() && next.map(|n| n.is_lowercase()).unwrap_or(false))
++                || (p.is_alphabetic() && ch.is_ascii_digit())
++                || (p.is_ascii_digit() && ch.is_alphabetic())
++        } else {
++            false
++        };
++        if boundary && !cur.is_empty() {
++            parts.push(cur.to_ascii_lowercase());
++            cur.clear();
++        }
++        cur.push(ch);
++    }
++    if !cur.is_empty() {
++        parts.push(cur.to_ascii_lowercase());
++    }
++    parts
++}
++
+ pub fn tokenize(text: &str) -> Vec<String> {
+     const STOPWORDS: &[&str] = &[
+         "the", "and", "for", "that", "this", "with", "from", "are", "was", "were", "have", "has",
+         "had", "not", "but", "you", "your", "our", "its", "into", "about", "when", "what", "where",
+-        "which", "will", "can", "could", "should", "would",
++        "which", "will", "can", "could", "should", "would", "how", "why", "does", "did", "use",
+     ];
+-    text.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
+-        .map(|s| s.trim_matches(|c| c == '_' || c == '-').to_ascii_lowercase())
+-        .filter(|s| s.len() >= 2 && !STOPWORDS.contains(&s.as_str()))
+-        .collect()
++    let mut out = Vec::new();
++    for raw in text.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-') {
++        let trimmed = raw.trim_matches(|c| c == '_' || c == '-');
++        if trimmed.len() < 2 {
++            continue;
++        }
++        let lower = trimmed.to_ascii_lowercase();
++        if !STOPWORDS.contains(&lower.as_str()) {
++            out.push(lower.clone());
++        }
++        // Emit sub-tokens for snake_case / kebab-case / camelCase identifiers
++        if trimmed.contains('_') || trimmed.contains('-') {
++            for seg in trimmed.split(|c| c == '_' || c == '-') {
++                if seg.len() >= 2 {
++                    for sub in split_camel_case(seg) {
++                        if sub.len() >= 2 && sub != lower && !STOPWORDS.contains(&sub.as_str()) {
++                            out.push(sub);
++                        }
++                    }
++                }
++            }
++        } else {
++            let camel_parts = split_camel_case(trimmed);
++            if camel_parts.len() > 1 {
++                for sub in camel_parts {
++                    if sub.len() >= 2 && sub != lower && !STOPWORDS.contains(&sub.as_str()) {
++                        out.push(sub);
++                    }
++                }
++            }
++        }
++    }
++    out
+ }
+ 
+ pub fn lexical_overlap(a: &str, b: &str) -> f32 {
+-    let ta: std::collections::HashSet<String> = tokenize(a).into_iter().collect();
+-    let tb: std::collections::HashSet<String> = tokenize(b).into_iter().collect();
++    let expand = |s: &str| -> std::collections::HashSet<String> {
++        let mut set = std::collections::HashSet::new();
++        for tok in tokenize(s) {
++            let st = light_stem(&tok);
++            set.insert(st);
++        }
++        set
++    };
++    let ta = expand(a);
++    let tb = expand(b);
+     if ta.is_empty() || tb.is_empty() {
+         return 0.0;
+     }
