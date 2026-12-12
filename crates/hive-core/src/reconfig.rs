@@ -185,20 +185,23 @@ impl HomeostaticController {
         }
 
         let p95 = self.p95_latency();
+        // Normalize latency by each sample's own SLA target so mixed Reflex/Standard/Deep workloads
+        // never contaminate one another's homeostatic thresholds.
+        let p95_ratio = self.p95_sla_ratio();
 
         // 2. Canary verification & automatic rollback guardrail
         if self.canary_active {
             self.canary_samples_remaining = self.canary_samples_remaining.saturating_sub(1);
             if self.canary_samples_remaining == 0 {
                 self.canary_active = false;
-                if p95 > self.canary_baseline_p95 * 1.25 && p95 > target_ms * 0.9 {
+                if p95_ratio > self.canary_baseline_p95 * 1.25 && p95_ratio > 0.9 {
                     self.profile = self.last_stable_profile.clone();
                     self.rollback_count += 1;
                     return Some(ReconfigDecision {
                         profile: self.profile.clone(),
                         rolled_back: true,
                         reason: format!(
-                            "canary_rollback_p95_{p95:.2}ms_exceeded_baseline_{:.2}ms",
+                            "canary_rollback_p95_{p95:.2}ms_ratio_{p95_ratio:.2}_exceeded_baseline_{:.2}",
                             self.canary_baseline_p95
                         ),
                     });
@@ -210,11 +213,11 @@ impl HomeostaticController {
         }
 
         // 3. Closed-loop SLA homeostasis (shed load if hot, expand depth if plenty of headroom)
-        if p95 > target_ms * 0.85 {
-            self.begin_canary(p95);
+        if p95_ratio > 0.85 {
+            self.begin_canary(p95_ratio);
             self.profile.k_wake = ((self.profile.k_wake as f32 * 0.75) as usize).max(16);
             self.profile.wake_threshold = (self.profile.wake_threshold + 0.05).min(0.65);
-            if p95 > target_ms * 1.25 && self.profile.max_hops > 1 {
+            if p95_ratio > 1.25 && self.profile.max_hops > 1 {
                 self.profile.max_hops -= 1;
             }
             self.reconfig_count += 1;
@@ -225,8 +228,8 @@ impl HomeostaticController {
                     "sla_load_shed_p95_{p95:.2}ms_target_{target_ms:.0}ms"
                 ),
             });
-        } else if p95 < target_ms * 0.25 && self.profile.k_wake < 96 {
-            self.begin_canary(p95);
+        } else if p95_ratio < 0.25 && self.profile.k_wake < 96 {
+            self.begin_canary(p95_ratio);
             self.profile.k_wake = (self.profile.k_wake + 12).min(96);
             self.profile.wake_threshold = (self.profile.wake_threshold - 0.03).max(0.24);
             self.profile.max_hops = 2;
@@ -243,11 +246,25 @@ impl HomeostaticController {
         None
     }
 
-    fn begin_canary(&mut self, baseline_p95: f64) {
+    fn begin_canary(&mut self, baseline_ratio: f64) {
         self.last_stable_profile = self.profile.clone();
         self.canary_active = true;
-        self.canary_baseline_p95 = baseline_p95.max(0.1);
+        self.canary_baseline_p95 = baseline_ratio.max(0.01);
         self.canary_samples_remaining = 4;
+    }
+
+    fn p95_sla_ratio(&self) -> f64 {
+        if self.window.is_empty() {
+            return 0.0;
+        }
+        let mut ratios: Vec<f64> = self
+            .window
+            .iter()
+            .map(|s| s.latency_ms / (s.sla_target_ms.max(1) as f64))
+            .collect();
+        ratios.sort_by(|a, b| a.total_cmp(b));
+        let idx = (((ratios.len() - 1) as f64) * 0.95).round() as usize;
+        ratios[idx.min(ratios.len() - 1)]
     }
 
     pub fn p50_latency(&self) -> f64 {

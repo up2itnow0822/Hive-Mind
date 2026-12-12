@@ -52,6 +52,7 @@ impl OpenAiEmbedder {
         let handle = std::thread::spawn(move || -> Option<Vec<f32>> {
             let client = reqwest::blocking::Client::builder()
                 .timeout(Duration::from_secs(5))
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .ok()?;
             let body = serde_json::json!({
@@ -121,6 +122,7 @@ impl OllamaEmbedder {
         let handle = std::thread::spawn(move || -> Option<Vec<f32>> {
             let client = reqwest::blocking::Client::builder()
                 .timeout(Duration::from_secs(5))
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .ok()?;
             let resp = client

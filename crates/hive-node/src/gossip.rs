@@ -1,10 +1,13 @@
 use std::time::Duration;
 
-use hive_core::{now_unix_secs, CoarseRoutingManifest, DefensiveAntibody, FederatedLearningAggregator};
+use hive_core::{
+    now_unix_secs, validate_outbound_url, CoarseRoutingManifest, DefensiveAntibody,
+    FederatedLearningAggregator,
+};
 
 use crate::api::AppState;
 
-/// Signs an outbound peer-to-peer POST request with Ed25519 mutual-auth headers.
+/// Signs an outbound peer-to-peer POST request with replay-resistant Ed25519 mutual-auth headers.
 pub async fn signed_post_json<T: serde::Serialize>(
     state: &AppState,
     endpoint_base: &str,
@@ -13,9 +16,12 @@ pub async fn signed_post_json<T: serde::Serialize>(
 ) -> Result<reqwest::Response, reqwest::Error> {
     let body_bytes = serde_json::to_vec(payload).unwrap_or_default();
     let ts = now_unix_secs();
+    let nonce = uuid::Uuid::new_v4().to_string();
     let (node_id, pub_key, sig) = {
         let node = state.node.read().await;
-        let s = node.signer.sign_http_request("POST", path, ts, &body_bytes);
+        let s = node
+            .signer
+            .sign_http_request_with_nonce("POST", path, ts, &nonce, &body_bytes);
         (
             node.node_id.clone(),
             node.signer.public_key_hex().to_string(),
@@ -30,6 +36,7 @@ pub async fn signed_post_json<T: serde::Serialize>(
         .header("x-hive-node-id", node_id)
         .header("x-hive-pubkey", pub_key)
         .header("x-hive-timestamp", ts.to_string())
+        .header("x-hive-nonce", nonce)
         .header("x-hive-signature", sig)
         .body(body_bytes)
         .send()
@@ -37,8 +44,8 @@ pub async fn signed_post_json<T: serde::Serialize>(
 }
 
 /// Spawns a serverless background P2P gossip loop synchronizing:
-/// 1. Coarse DP routing manifests + Ed25519 peer identities
-/// 2. Serverless Gossip FL micro-policy averaging
+/// 1. Coarse DP routing manifests + Ed25519 peer identities (enforcing expected peer ID & pinned key)
+/// 2. Serverless Gossip FL micro-policy averaging (finite-checked & trust-gated)
 /// 3. Verified defensive antibodies & signed Vaccine Revocations
 pub fn spawn_gossip_loop(state: AppState, interval_secs: u64) {
     if interval_secs == 0 {
@@ -68,37 +75,64 @@ pub async fn gossip_once(state: &AppState) {
 
     let (local_antibodies, local_revocations) = {
         let node = state.node.read().await;
-        (
-            node.immune.antibodies.values().cloned().collect::<Vec<DefensiveAntibody>>(),
-            node.revocations.values().cloned().collect::<Vec<_>>(),
-        )
+        let abs: Vec<DefensiveAntibody> = node
+            .immune
+            .antibodies
+            .values()
+            .filter(|ab| {
+                let linked = ab.antibody_id.strip_prefix("ab-").unwrap_or(&ab.antibody_id);
+                !node.immune.is_vaccine_revoked(linked)
+                    && !node.immune.is_vaccine_revoked(&ab.fingerprint)
+            })
+            .cloned()
+            .collect();
+        (abs, node.revocations.values().cloned().collect::<Vec<_>>())
     };
 
-    for (_peer_id, ep) in peers {
-        // 1. Refresh DP coarse routing manifest
+    for (expected_peer_id, ep) in peers {
+        if validate_outbound_url(&ep, state.allow_private_net).is_err() {
+            continue;
+        }
+        // 1. Refresh DP coarse routing manifest (must match expected_peer_id and never rotate pinned key)
         let manifest_url = format!("{}/v1/federation/manifest", ep.trim_end_matches('/'));
         if let Ok(resp) = state.http.get(&manifest_url).send().await {
             if let Ok(m) = resp.json::<CoarseRoutingManifest>().await {
-                let mut node = state.node.write().await;
-                if m.node_id != node.node_id {
-                    node.register_peer_manifest(m);
+                if m.node_id == expected_peer_id {
+                    let mut node = state.node.write().await;
+                    if m.node_id != node.node_id {
+                        if let Err(err) = node.register_peer_manifest(m) {
+                            tracing::warn!(peer = %expected_peer_id, error = %err, "rejected suspicious peer manifest");
+                        }
+                    }
+                } else {
+                    tracing::warn!(
+                        expected = %expected_peer_id,
+                        got = %m.node_id,
+                        "gossip manifest node_id mismatch; ignoring"
+                    );
                 }
             }
         }
 
-        // 2. Serverless Gossip FL policy merge from peer status
+        // 2. Serverless Gossip FL policy merge from peer status (matching peer ID, non-shunned, trusted when auth required)
         let status_url = format!("{}/v1/status", ep.trim_end_matches('/'));
         if let Ok(resp) = state.http.get(&status_url).send().await {
             if let Ok(st) = resp.json::<hive_core::NodeStatus>().await {
-                let mut node = state.node.write().await;
-                if st.node_id != node.node_id && !node.immune.is_peer_shunned(&st.node_id) {
-                    let merged = FederatedLearningAggregator::gossip_merge(
-                        &node.theta_fed,
-                        &st.theta_fed,
-                        0.15,
-                    );
-                    let next_round = node.fl_round.max(st.fl_round);
-                    let _ = node.apply_global_policy(next_round, merged, 1.0);
+                if st.node_id == expected_peer_id && st.theta_fed.iter().all(|v| v.is_finite()) {
+                    let mut node = state.node.write().await;
+                    let allowed = st.node_id != node.node_id
+                        && !node.immune.is_peer_shunned(&st.node_id)
+                        && (!state.require_peer_auth
+                            || node.immune.trusted_peer_keys.contains_key(&st.node_id));
+                    if allowed {
+                        let merged = FederatedLearningAggregator::gossip_merge(
+                            &node.theta_fed,
+                            &st.theta_fed,
+                            0.15,
+                        );
+                        let next_round = node.fl_round.max(st.fl_round);
+                        let _ = node.apply_global_policy(next_round, merged, 1.0);
+                    }
                 }
             }
         }

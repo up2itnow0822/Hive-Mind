@@ -69,14 +69,31 @@ export class ForagerCoordinator {
     let foragersDispatched = 0;
     let pagesFetched = 0;
     let barrenBranchesAborted = 0;
+    let inFlight = 0;
+    const waiters: Array<() => void> = [];
+    const wakeAll = (): void => {
+      while (waiters.length > 0) {
+        waiters.shift()?.();
+      }
+    };
     const waggleDances: WaggleEvent[] = [];
     const allCandidates: ForageCandidate[] = [];
 
     const runWorker = async (): Promise<void> => {
       while (true) {
-        if (foragersDispatched >= this.config.maxForagers) return;
+        if (foragersDispatched >= this.config.maxForagers) {
+          wakeAll();
+          return;
+        }
         const task = queue.shift();
-        if (!task) return;
+        if (!task) {
+          if (inFlight === 0) {
+            wakeAll();
+            return;
+          }
+          await new Promise<void>((resolve) => waiters.push(resolve));
+          continue;
+        }
 
         let domain = "unknown";
         try {
@@ -90,52 +107,70 @@ export class ForagerCoordinator {
         }
         domainCounts.set(domain, dCount + 1);
         foragersDispatched++;
+        inFlight++;
 
-        const page = await this.fetcher.fetchPage(task.url, this.config.pageTimeoutMs);
-        if (!page) continue;
-        pagesFetched++;
+        try {
+          const page = await this.fetcher.fetchPage(task.url, this.config.pageTimeoutMs);
+          if (!page) continue;
+          pagesFetched++;
 
-        const out = extractForagerCandidates(
-          page,
-          queryTokens,
-          this.config.defaultKind,
-          extraTags
-        );
-        if (out.claims.length === 0) {
-          barrenBranchesAborted++;
-          continue;
-        }
-        allCandidates.push(...out.claims);
+          const out = extractForagerCandidates(
+            page,
+            queryTokens,
+            this.config.defaultKind,
+            extraTags
+          );
+          if (out.claims.length === 0) {
+            barrenBranchesAborted++;
+            continue;
+          }
+          allCandidates.push(...out.claims);
 
-        // Waggle Dance: rich high-yield vein recruits follow-up foragers to primary citations!
-        if (
-          out.yieldScore >= this.config.waggleThreshold &&
-          task.depth + 1 < this.config.maxDepth &&
-          out.followUpLinks.length > 0
-        ) {
-          const recruited: string[] = [];
-          for (const link of out.followUpLinks) {
-            if (recruited.length >= this.config.waggleRecruitBatch) break;
-            if (foragersDispatched + queue.length >= this.config.maxForagers) break;
-            if (!visited.has(link)) {
-              visited.add(link);
-              queue.unshift({ url: link, depth: task.depth + 1 }); // prioritize rich vein
-              recruited.push(link);
+          // Waggle Dance: rich high-yield vein recruits follow-up foragers to primary citations!
+          if (
+            out.yieldScore >= this.config.waggleThreshold &&
+            task.depth + 1 < this.config.maxDepth &&
+            out.followUpLinks.length > 0
+          ) {
+            const recruited: string[] = [];
+            for (const link of out.followUpLinks) {
+              if (recruited.length >= this.config.waggleRecruitBatch) break;
+              if (foragersDispatched + queue.length >= this.config.maxForagers) break;
+              let linkDomain = "";
+              try {
+                linkDomain = new URL(link).hostname;
+              } catch {
+                continue;
+              }
+              if ((domainCounts.get(linkDomain) ?? 0) >= this.config.maxRequestsPerDomain) {
+                continue;
+              }
+              if (!visited.has(link)) {
+                visited.add(link);
+                queue.unshift({ url: link, depth: task.depth + 1 }); // prioritize rich vein
+                recruited.push(link);
+              }
+            }
+            if (recruited.length > 0) {
+              waggleDances.push({
+                sourceUrl: out.url,
+                sourceDomain: out.domain,
+                yieldScore: out.yieldScore,
+                recruitedUrls: recruited,
+              });
+              wakeAll();
             }
           }
-          if (recruited.length > 0) {
-            waggleDances.push({
-              sourceUrl: out.url,
-              sourceDomain: out.domain,
-              yieldScore: out.yieldScore,
-              recruitedUrls: recruited,
-            });
+        } finally {
+          inFlight--;
+          if (queue.length === 0 && inFlight === 0) {
+            wakeAll();
           }
         }
       }
     };
 
-    const workerCount = Math.min(this.config.maxConcurrency, Math.max(1, queue.length));
+    const workerCount = Math.min(this.config.maxConcurrency, Math.max(1, this.config.maxForagers));
     await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
 
     // Pipe all gathered untrusted Temp candidates through Rust Guard-Bee Quarantine Gate

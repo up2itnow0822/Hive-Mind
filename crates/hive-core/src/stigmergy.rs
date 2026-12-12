@@ -100,6 +100,11 @@ impl StigmergyField {
             recommended_extra_foragers: extra_foragers,
             expires_at: now_unix_secs() + ttl_secs.max(10),
         };
+        let now = now_unix_secs();
+        self.waggle_board.retain(|s| s.expires_at > now);
+        if self.waggle_board.len() >= 64 {
+            self.waggle_board.remove(0);
+        }
         self.waggle_board.push(sig.clone());
         sig
     }

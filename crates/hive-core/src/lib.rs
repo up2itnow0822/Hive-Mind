@@ -24,8 +24,8 @@ pub use node::{
 };
 pub use reconfig::{HomeostaticController, IndexStrategy, RuntimeProfile, TelemetrySummary};
 pub use security::{
-    compile_safe_regex, validate_outbound_url, DefensiveAntibody, DifferentialPrivacy,
-    ImmuneRegistry, PrivacySentry, PromptInjectionGuard, ProvenanceSigner,
+    compile_safe_regex, is_overly_broad_regex, validate_outbound_url, DefensiveAntibody,
+    DifferentialPrivacy, ImmuneRegistry, PrivacySentry, PromptInjectionGuard, ProvenanceSigner,
 };
 pub use stigmergy::{StigmergyField, WaggleSignal};
 pub use store::{HiveStore, ImportedMemoryEntry};

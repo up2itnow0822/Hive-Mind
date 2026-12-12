@@ -493,7 +493,7 @@ fn bench_5_zero_privacy_leakage_audit() {
     let manifest = peer.publish_routing_manifest(None, 0.12, 99);
     // Verify manifest contains only coarse centroids (<= 4), never 100 raw per-memory embeddings
     let raw_embeddings_shared = manifest.dp_centroids.len() > 4;
-    requester.register_peer_manifest(manifest);
+    requester.register_peer_manifest(manifest).unwrap();
 
     let mut raw_secret_leaks = 0usize;
     let mut local_only_leaks = 0usize;
@@ -560,7 +560,8 @@ fn bench_6_collective_defense_immune_and_stix() {
         TlpMarking::TlpClear,
         2,
     );
-    vac.add_attestation("defender-c");
+    let peer_c = hive_core::ProvenanceSigner::generate_ephemeral("defender-c");
+    vac.attest_with_signer(&peer_c);
     vac.human_approved_for_public_export = true;
 
     let (dry_run, rules) = node_b

@@ -103,7 +103,13 @@ impl EngramActor {
         let now = now_unix_secs();
         let imp = importance.clamp(1, 10);
         let quantized = QuantizedVec::from_f32(&embedding);
-        let effective_tier = if imp == 10 { MemoryTier::Perm } else { tier };
+        let effective_tier = if tier == MemoryTier::Archived {
+            MemoryTier::Archived
+        } else if imp == 10 {
+            MemoryTier::Perm
+        } else {
+            tier
+        };
         let tier_locked = effective_tier == MemoryTier::Perm;
         let max_priv = TierEvolutionPolicy::max_privacy_for_tier(effective_tier);
         let capped_privacy = privacy_tier.min(max_priv);

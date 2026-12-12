@@ -68,9 +68,21 @@ struct Args {
     #[arg(long, default_value_t = false)]
     require_peer_auth: bool,
 
-    /// Allow private/LAN/loopback outbound peer & TAXII URLs (cloud metadata IPs are always blocked)
+    /// Allow private/LAN/loopback outbound peer URLs (cloud metadata IPs are always blocked)
     #[arg(long, default_value_t = true)]
     allow_private_net: bool,
+
+    /// Allow TAXII/MISP threat-intel pushes to private/LAN endpoints (defaults to false for SSRF safety)
+    #[arg(long, default_value_t = false)]
+    allow_private_intel_push: bool,
+
+    /// Optional bearer token protecting local/admin API routes and WebSocket stream (env: HIVE_API_TOKEN)
+    #[arg(long)]
+    api_token: Option<String>,
+
+    /// Optional directory allowlist confining `/v1/bridge/import-memory-db` (defaults to ~/.hive-mind)
+    #[arg(long)]
+    import_dir: Option<String>,
 }
 
 #[tokio::main]
@@ -103,11 +115,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .advertise_url
         .clone()
         .unwrap_or_else(|| format!("http://{}:{}", args.host, args.port));
-    let state = AppState::new_with_policy(
+    let api_token = args
+        .api_token
+        .or_else(|| std::env::var("HIVE_API_TOKEN").ok())
+        .filter(|s| !s.trim().is_empty());
+    let is_loopback_bind = matches!(args.host.as_str(), "127.0.0.1" | "::1" | "localhost");
+    if !is_loopback_bind && api_token.is_none() {
+        tracing::warn!(
+            host = %args.host,
+            "hived bound to non-loopback interface without --api-token / HIVE_API_TOKEN; set a token for production networks"
+        );
+    }
+    let import_dir = args.import_dir.map(std::path::PathBuf::from).or_else(|| {
+        std::env::var("HOME")
+            .ok()
+            .map(|h| std::path::PathBuf::from(h).join(".hive-mind"))
+    });
+    let state = AppState::new_with_config(
         node,
         self_endpoint.clone(),
         args.require_peer_auth,
         args.allow_private_net,
+        args.allow_private_intel_push,
+        api_token,
+        import_dir,
     );
 
     // Best-effort initial peer discovery + key pinning if --peers provided
@@ -125,21 +156,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 tokio::time::sleep(std::time::Duration::from_millis(500 * (attempt + 1))).await;
                 let mut connected = 0usize;
                 for peer_url in &peer_list {
+                    if hive_core::validate_outbound_url(peer_url, bg.allow_private_net).is_err() {
+                        tracing::warn!(peer = %peer_url, "skipping bootstrap peer blocked by SSRF policy");
+                        continue;
+                    }
                     let url = format!("{}/v1/federation/manifest", peer_url.trim_end_matches('/'));
                     if let Ok(resp) = bg.http.get(&url).send().await {
                         if let Ok(manifest) = resp.json::<hive_core::CoarseRoutingManifest>().await {
                             let pid = manifest.node_id.clone();
                             let pk = manifest.public_key_hex.clone();
-                            bg.peer_endpoints
-                                .write()
-                                .await
-                                .insert(pid.clone(), peer_url.clone());
                             let mut n = bg.node.write().await;
-                            n.register_peer_manifest(manifest);
-                            if !pk.is_empty() {
-                                let _ = n.pin_trusted_peer(pid, pk);
+                            if n.register_peer_manifest(manifest).is_ok() {
+                                if !pk.is_empty() {
+                                    let _ = n.pin_trusted_peer(pid.clone(), pk);
+                                }
+                                drop(n);
+                                bg.peer_endpoints
+                                    .write()
+                                    .await
+                                    .insert(pid, peer_url.clone());
+                                connected += 1;
                             }
-                            connected += 1;
                         }
                     }
                 }

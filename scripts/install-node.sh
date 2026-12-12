@@ -50,10 +50,10 @@ if command -v tailscale >/dev/null 2>&1; then
   fi
 fi
 
-echo "[hive-install] Starting hived ($NODE_ID) at http://${ADVERTISE_HOST}:${PORT} (UI: /ui)"
+echo "[hive-install] Starting hived ($NODE_ID) bound to ${ADVERTISE_HOST}:${PORT} (UI: http://${ADVERTISE_HOST}:${PORT}/ui)"
 exec "${INSTALL_DIR}/target/release/hived" \
   --node-id "$NODE_ID" \
-  --host 0.0.0.0 \
+  --host "$ADVERTISE_HOST" \
   --port "$PORT" \
   --advertise-url "http://${ADVERTISE_HOST}:${PORT}" \
   --db "${DATA_DIR}/${NODE_ID}.db" \

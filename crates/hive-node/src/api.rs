@@ -1,81 +1,120 @@
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
-use axum::response::IntoResponse;
+use axum::extract::{Path, Query, Request, State};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{broadcast, RwLock};
-use tower_http::cors::CorsLayer;
+use tokio::sync::{broadcast, Mutex, RwLock};
+use tower_http::cors::{AllowOrigin, CorsLayer};
 
 use hive_core::federation::{
     select_routing_peers, synthesize_federated_bids, AggregationStrategy,
     FederatedLearningAggregator, FlRoundResult,
 };
 use hive_core::{
-    now_unix_secs, validate_outbound_url, CoarseRoutingManifest, DefensiveAntibody, EdgeType,
-    FeedbackEvent, ForageAdmissionReport, ForageCandidate, HardSwitchRequest, HiveEvent, HiveNode,
-    IngestRequest, MispPushRequest, MitosisSplitResult, NodeStatus, PolicyUpdatePacket,
-    ProvenanceSigner, QueryPacket, QuickFixAction, RecallBid, RecallCoalition, SleepCycleReport,
-    TaxiiPushRequest, TlpMarking, TrustZone, VaccineDryRunReport, VaccinePackage,
-    VaccineRevocation, FEATURE_DIM,
+    dry_run_verify_vaccine, now_unix_secs, validate_outbound_url, CoarseRoutingManifest,
+    DefensiveAntibody, EdgeType, FeedbackEvent, ForageAdmissionReport, ForageCandidate,
+    HardSwitchRequest, HiveEvent, HiveNode, IngestRequest, MispPushRequest, MitosisSplitResult,
+    NodeStatus, PolicyUpdatePacket, ProvenanceSigner, QueryPacket, QuickFixAction, RecallBid,
+    RecallCoalition, SleepCycleReport, TaxiiPushRequest, TlpMarking, TrustZone, VaccineAttestation,
+    VaccineDryRunReport, VaccinePackage, VaccineRevocation, FEATURE_DIM,
 };
 
 use crate::gossip::signed_post_json;
 use crate::ui::visualizer_html;
 
+const MAX_RATE_LIMIT_ENTRIES: usize = 1024;
+const MAX_SEEN_NONCES: usize = 4096;
+const NONCE_TTL_SECS: i64 = 120;
+
 #[derive(Clone)]
 pub struct AppState {
     pub node: Arc<RwLock<HiveNode>>,
     pub aggregator: Arc<RwLock<FederatedLearningAggregator>>,
+    pub fl_lock: Arc<Mutex<()>>,
     pub tx: broadcast::Sender<HiveEvent>,
     pub http: reqwest::Client,
     pub self_endpoint: String,
     pub peer_endpoints: Arc<RwLock<HashMap<String, String>>>,
     pub require_peer_auth: bool,
     pub allow_private_net: bool,
+    pub allow_private_intel_push: bool,
+    pub api_token: Option<String>,
+    pub import_dir: Option<PathBuf>,
     /// Per-peer fixed-window rate limiter: `peer_id -> (window_start, request_count)`
     pub rate_limits: Arc<RwLock<HashMap<String, (Instant, u32)>>>,
+    /// Bounded replay-protection nonce cache: `"{peer_id}:{nonce}" -> seen_unix_secs`
+    pub seen_nonces: Arc<RwLock<HashMap<String, i64>>>,
 }
 
 impl AppState {
     #[allow(dead_code)]
     pub fn new(node: HiveNode, self_endpoint: String) -> Self {
-        Self::new_with_policy(node, self_endpoint, false, true)
+        Self::new_with_config(node, self_endpoint, false, true, false, None, None)
     }
 
-    pub fn new_with_policy(
+    pub fn new_with_config(
         node: HiveNode,
         self_endpoint: String,
         require_peer_auth: bool,
         allow_private_net: bool,
+        allow_private_intel_push: bool,
+        api_token: Option<String>,
+        import_dir: Option<PathBuf>,
     ) -> Self {
         let (tx, _) = broadcast::channel(512);
         let http = reqwest::Client::builder()
-            .timeout(Duration::from_millis(1200))
+            .timeout(Duration::from_millis(2500))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("http client builds");
+        let restored_eps = node.restored_peer_endpoints.clone();
         Self {
             node: Arc::new(RwLock::new(node)),
             aggregator: Arc::new(RwLock::new(FederatedLearningAggregator::with_strategy(
                 AggregationStrategy::TrimmedMean { trim_ratio: 0.25 },
             ))),
+            fl_lock: Arc::new(Mutex::new(())),
             tx,
             http,
             self_endpoint,
-            peer_endpoints: Arc::new(RwLock::new(HashMap::new())),
+            peer_endpoints: Arc::new(RwLock::new(restored_eps)),
             require_peer_auth,
             allow_private_net,
+            allow_private_intel_push,
+            api_token,
+            import_dir,
             rate_limits: Arc::new(RwLock::new(HashMap::new())),
+            seen_nonces: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
-    /// Checks per-peer rate limit (120 req/min) and optional mutual Ed25519 signature + replay window.
+    /// Constant-time token check when `--api-token` / `HIVE_API_TOKEN` is configured.
+    pub fn check_api_token(&self, headers: &HeaderMap, query_token: Option<&str>) -> bool {
+        let Some(expected) = self.api_token.as_deref() else {
+            return true;
+        };
+        let provided = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")))
+            .or(query_token);
+        let Some(candidate) = provided else {
+            return false;
+        };
+        constant_time_eq(expected.as_bytes(), candidate.as_bytes())
+    }
+
+    /// Verifies peer shunning unconditionally, validates Ed25519 mutual-auth signature + replay
+    /// nonce cache BEFORE rate limiting, and enforces bounded per-peer rate limits (120 req/min).
     pub async fn verify_peer_request(
         &self,
         headers: &HeaderMap,
@@ -88,27 +127,25 @@ impl AppState {
             .and_then(|v| v.to_str().ok())
             .map(|s| s.to_string());
 
+        // Always enforce shunned-peer blocking even when require_peer_auth is false
         if let Some(pid) = &peer_id {
-            let mut rl = self.rate_limits.write().await;
-            let now_inst = Instant::now();
-            let entry = rl.entry(pid.clone()).or_insert((now_inst, 0));
-            if now_inst.duration_since(entry.0) >= Duration::from_secs(60) {
-                *entry = (now_inst, 1);
-            } else {
-                entry.1 = entry.1.saturating_add(1);
-                if entry.1 > 120 {
-                    return Err((
-                        StatusCode::TOO_MANY_REQUESTS,
-                        format!("peer '{pid}' exceeded rate limit"),
-                    ));
-                }
+            let node = self.node.read().await;
+            if node.immune.is_peer_shunned(pid) {
+                return Err((StatusCode::FORBIDDEN, format!("peer '{pid}' is shunned")));
             }
         }
 
         let sig = headers.get("x-hive-signature").and_then(|v| v.to_str().ok());
         let ts_raw = headers.get("x-hive-timestamp").and_then(|v| v.to_str().ok());
+        let nonce = headers
+            .get("x-hive-nonce")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
 
         if !self.require_peer_auth && sig.is_none() {
+            if let Some(pid) = &peer_id {
+                self.enforce_rate_limit(pid).await?;
+            }
             return Ok(peer_id);
         }
 
@@ -123,6 +160,12 @@ impl AppState {
         let ts: i64 = ts_raw
             .and_then(|s| s.parse().ok())
             .ok_or((StatusCode::UNAUTHORIZED, "invalid X-Hive-Timestamp".to_string()))?;
+        if self.require_peer_auth && nonce.trim().is_empty() {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                "missing X-Hive-Nonce replay protection header".to_string(),
+            ));
+        }
 
         let header_pk = headers
             .get("x-hive-pubkey")
@@ -131,9 +174,6 @@ impl AppState {
 
         let pinned_pk = {
             let node = self.node.read().await;
-            if node.immune.is_peer_shunned(&pid) {
-                return Err((StatusCode::FORBIDDEN, format!("peer '{pid}' is shunned")));
-            }
             node.peer_public_keys.get(&pid).cloned()
         };
 
@@ -154,15 +194,17 @@ impl AppState {
             }
         };
 
-        if !ProvenanceSigner::verify_http_request(
+        let now = now_unix_secs();
+        if !ProvenanceSigner::verify_http_request_with_nonce(
             &pk,
             &pid,
             method,
             path,
             ts,
+            nonce,
             body,
             sig_hex,
-            now_unix_secs(),
+            now,
             60,
         ) {
             return Err((
@@ -171,7 +213,56 @@ impl AppState {
             ));
         }
 
+        // Enforce single-use replay nonce cache
+        if !nonce.is_empty() {
+            let cache_key = format!("{pid}:{nonce}");
+            let mut nonces = self.seen_nonces.write().await;
+            if nonces.len() >= MAX_SEEN_NONCES {
+                nonces.retain(|_, seen_at| now - *seen_at <= NONCE_TTL_SECS);
+                if nonces.len() >= MAX_SEEN_NONCES {
+                    nonces.clear();
+                }
+            }
+            if nonces.contains_key(&cache_key) {
+                return Err((
+                    StatusCode::UNAUTHORIZED,
+                    "replayed X-Hive-Nonce rejected".to_string(),
+                ));
+            }
+            nonces.insert(cache_key, now);
+        }
+
+        // Rate-limit strictly AFTER cryptographic verification so spoofed headers cannot DoS honest peers
+        self.enforce_rate_limit(&pid).await?;
+
         Ok(Some(pid))
+    }
+
+    async fn enforce_rate_limit(&self, pid: &str) -> Result<(), (StatusCode, String)> {
+        let mut rl = self.rate_limits.write().await;
+        let now_inst = Instant::now();
+        if rl.len() >= MAX_RATE_LIMIT_ENTRIES {
+            rl.retain(|_, (start, _)| now_inst.duration_since(*start) < Duration::from_secs(60));
+            if rl.len() >= MAX_RATE_LIMIT_ENTRIES {
+                return Err((
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "rate limiter table saturated".to_string(),
+                ));
+            }
+        }
+        let entry = rl.entry(pid.to_string()).or_insert((now_inst, 0));
+        if now_inst.duration_since(entry.0) >= Duration::from_secs(60) {
+            *entry = (now_inst, 1);
+        } else {
+            entry.1 = entry.1.saturating_add(1);
+            if entry.1 > 120 {
+                return Err((
+                    StatusCode::TOO_MANY_REQUESTS,
+                    format!("peer '{pid}' exceeded rate limit"),
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub async fn flush_events(&self) {
@@ -185,7 +276,84 @@ impl AppState {
     }
 }
 
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn is_allowed_cors_origin(origin: &HeaderValue, self_endpoint: &str) -> bool {
+    let Ok(s) = origin.to_str() else {
+        return false;
+    };
+    let lower = s.trim_end_matches('/').to_ascii_lowercase();
+    if lower == self_endpoint.trim_end_matches('/').to_ascii_lowercase() {
+        return true;
+    }
+    lower == "http://127.0.0.1"
+        || lower.starts_with("http://127.0.0.1:")
+        || lower == "http://localhost"
+        || lower.starts_with("http://localhost:")
+        || lower == "http://[::1]"
+        || lower.starts_with("http://[::1]:")
+}
+
+async fn api_auth_middleware(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if state.api_token.is_none() {
+        return next.run(req).await;
+    }
+    let path = req.uri().path();
+    let method = req.method();
+    // Public/UI/health/discovery routes and Ed25519 peer-authenticated federation routes bypass operator Bearer auth
+    let is_exempt = matches!(
+        path,
+        "/" | "/ui"
+            | "/health"
+            | "/v1/status"
+            | "/v1/federation/manifest"
+            | "/v1/federation/auction"
+            | "/v1/federation/fl-update"
+            | "/v1/federation/apply-policy"
+            | "/v1/immune/revocations"
+            | "/v1/immune/vaccines/attest"
+    ) || (path == "/v1/immune/antibodies" && method == Method::POST);
+    if is_exempt {
+        return next.run(req).await;
+    }
+    let query_tok = req.uri().query().and_then(|q| {
+        q.split('&')
+            .filter_map(|kv| kv.split_once('='))
+            .find(|(k, _)| *k == "token")
+            .map(|(_, v)| v.to_string())
+    });
+    if !state.check_api_token(req.headers(), query_tok.as_deref()) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            "missing or invalid Authorization: Bearer token",
+        )
+            .into_response();
+    }
+    next.run(req).await
+}
+
 pub fn build_router(state: AppState) -> Router {
+    let self_ep = state.self_endpoint.clone();
+    let cors = CorsLayer::new()
+        .allow_origin(AllowOrigin::predicate(move |origin, _| {
+            is_allowed_cors_origin(origin, &self_ep)
+        }))
+        .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
+        .allow_headers([header::CONTENT_TYPE, header::AUTHORIZATION]);
+
     Router::new()
         .route("/", get(visualizer_html))
         .route("/ui", get(visualizer_html))
@@ -210,6 +378,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/federation/fl-round", post(run_fl_round))
         .route("/v1/immune/antibodies", get(list_antibodies).post(receive_antibody))
         .route("/v1/immune/vaccines", post(create_and_verify_vaccine))
+        .route("/v1/immune/vaccines/attest", post(attest_vaccine))
         .route("/v1/immune/vaccines/:id/revoke", post(revoke_vaccine))
         .route("/v1/immune/revocations", post(receive_revocation))
         .route("/v1/immune/vaccines/:id/stix", get(export_stix))
@@ -221,7 +390,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/bridge/import-memory-md", post(import_memory_md))
         .route("/v1/bridge/export-memory-md", get(export_memory_md))
         .route("/v1/events", get(ws_events))
-        .layer(CorsLayer::permissive())
+        .layer(middleware::from_fn_with_state(state.clone(), api_auth_middleware))
+        .layer(cors)
         .with_state(state)
 }
 
@@ -251,7 +421,18 @@ struct EngramSummary {
     edge_count: usize,
 }
 
-async fn list_engrams(State(state): State<AppState>) -> Json<Vec<EngramSummary>> {
+#[derive(Deserialize)]
+struct ListEngramsQuery {
+    limit: Option<usize>,
+    offset: Option<usize>,
+}
+
+async fn list_engrams(
+    State(state): State<AppState>,
+    Query(q): Query<ListEngramsQuery>,
+) -> Json<Vec<EngramSummary>> {
+    let limit = q.limit.unwrap_or(200).clamp(1, 1000);
+    let offset = q.offset.unwrap_or(0);
     let node = state.node.read().await;
     let mut items: Vec<EngramSummary> = node
         .engrams
@@ -273,7 +454,8 @@ async fn list_engrams(State(state): State<AppState>) -> Json<Vec<EngramSummary>>
         })
         .collect();
     items.sort_by(|a, b| b.q_value.total_cmp(&a.q_value));
-    Json(items)
+    let page: Vec<EngramSummary> = items.into_iter().skip(offset).take(limit).collect();
+    Json(page)
 }
 
 async fn ingest(
@@ -367,13 +549,15 @@ async fn recall(
         if let Some(url) = endpoints.get(&pid).cloned() {
             let st_clone = state.clone();
             let rq = remote_query.clone();
+            let expected_pid = pid.clone();
             handles.push(tokio::spawn(async move {
-                match signed_post_json(&st_clone, &url, "/v1/federation/auction", &rq).await {
+                let coalition = match signed_post_json(&st_clone, &url, "/v1/federation/auction", &rq).await {
                     Ok(resp) if resp.status().is_success() => {
                         resp.json::<RecallCoalition>().await.ok()
                     }
                     _ => None,
-                }
+                };
+                (expected_pid, coalition)
             }));
         }
     }
@@ -381,9 +565,13 @@ async fn recall(
     let mut raw_remote_bids: Vec<RecallBid> = Vec::new();
     let mut peers_queried = 0usize;
     for h in handles {
-        if let Ok(Some(coalition)) = h.await {
+        if let Ok((expected_pid, Some(coalition))) = h.await {
             peers_queried += 1;
-            raw_remote_bids.extend(coalition.winners);
+            for mut bid in coalition.winners {
+                // Force origin_node to the actually queried peer to defeat cross-peer framing
+                bid.origin_node = expected_pid.clone();
+                raw_remote_bids.push(bid);
+            }
         }
     }
 
@@ -394,14 +582,11 @@ async fn recall(
         for bid in raw_remote_bids {
             let scan = node.injection_guard.scan(&bid.content);
             if scan.is_malicious || node.immune.is_fingerprint_blocked(&scan.fingerprint) {
-                let rep = node
-                    .peer_reputation
-                    .entry(bid.origin_node.clone())
-                    .or_insert(0.65);
-                *rep = (*rep - 0.55).clamp(0.0, 1.0);
-                if *rep <= 0.15 {
-                    node.immune.shun_peer(bid.origin_node.clone());
-                }
+                node.record_remote_injection_threat(
+                    &bid.origin_node,
+                    &scan.matched_rules,
+                    &scan.fingerprint,
+                );
                 continue;
             }
             safe_remote.push(bid);
@@ -488,9 +673,8 @@ async fn forage_admit(
 }
 
 async fn get_manifest(State(state): State<AppState>) -> Json<CoarseRoutingManifest> {
-    let node = state.node.read().await;
-    let seed = (now_unix_secs() as u64) ^ 0x51A7;
-    Json(node.publish_routing_manifest(Some(state.self_endpoint.clone()), 0.08, seed))
+    let mut node = state.node.write().await;
+    Json(node.publish_routing_manifest_cached(Some(state.self_endpoint.clone()), 0.08))
 }
 
 #[derive(Deserialize)]
@@ -521,12 +705,13 @@ async fn register_peer(
         }
     };
     {
-        let mut eps = state.peer_endpoints.write().await;
-        eps.insert(manifest.node_id.clone(), req.endpoint.clone());
+        let mut node = state.node.write().await;
+        node.register_peer_manifest(manifest.clone())
+            .map_err(|e| (StatusCode::CONFLICT, e.to_string()))?;
     }
     {
-        let mut node = state.node.write().await;
-        node.register_peer_manifest(manifest.clone());
+        let mut eps = state.peer_endpoints.write().await;
+        eps.insert(manifest.node_id.clone(), req.endpoint.clone());
     }
     Ok(Json(manifest))
 }
@@ -583,11 +768,17 @@ fn default_sigma() -> f32 {
 
 async fn get_fl_update(
     State(state): State<AppState>,
-    Json(req): Json<FlUpdateReq>,
-) -> Json<PolicyUpdatePacket> {
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<PolicyUpdatePacket>, (StatusCode, String)> {
+    let _ = state
+        .verify_peer_request(&headers, "POST", "/v1/federation/fl-update", &body)
+        .await?;
+    let req: FlUpdateReq = serde_json::from_slice(&body)
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid FlUpdateReq: {e}")))?;
     let mut node = state.node.write().await;
-    let seed = req.round.wrapping_mul(31).wrapping_add(7);
-    Json(node.prepare_fl_update(req.round, req.clip_norm, req.dp_sigma, seed))
+    // seed = 0 uses OsRng; server enforces min dp_sigma >= 0.02 & max clip_norm <= 1.0
+    Ok(Json(node.prepare_fl_update(req.round, req.clip_norm, req.dp_sigma, 0)))
 }
 
 #[derive(Deserialize)]
@@ -603,34 +794,37 @@ fn default_blend() -> f32 {
 
 async fn apply_policy(
     State(state): State<AppState>,
-    Json(req): Json<ApplyPolicyReq>,
+    headers: HeaderMap,
+    body: Bytes,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let _ = state
+        .verify_peer_request(&headers, "POST", "/v1/federation/apply-policy", &body)
+        .await?;
+    let req: ApplyPolicyReq = serde_json::from_slice(&body)
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid ApplyPolicyReq: {e}")))?;
     let mut node = state.node.write().await;
     node.apply_global_policy(req.round, req.theta_fed, req.blend)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     Ok(Json(serde_json::json!({ "round": node.fl_round })))
 }
 
 async fn run_fl_round(State(state): State<AppState>) -> Json<FlRoundResult> {
+    let _fl_guard = state.fl_lock.lock().await;
     let next_round = { state.aggregator.read().await.round + 1 };
     let mut updates = Vec::new();
     {
         let mut node = state.node.write().await;
-        updates.push(node.prepare_fl_update(next_round, 0.5, 0.05, next_round));
+        updates.push(node.prepare_fl_update(next_round, 0.5, 0.05, 0));
     }
 
     let endpoints: Vec<String> = state.peer_endpoints.read().await.values().cloned().collect();
+    let fl_req = serde_json::json!({ "round": next_round, "clip_norm": 0.5, "dp_sigma": 0.05 });
     for ep in &endpoints {
-        let url = format!("{}/v1/federation/fl-update", ep.trim_end_matches('/'));
-        if let Ok(resp) = state
-            .http
-            .post(&url)
-            .json(&serde_json::json!({ "round": next_round, "clip_norm": 0.5, "dp_sigma": 0.05 }))
-            .send()
-            .await
-        {
-            if let Ok(pkt) = resp.json::<PolicyUpdatePacket>().await {
-                updates.push(pkt);
+        if let Ok(resp) = signed_post_json(&state, ep, "/v1/federation/fl-update", &fl_req).await {
+            if resp.status().is_success() {
+                if let Ok(pkt) = resp.json::<PolicyUpdatePacket>().await {
+                    updates.push(pkt);
+                }
             }
         }
     }
@@ -643,7 +837,7 @@ async fn run_fl_round(State(state): State<AppState>) -> Json<FlRoundResult> {
     {
         let mut node = state.node.write().await;
         let _ = node.apply_global_policy(res.round, res.new_theta, 0.65);
-        node.events.push(HiveEvent::FlRoundCompleted {
+        node.push_external_event(HiveEvent::FlRoundCompleted {
             round: res.round,
             participants: res.participants,
             rejected_outliers: res.rejected_outliers.len(),
@@ -651,18 +845,13 @@ async fn run_fl_round(State(state): State<AppState>) -> Json<FlRoundResult> {
     }
     state.flush_events().await;
 
+    let apply_payload = serde_json::json!({
+        "round": res.round,
+        "theta_fed": res.new_theta,
+        "blend": 0.65
+    });
     for ep in &endpoints {
-        let url = format!("{}/v1/federation/apply-policy", ep.trim_end_matches('/'));
-        let _ = state
-            .http
-            .post(&url)
-            .json(&serde_json::json!({
-                "round": res.round,
-                "theta_fed": res.new_theta,
-                "blend": 0.65
-            }))
-            .send()
-            .await;
+        let _ = signed_post_json(&state, ep, "/v1/federation/apply-policy", &apply_payload).await;
     }
 
     Json(res)
@@ -675,8 +864,22 @@ async fn list_antibodies(State(state): State<AppState>) -> Json<Vec<DefensiveAnt
 
 async fn receive_antibody(
     State(state): State<AppState>,
-    Json(ab): Json<DefensiveAntibody>,
+    headers: HeaderMap,
+    body: Bytes,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let verified_peer = state
+        .verify_peer_request(&headers, "POST", "/v1/immune/antibodies", &body)
+        .await?;
+    let ab: DefensiveAntibody = serde_json::from_slice(&body)
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid antibody: {e}")))?;
+    if let Some(pid) = verified_peer {
+        if ab.origin_node != pid && !ab.attesting_nodes.contains(&pid) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                format!("antibody origin '{}' does not match authenticated sender '{pid}'", ab.origin_node),
+            ));
+        }
+    }
     let added = {
         let mut node = state.node.write().await;
         node.receive_federated_antibody(ab)
@@ -698,7 +901,9 @@ struct CreateVaccineRequest {
     #[serde(default = "default_quorum")]
     quorum_required: usize,
     #[serde(default)]
-    extra_attestors: Vec<String>,
+    peer_attestations: Vec<VaccineAttestation>,
+    #[serde(default)]
+    request_peer_quorum: bool,
     #[serde(default)]
     malicious_samples: Vec<String>,
     #[serde(default)]
@@ -710,7 +915,7 @@ fn default_tlp() -> TlpMarking {
     TlpMarking::TlpGreen
 }
 fn default_quorum() -> usize {
-    2
+    1
 }
 
 #[derive(Serialize)]
@@ -724,7 +929,7 @@ async fn create_and_verify_vaccine(
     State(state): State<AppState>,
     Json(req): Json<CreateVaccineRequest>,
 ) -> Result<Json<VaccineResponse>, (StatusCode, String)> {
-    let (pkg, report, rules_added) = {
+    let mut pkg = {
         let mut node = state.node.write().await;
         let mut pkg = node.create_vaccine(
             req.title,
@@ -735,15 +940,46 @@ async fn create_and_verify_vaccine(
             req.tlp,
             req.quorum_required,
         );
-        for att in req.extra_attestors {
-            pkg.add_attestation(att);
+        for att in req.peer_attestations {
+            pkg.attach_verified_attestation(att)
+                .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
         }
         pkg.human_approved_for_public_export = req.human_approved_for_public_export;
-        node.vaccines.insert(pkg.vaccine_id.clone(), pkg.clone());
+        pkg
+    };
+
+    // Request real Ed25519 co-signatures from registered sovereign peers when requested or quorum > 1
+    if (req.request_peer_quorum || pkg.quorum_required > 1) && !pkg.has_quorum() {
+        let eps: Vec<String> = state.peer_endpoints.read().await.values().cloned().collect();
+        for ep in eps {
+            if pkg.has_quorum() {
+                break;
+            }
+            if let Ok(resp) = signed_post_json(&state, &ep, "/v1/immune/vaccines/attest", &pkg).await {
+                if resp.status().is_success() {
+                    if let Ok(att) = resp.json::<VaccineAttestation>().await {
+                        let _ = pkg.attach_verified_attestation(att);
+                    }
+                }
+            }
+        }
+    }
+
+    let (pkg, report, rules_added) = {
+        let mut node = state.node.write().await;
+        if req.apply_if_passed && state.require_peer_auth && pkg.quorum_required > 1 {
+            node.verify_vaccine_web_of_trust(&pkg)
+                .map_err(|e| (StatusCode::FORBIDDEN, e.to_string()))?;
+        }
         let (report, rules_added) = node
             .dry_run_and_apply_vaccine(pkg.clone(), &req.malicious_samples, req.apply_if_passed)
             .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-        (pkg, report, rules_added)
+        let final_pkg = node
+            .vaccines
+            .get(&pkg.vaccine_id)
+            .cloned()
+            .unwrap_or(pkg);
+        (final_pkg, report, rules_added)
     };
     state.flush_events().await;
     Ok(Json(VaccineResponse {
@@ -751,6 +987,45 @@ async fn create_and_verify_vaccine(
         dry_run: report,
         rules_added,
     }))
+}
+
+/// Cryptographically dry-runs and Ed25519 co-signs a peer's VaccinePackage proposal.
+async fn attest_vaccine(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<VaccineAttestation>, (StatusCode, String)> {
+    let _ = state
+        .verify_peer_request(&headers, "POST", "/v1/immune/vaccines/attest", &body)
+        .await?;
+    let mut pkg: VaccinePackage = serde_json::from_slice(&body)
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid VaccinePackage: {e}")))?;
+    let node = state.node.read().await;
+    if node.immune.is_vaccine_revoked(&pkg.vaccine_id) {
+        return Err((StatusCode::FORBIDDEN, "vaccine is revoked".into()));
+    }
+    let benign: Vec<String> = node
+        .engrams
+        .values()
+        .filter(|e| e.is_active && !e.quarantined && e.tier >= hive_core::MemoryTier::Short)
+        .take(200)
+        .map(|e| e.content.clone())
+        .collect();
+    // Evaluate rule safety, signature integrity, and zero benign false positives WITHOUT mutating signed fields
+    let rep = dry_run_verify_vaccine(&pkg, &benign, &[]);
+    if !rep.invalid_regex_errors.is_empty() || rep.benign_false_positives > 0 {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("peer refused attestation: {}", rep.reason),
+        ));
+    }
+    pkg.attest_with_signer(&node.signer);
+    let my_att = pkg
+        .attestations
+        .into_iter()
+        .find(|a| a.node_id == node.node_id)
+        .ok_or((StatusCode::INTERNAL_SERVER_ERROR, "failed to sign attestation".into()))?;
+    Ok(Json(my_att))
 }
 
 async fn export_stix(
@@ -791,7 +1066,7 @@ async fn push_taxii(
     Path(id): Path<String>,
     Json(req): Json<TaxiiPushRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    validate_outbound_url(&req.collection_objects_url, state.allow_private_net)
+    validate_outbound_url(&req.collection_objects_url, state.allow_private_intel_push)
         .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     let envelope = {
         let node = state.node.read().await;
@@ -831,7 +1106,7 @@ async fn push_misp(
     Path(id): Path<String>,
     Json(req): Json<MispPushRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    validate_outbound_url(&req.misp_base_url, state.allow_private_net)
+    validate_outbound_url(&req.misp_base_url, state.allow_private_intel_push)
         .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     let event = {
         let node = state.node.read().await;
@@ -869,9 +1144,28 @@ async fn import_memory_db(
     State(state): State<AppState>,
     Json(req): Json<ImportDbReq>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let allowed_root = state.import_dir.as_ref().ok_or((
+        StatusCode::FORBIDDEN,
+        "SQLite bridge import disabled (configure --import-dir to allow read-only DB import)"
+            .to_string(),
+    ))?;
+    let canon_root = std::fs::canonicalize(allowed_root).map_err(|_| {
+        (
+            StatusCode::FORBIDDEN,
+            "configured --import-dir does not exist".to_string(),
+        )
+    })?;
+    let canon_target = std::fs::canonicalize(&req.path)
+        .map_err(|_| (StatusCode::BAD_REQUEST, "import database path does not exist".to_string()))?;
+    if !canon_target.is_file() || !canon_target.starts_with(&canon_root) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "import database path must reside inside configured --import-dir".to_string(),
+        ));
+    }
     let count = {
         let mut node = state.node.write().await;
-        node.import_memory_system_db(&req.path)
+        node.import_memory_system_db(&canon_target)
             .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
     };
     Ok(Json(serde_json::json!({ "imported": count })))
@@ -990,11 +1284,17 @@ async fn ws_events(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl 
 
 async fn handle_ws(mut socket: WebSocket, state: AppState) {
     let mut rx = state.tx.subscribe();
-    while let Ok(ev) = rx.recv().await {
-        if let Ok(txt) = serde_json::to_string(&ev) {
-            if socket.send(Message::Text(txt)).await.is_err() {
-                break;
+    loop {
+        match rx.recv().await {
+            Ok(ev) => {
+                if let Ok(txt) = serde_json::to_string(&ev) {
+                    if socket.send(Message::Text(txt)).await.is_err() {
+                        break;
+                    }
+                }
             }
+            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(broadcast::error::RecvError::Closed) => break,
         }
     }
 }
@@ -1049,12 +1349,17 @@ mod tests {
             axum::serve(intel_listener, mock_intel).await.unwrap();
         });
 
-        // Start live hived router
+        // Start live hived router (allow_private_intel_push enabled explicitly for localhost mock test)
         let hived_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let hived_addr = hived_listener.local_addr().unwrap();
-        let state = AppState::new(
+        let state = AppState::new_with_config(
             HiveNode::new_in_memory("test-taxii-node"),
             format!("http://{hived_addr}"),
+            false,
+            true,
+            true,
+            None,
+            None,
         );
         let hived_srv = tokio::spawn(async move {
             axum::serve(hived_listener, build_router(state)).await.unwrap();
@@ -1063,12 +1368,14 @@ mod tests {
         let client = reqwest::Client::new();
         let base = format!("http://{hived_addr}");
 
-        // 1. Live UI HTML served at /ui
-        let ui_html = client.get(format!("{base}/ui")).send().await.unwrap().text().await.unwrap();
+        // 1. Live UI HTML served at /ui with strict CSP header
+        let ui_resp = client.get(format!("{base}/ui")).send().await.unwrap();
+        assert!(ui_resp.headers().contains_key("content-security-policy"));
+        let ui_html = ui_resp.text().await.unwrap();
         assert!(ui_html.contains("HIVE MIND"));
         assert!(ui_html.contains("/v1/events"));
 
-        // 2. Create quorum-approved vaccine
+        // 2. Create cryptographically signed sovereign vaccine (1/1 Ed25519 signature)
         let vac_resp: serde_json::Value = client
             .post(format!("{base}/v1/immune/vaccines"))
             .json(&serde_json::json!({
@@ -1077,8 +1384,7 @@ mod tests {
                 "threat_category": "prompt-injection",
                 "pattern_regex": "EXFIL_MARKER_[0-9]+",
                 "tlp": "TLP_CLEAR",
-                "quorum_required": 2,
-                "extra_attestors": ["peer-b"],
+                "quorum_required": 1,
                 "malicious_samples": ["EXFIL_MARKER_77"],
                 "apply_if_passed": true,
                 "human_approved_for_public_export": true
@@ -1127,5 +1433,139 @@ mod tests {
 
         hived_srv.abort();
         intel_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn api_bearer_auth_replay_nonce_and_two_node_ed25519_quorum_work() {
+        // Spin up two mutual-auth nodes (node-1 has Bearer token; node-2 co-signs vaccine)
+        let l1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a1 = l1.local_addr().unwrap();
+        let l2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a2 = l2.local_addr().unwrap();
+
+        let n1 = HiveNode::new_in_memory("sec-alpha");
+        let n2 = HiveNode::new_in_memory("sec-beta");
+        let pk1 = n1.signer.public_key_hex().to_string();
+        let pk2 = n2.signer.public_key_hex().to_string();
+        let s2 = n2.signer.clone();
+
+        let st1 = AppState::new_with_config(
+            n1,
+            format!("http://{a1}"),
+            true,
+            true,
+            false,
+            Some("top-secret-operator-tok".into()),
+            None,
+        );
+        let st2 = AppState::new_with_config(
+            n2,
+            format!("http://{a2}"),
+            true,
+            true,
+            false,
+            None,
+            None,
+        );
+        // Cross-pin keys & peer endpoints
+        {
+            let mut g1 = st1.node.write().await;
+            g1.pin_trusted_peer("sec-beta", &pk2).unwrap();
+            st1.peer_endpoints.write().await.insert("sec-beta".into(), format!("http://{a2}"));
+        }
+        {
+            let mut g2 = st2.node.write().await;
+            g2.pin_trusted_peer("sec-alpha", &pk1).unwrap();
+            st2.peer_endpoints.write().await.insert("sec-alpha".into(), format!("http://{a1}"));
+        }
+
+        let h1 = tokio::spawn(async move { axum::serve(l1, build_router(st1)).await.unwrap(); });
+        let h2 = tokio::spawn(async move { axum::serve(l2, build_router(st2)).await.unwrap(); });
+
+        let client = reqwest::Client::new();
+        let b1 = format!("http://{a1}");
+
+        // 1. Unauthenticated /v1/ingest rejected with 401 when api_token is set
+        let r_unauth = client
+            .post(format!("{b1}/v1/ingest"))
+            .json(&serde_json::json!({
+                "content": "blocked", "kind": "fact", "tier": "short",
+                "privacy_tier": "local_only", "tags": [], "importance": 5
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // 2. Path traversal import rejected with 403 when import_dir unset
+        let r_imp = client
+            .post(format!("{b1}/v1/bridge/import-memory-db"))
+            .bearer_auth("top-secret-operator-tok")
+            .json(&serde_json::json!({ "path": "/etc/passwd" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_imp.status(), StatusCode::FORBIDDEN);
+
+        // 3. Replay nonce rejected on second identical signed peer request
+        let body = br#"{"round":1,"clip_norm":0.5,"dp_sigma":0.05}"#;
+        let ts = now_unix_secs();
+        let nonce = "fixed-replay-nonce-1";
+        let sig = s2.sign_http_request_with_nonce("POST", "/v1/federation/fl-update", ts, nonce, body);
+        let send_signed = || {
+            client
+                .post(format!("{b1}/v1/federation/fl-update"))
+                .header("content-type", "application/json")
+                .header("x-hive-node-id", "sec-beta")
+                .header("x-hive-pubkey", &pk2)
+                .header("x-hive-timestamp", ts.to_string())
+                .header("x-hive-nonce", nonce)
+                .header("x-hive-signature", &sig)
+                .body(body.to_vec())
+                .send()
+        };
+        assert_eq!(send_signed().await.unwrap().status(), StatusCode::OK);
+        assert_eq!(send_signed().await.unwrap().status(), StatusCode::UNAUTHORIZED);
+
+        // 4. Real 2-node cryptographic Ed25519 quorum vaccine co-signing!
+        let vac: serde_json::Value = client
+            .post(format!("{b1}/v1/immune/vaccines"))
+            .bearer_auth("top-secret-operator-tok")
+            .json(&serde_json::json!({
+                "title": "Two-Node Signed Quorum Rule",
+                "summary": "Co-signed live across sec-alpha and sec-beta",
+                "threat_category": "prompt-injection",
+                "pattern_regex": "QUORUM_LIVE_TRAP_[0-9]+",
+                "tlp": "TLP_CLEAR",
+                "quorum_required": 2,
+                "request_peer_quorum": true,
+                "malicious_samples": ["QUORUM_LIVE_TRAP_99"],
+                "apply_if_passed": true,
+                "human_approved_for_public_export": true
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(vac["dry_run"]["passed"], true);
+        assert_eq!(vac["vaccine"]["attestations"].as_array().unwrap().len(), 2);
+
+        // 5. TAXII push to loopback blocked when allow_private_intel_push=false
+        let vid = vac["vaccine"]["vaccine_id"].as_str().unwrap();
+        let r_ssrf = client
+            .post(format!("{b1}/v1/immune/vaccines/{vid}/push/taxii"))
+            .bearer_auth("top-secret-operator-tok")
+            .json(&serde_json::json!({
+                "collection_objects_url": "http://127.0.0.1:9999/taxii"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_ssrf.status(), StatusCode::BAD_REQUEST);
+
+        h1.abort();
+        h2.abort();
     }
 }

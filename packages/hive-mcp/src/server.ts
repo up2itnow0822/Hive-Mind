@@ -132,7 +132,7 @@ export const MCP_TOOLS = [
         pattern_regex: { type: "string" },
         tlp: { type: "string", enum: ["TLP_CLEAR", "TLP_GREEN", "TLP_AMBER", "TLP_RED"] },
         quorum_required: { type: "integer", minimum: 1 },
-        extra_attestors: { type: "array", items: { type: "string" } },
+        request_peer_quorum: { type: "boolean" },
         malicious_samples: { type: "array", items: { type: "string" } },
         apply_if_passed: { type: "boolean" },
         human_approved_for_public_export: { type: "boolean" },
@@ -281,25 +281,29 @@ export class HiveMcpServer {
 
   private async dispatchTool(name: string, args: Record<string, unknown>): Promise<unknown> {
     switch (name) {
-      case "hive_ingest":
+      case "hive_ingest": {
+        const rawImp = typeof args.importance === "number" && Number.isFinite(args.importance) ? args.importance : 5;
         return this.client.ingest({
           content: String(args.content ?? ""),
           kind: (args.kind as MemoryKind | undefined) ?? "fact",
           tier: (args.tier as MemoryTier | undefined) ?? "short",
           privacy_tier: (args.privacy_tier as PrivacyTier | undefined) ?? "local_only",
           tags: Array.isArray(args.tags) ? args.tags.map(String) : [],
-          importance: typeof args.importance === "number" ? args.importance : 5,
+          importance: Math.min(10, Math.max(1, Math.round(rawImp))),
         });
+      }
 
-      case "hive_recall":
+      case "hive_recall": {
+        const rawTopK = typeof args.top_k === "number" && Number.isFinite(args.top_k) ? args.top_k : 8;
         return this.client.recall({
           queryText: String(args.query_text ?? ""),
           sessionId: typeof args.session_id === "string" ? args.session_id : "mcp-session",
           tags: Array.isArray(args.tags) ? args.tags.map(String) : [],
           sla: (args.sla as SlaBudget | undefined) ?? "standard",
-          topK: typeof args.top_k === "number" ? args.top_k : 8,
+          topK: Math.min(50, Math.max(1, Math.round(rawTopK))),
           includePeers: typeof args.include_peers === "boolean" ? args.include_peers : true,
         });
+      }
 
       case "hive_feedback":
         return this.client.feedback({
@@ -326,7 +330,8 @@ export class HiveMcpServer {
       case "hive_forage": {
         const query = String(args.query ?? "");
         const mode = String(args.mode ?? "mock");
-        const maxForagers = typeof args.max_foragers === "number" ? args.max_foragers : 24;
+        const rawMax = typeof args.max_foragers === "number" && Number.isFinite(args.max_foragers) ? args.max_foragers : 24;
+        const maxForagers = Math.min(50, Math.max(1, Math.round(rawMax)));
         if (mode === "urls" && Array.isArray(args.urls) && args.urls.length > 0) {
           const coord = new ForagerCoordinator({
             fetcher: new LiveHttpFetcher(),
@@ -368,16 +373,18 @@ export class HiveMcpServer {
         return this.client.runSleep();
 
       case "hive_immune_vaccine": {
+        const rawQuorum =
+          typeof args.quorum_required === "number" && Number.isFinite(args.quorum_required)
+            ? Math.max(1, Math.round(args.quorum_required))
+            : 1;
         const res = await this.client.createVaccine({
           title: String(args.title ?? ""),
           summary: String(args.summary ?? ""),
           threat_category: String(args.threat_category ?? "prompt-injection"),
           pattern_regex: String(args.pattern_regex ?? ""),
           tlp: (args.tlp as TlpMarking | undefined) ?? "TLP_GREEN",
-          quorum_required: typeof args.quorum_required === "number" ? args.quorum_required : 2,
-          extra_attestors: Array.isArray(args.extra_attestors)
-            ? args.extra_attestors.map(String)
-            : [],
+          quorum_required: rawQuorum,
+          request_peer_quorum: Boolean(args.request_peer_quorum) || rawQuorum > 1,
           malicious_samples: Array.isArray(args.malicious_samples)
             ? args.malicious_samples.map(String)
             : [],

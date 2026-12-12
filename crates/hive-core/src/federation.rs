@@ -70,7 +70,8 @@ impl FederatedLearningAggregator {
         }
     }
 
-    /// Aggregates DP-protected policy deltas from participating nodes while rejecting outliers.
+    /// Aggregates DP-protected policy deltas from participating nodes while rejecting outliers,
+    /// deduplicating by node_id, filtering non-finite inputs, and L2-clipping deltas.
     pub fn aggregate_round(&mut self, updates: &[PolicyUpdatePacket]) -> FlRoundResult {
         if updates.is_empty() {
             return FlRoundResult {
@@ -82,18 +83,51 @@ impl FederatedLearningAggregator {
             };
         }
 
-        let (agg_delta, accepted, rejected) = match self.strategy {
+        // Deduplicate by node_id, reject non-finite vectors, and L2-clip incoming deltas to norm <= 1.0
+        let mut seen_nodes = HashSet::new();
+        let mut rejected_pre: Vec<String> = Vec::new();
+        let mut clean_updates: Vec<(String, u64, [f32; FEATURE_DIM])> = Vec::new();
+        for u in updates {
+            if !seen_nodes.insert(u.node_id.clone()) {
+                continue;
+            }
+            if u.delta_theta.iter().any(|v| !v.is_finite()) {
+                rejected_pre.push(u.node_id.clone());
+                continue;
+            }
+            let norm = u.delta_theta.iter().map(|v| v * v).sum::<f32>().sqrt();
+            let mut clipped = u.delta_theta;
+            if norm > 1.0 && norm.is_finite() {
+                let scale = 1.0 / norm;
+                for v in &mut clipped {
+                    *v *= scale;
+                }
+            }
+            clean_updates.push((u.node_id.clone(), u.sample_count.max(1), clipped));
+        }
+
+        if clean_updates.is_empty() {
+            return FlRoundResult {
+                round: self.round,
+                participants: updates.len(),
+                accepted_nodes: Vec::new(),
+                rejected_outliers: rejected_pre,
+                new_theta: self.global_theta,
+            };
+        }
+
+        let (agg_delta, accepted, mut rejected) = match self.strategy {
             AggregationStrategy::DpFedAvg | AggregationStrategy::Gossip => {
                 let mut sum = [0.0_f32; FEATURE_DIM];
                 let mut total_w = 0.0_f32;
                 let mut acc = Vec::new();
-                for u in updates {
-                    let w = (u.sample_count.max(1) as f32).min(100.0);
+                for (nid, samples, delta) in &clean_updates {
+                    let w = (*samples as f32).min(100.0);
                     for i in 0..FEATURE_DIM {
-                        sum[i] += u.delta_theta[i] * w;
+                        sum[i] += delta[i] * w;
                     }
                     total_w += w;
-                    acc.push(u.node_id.clone());
+                    acc.push(nid.clone());
                 }
                 for v in &mut sum {
                     *v /= total_w.max(1.0);
@@ -101,50 +135,66 @@ impl FederatedLearningAggregator {
                 (sum, acc, Vec::new())
             }
             AggregationStrategy::TrimmedMean { trim_ratio } => {
-                let n = updates.len();
-                let trim = ((n as f32) * trim_ratio.clamp(0.0, 0.4)).floor() as usize;
-                let mut agg = [0.0_f32; FEATURE_DIM];
-
-                // Compute coordinate-wise median first to identify whole-vector Byzantine outliers
+                let n = clean_updates.len();
+                // 1. Compute coordinate-wise median first to detect whole-vector Byzantine outliers
                 let mut medians = [0.0_f32; FEATURE_DIM];
                 for dim in 0..FEATURE_DIM {
-                    let mut vals: Vec<f32> = updates.iter().map(|u| u.delta_theta[dim]).collect();
+                    let mut vals: Vec<f32> = clean_updates.iter().map(|(_, _, d)| d[dim]).collect();
                     vals.sort_by(|a, b| a.total_cmp(b));
                     medians[dim] = vals[vals.len() / 2];
-                    let start = trim.min(vals.len().saturating_sub(1));
-                    let end = vals.len().saturating_sub(trim).max(start + 1);
-                    let slice = &vals[start..end];
-                    agg[dim] = slice.iter().sum::<f32>() / (slice.len() as f32);
                 }
 
-                // Flag nodes whose L2 distance to median exceeds 3x median distance
-                let dists: Vec<(usize, f32)> = updates
+                // 2. Partition into accepted vs rejected outliers (3x median L2 distance)
+                let dists: Vec<(usize, f32)> = clean_updates
                     .iter()
                     .enumerate()
-                    .map(|(i, u)| (i, l2_dist(&u.delta_theta, &medians)))
+                    .map(|(i, (_, _, d))| (i, l2_dist(d, &medians)))
                     .collect();
                 let mut sorted_d: Vec<f32> = dists.iter().map(|(_, d)| *d).collect();
                 sorted_d.sort_by(|a, b| a.total_cmp(b));
                 let med_dist = sorted_d[sorted_d.len() / 2].max(0.15);
+
+                let mut accepted_idx = Vec::new();
                 let mut accepted = Vec::new();
                 let mut rejected = Vec::new();
                 for (i, d) in dists {
-                    if d > med_dist * 3.0 {
-                        rejected.push(updates[i].node_id.clone());
+                    if n >= 3 && d > med_dist * 3.0 {
+                        rejected.push(clean_updates[i].0.clone());
                     } else {
-                        accepted.push(updates[i].node_id.clone());
+                        accepted_idx.push(i);
+                        accepted.push(clean_updates[i].0.clone());
+                    }
+                }
+
+                // 3. Aggregate strictly over accepted_idx (using coordinate-wise median fallback when trim == 0 & N >= 3)
+                let mut agg = [0.0_f32; FEATURE_DIM];
+                if !accepted_idx.is_empty() {
+                    let m = accepted_idx.len();
+                    let trim = ((m as f32) * trim_ratio.clamp(0.0, 0.4)).floor() as usize;
+                    for dim in 0..FEATURE_DIM {
+                        let mut vals: Vec<f32> =
+                            accepted_idx.iter().map(|&i| clean_updates[i].2[dim]).collect();
+                        vals.sort_by(|a, b| a.total_cmp(b));
+                        if trim == 0 && m >= 3 {
+                            agg[dim] = vals[m / 2];
+                        } else {
+                            let start = trim.min(m.saturating_sub(1));
+                            let end = m.saturating_sub(trim).max(start + 1);
+                            let slice = &vals[start..end];
+                            agg[dim] = slice.iter().sum::<f32>() / (slice.len() as f32);
+                        }
                     }
                 }
                 (agg, accepted, rejected)
             }
             AggregationStrategy::MultiKrum { f_byzantine } => {
-                let n = updates.len();
+                let n = clean_updates.len();
                 let keep_neighbors = n.saturating_sub(f_byzantine + 2).max(1);
                 let mut scores: Vec<(usize, f32)> = (0..n)
                     .map(|i| {
                         let mut ds: Vec<f32> = (0..n)
                             .filter(|&j| j != i)
-                            .map(|j| l2_dist_sq(&updates[i].delta_theta, &updates[j].delta_theta))
+                            .map(|j| l2_dist_sq(&clean_updates[i].2, &clean_updates[j].2))
                             .collect();
                         ds.sort_by(|a, b| a.total_cmp(b));
                         let s: f32 = ds.into_iter().take(keep_neighbors).sum();
@@ -159,11 +209,11 @@ impl FederatedLearningAggregator {
                 for (rank, (idx, _)) in scores.into_iter().enumerate() {
                     if rank < m {
                         for d in 0..FEATURE_DIM {
-                            agg[d] += updates[idx].delta_theta[d];
+                            agg[d] += clean_updates[idx].2[d];
                         }
-                        accepted.push(updates[idx].node_id.clone());
+                        accepted.push(clean_updates[idx].0.clone());
                     } else {
-                        rejected.push(updates[idx].node_id.clone());
+                        rejected.push(clean_updates[idx].0.clone());
                     }
                 }
                 for v in &mut agg {
@@ -173,10 +223,12 @@ impl FederatedLearningAggregator {
             }
         };
 
+        rejected.extend(rejected_pre);
         self.round += 1;
         for i in 0..FEATURE_DIM {
+            let delta_i = if agg_delta[i].is_finite() { agg_delta[i] } else { 0.0 };
             self.global_theta[i] =
-                (self.global_theta[i] + self.learning_rate * agg_delta[i]).clamp(-5.0, 5.0);
+                (self.global_theta[i] + self.learning_rate * delta_i).clamp(-5.0, 5.0);
         }
 
         FlRoundResult {
@@ -188,12 +240,16 @@ impl FederatedLearningAggregator {
         }
     }
 
-    /// Serverless peer-to-peer Gossip averaging (no central coordinator required).
+    /// Serverless peer-to-peer Gossip averaging (rejecting non-finite or out-of-range peer vectors).
     pub fn gossip_merge(local_theta: &[f32; FEATURE_DIM], peer_theta: &[f32; FEATURE_DIM], alpha: f32) -> [f32; FEATURE_DIM] {
-        let a = alpha.clamp(0.0, 0.5);
+        if peer_theta.iter().any(|v| !v.is_finite()) {
+            return *local_theta;
+        }
+        let a = if alpha.is_finite() { alpha.clamp(0.0, 0.5) } else { 0.0 };
         let mut out = [0.0_f32; FEATURE_DIM];
         for i in 0..FEATURE_DIM {
-            out[i] = (1.0 - a) * local_theta[i] + a * peer_theta[i];
+            let peer_v = peer_theta[i].clamp(-5.0, 5.0);
+            out[i] = ((1.0 - a) * local_theta[i] + a * peer_v).clamp(-5.0, 5.0);
         }
         out
     }
@@ -310,9 +366,12 @@ pub fn synthesize_federated_bids(
         all_scored.push((score, b));
     }
 
-    // Count corroborating peers for near-identical remote insights
-    let mut normalized_counts: HashMap<String, usize> = HashMap::new();
+    // Count distinct corroborating peers for near-identical remote insights (prevents single-peer spoofing)
+    let mut normalized_peers: HashMap<String, HashSet<String>> = HashMap::new();
     for rb in &remote_bids {
+        if !rb.bid_score.is_finite() {
+            continue;
+        }
         let key = rb
             .content
             .split_whitespace()
@@ -320,11 +379,14 @@ pub fn synthesize_federated_bids(
             .collect::<Vec<_>>()
             .join(" ")
             .to_ascii_lowercase();
-        *normalized_counts.entry(key).or_insert(0) += 1;
+        normalized_peers
+            .entry(key)
+            .or_default()
+            .insert(rb.origin_node.clone());
     }
 
     for rb in remote_bids {
-        if suppressed_remote_ids.contains(&rb.engram_id) {
+        if !rb.bid_score.is_finite() || suppressed_remote_ids.contains(&rb.engram_id) {
             continue;
         }
         let rep = if rb.origin_node == local_node_id {
@@ -342,9 +404,9 @@ pub fn synthesize_federated_bids(
             .collect::<Vec<_>>()
             .join(" ")
             .to_ascii_lowercase();
-        let corrob = normalized_counts.get(&key).copied().unwrap_or(1);
+        let corrob = normalized_peers.get(&key).map(|s| s.len()).unwrap_or(1);
         let corrob_bonus = 1.0 + 0.15 * ((corrob.saturating_sub(1)).min(3) as f32);
-        let score = rb.bid_score * rep * corrob_bonus;
+        let score = rb.bid_score.clamp(0.0, 10.0) * rep * corrob_bonus;
         all_scored.push((score, rb));
     }
 
@@ -469,5 +531,25 @@ mod tests {
         assert!(res_tm
             .rejected_outliers
             .contains(&"byzantine-evil".to_string()));
+
+        // N=3 Byzantine defense (2 honest + 1 extreme poison) must reject outlier and preserve honest sign
+        let small_mesh = vec![packets[0].clone(), packets[1].clone(), packets[4].clone()];
+        let mut agg_small = FederatedLearningAggregator::with_strategy(
+            AggregationStrategy::TrimmedMean { trim_ratio: 0.25 },
+        );
+        let before_small = agg_small.global_theta[0];
+        let res_small = agg_small.aggregate_round(&small_mesh);
+        assert!(res_small
+            .rejected_outliers
+            .contains(&"byzantine-evil".to_string()));
+        assert!(res_small.new_theta[0] > before_small);
+
+        // Non-finite NaN/Inf gradients rejected safely
+        let mut nan_pkt = packets[0].clone();
+        nan_pkt.node_id = "nan-evil".into();
+        nan_pkt.delta_theta[0] = f32::NAN;
+        let res_nan = agg_small.aggregate_round(&[packets[0].clone(), nan_pkt]);
+        assert!(res_nan.rejected_outliers.contains(&"nan-evil".to_string()));
+        assert!(res_nan.new_theta.iter().all(|v| v.is_finite()));
     }
 }
