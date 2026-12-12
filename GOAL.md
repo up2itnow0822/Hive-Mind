@@ -1,11 +1,11 @@
 <!-- ue:goal v1 -->
-# Goal: HIVE MIND Commercial & Enterprise Readiness (v1.1.1 → v1.2.0 → v2.0.0)
+# Goal: HIVE MIND Commercial & Enterprise Readiness (v1.1.2 → v1.2.0 → v2.0.0)
 
 **Status:** active
 **Phase:** iterating
-**Current version:** v1.1.1
+**Current version:** v1.1.2
 **Empty review rounds:** 0
-**Next review:** Evaluator Checkpoint #2 (on v1.1.1)
+**Next review:** Evaluator Checkpoint #2B (P0 closure verification on v1.1.2)
 **Schedule reviews:** per release checkpoint
 **Set:** 2026-12-12
 
@@ -13,38 +13,36 @@
 > Update GitHub following upgrades at good stopping points. Adhere to the merger rules for PRs going to main. Continue working with the evaluator agent to get this project ready for commercial and enterprise use.
 
 Multi-milestone commercial & enterprise delivery plan gated by independent read-only adversarial reviews from `gpt-6.3-astra` (High):
-1. **`v1.1.1` — Trust & Verification (P0 Hardening):** Close every Checkpoint #1 P0 defect (anchored rollback-safe backup/restore, granular consent & fail-closed pre-send egress audit, zero-false-positive UI/CLI tours, fail-closed version-pinned installer, frozen equal-information benchmark + E2E HTTP 100k daemon latency + relevance-gated scoring fix, honest docs & evidence bundle) → GitHub Release `v1.1.1` → **Evaluator Checkpoint #2**.
-2. **`v1.2.0` — Commercial Release (All 5 P1s):** Server-side paginated 100k Memory Inspection Dashboard with explainability & guaranteed index-clean mutation, Durable Contradiction Resolution workflow (≥90% precision / ≥85% recall on labeled conflict corpus), Structured Source Citations & Provenance with revocation propagation, Real Matched-Task A/B Token & Cost Savings ROI Harness, and Lossless Cross-Agent Migration (`hive-portable-v1`, 3 agent ecosystems, 10k lossless round-trip) → GitHub Release `v1.2.0` → **Evaluator Checkpoint #3 (target ≥75/100)**.
-3. **`v2.0.0` — Enterprise Release (All P2s + Enterprise Controls):** Deny-by-default Enterprise Identity & RBAC (instant revocation, zero query-string tokens), True Multi-Tenant Workspace Isolation across storage/HNSW/indexes/caches/events/FL/backups/exports, Append-Only Tamper-Evident Hash-Chained Audit Log, Managed Fleet Administration (1,000-node scale test + drift/staged-rollout/revocation), Privacy-Preserving Organizational Learning Analytics (k-anonymity), and Signed Commercial Integration Marketplace + `/metrics` Prometheus exporter → GitHub Release `v2.0.0` → **Final Evaluator Sign-Off (target ≥90/100)**.
+1. **`v1.1.2` — Trust Closure (P0 Remediation):** Address every Checkpoint #2 finding (centralized `GovernedHttpClient` closing startup `--peers` bypass + mandatory durable SQLite audit + mechanical wire-field extraction, single-manifest verified-rollback backup restore preserving recovery copies on rollback failure, fail-closed wrong-version installer + 7-case CI matrix + mandatory release evidence, strict `#2 → #1` reranking demonstrations + negative fixtures, 5-arm equal-doc-signals ablation + unseen 60-scenario holdout + 75-probe 100k E2E HTTP + 19-gate `--release-gate`, honest claim reconciliation) → GitHub Release `v1.1.2` → **Evaluator Checkpoint #2B (target: 5/5 P0 PASS + Docs PASS)**.
+2. **`v1.2.0` — Commercial Release (All 5 P1s, gated on Checkpoint #2B GO):** Server-side paginated 100k Memory Inspection Dashboard (`<500ms`), Durable Contradiction Resolution (`≥90%` P / `≥85%` R), Structured Source Citations & Provenance + revocation propagation, Matched-Task A/B Token & Cost Savings ROI Harness (target `≥20%` net cost reduction), and Lossless Cross-Agent Migration (`hive-portable-v1`, 3 ecosystems, 10k lossless round-trip) → GitHub Release `v1.2.0` → **Evaluator Checkpoint #3 (target ≥75/100 + zero failed mandatory gates)**.
+3. **`v2.0.0` — Enterprise Release (All P2s + Enterprise Controls, gated on Checkpoint #3 GO):** Deny-by-default Enterprise Identity & RBAC (instant revocation, zero query-string tokens), True Multi-Tenant Workspace Isolation across storage/HNSW/indexes/caches/events/FL/backups/exports, Append-Only Tamper-Evident Hash-Chained Audit Log, Managed Fleet Administration (1,000-node scale test + drift/staged-rollout/revocation), Privacy-Preserving Organizational Learning Analytics (k-anonymity), and Signed Commercial Integration Marketplace + `/metrics` → GitHub Release `v2.0.0` → **Final Evaluator Sign-Off (target ≥90/100)**.
 
 ## Versions
 ### v1.0.0 — Production Core, Security Audit, `/auto-improve`, Live Integrations & Astra UAT (live: 2026-12-12)
-- [x] Full Rust + TS platform, 25/25 security findings resolved, Karpathy `/auto-improve`, live Ollama + 3-node Docker mesh, Claude/Grok/Cursor/Claude Desktop MCP wiring, Astra High UAT 8/8 PASS (PRs #1–#9, `eb03b5a`).
+- [x] Full Rust + TS platform, 25/25 security findings resolved, Karpathy `/auto-improve`, live Ollama + 3-node Docker mesh, Claude/Grok/Cursor/Claude Desktop MCP wiring, Astra High UAT 8/8 PASS (PRs #1–#9, `eb03b5a`). Evaluator reconstructed baseline: `32/100`.
 
 ### v1.1.0 — Initial P0 Commercialization Foundation (live: 2026-12-12)
-- [x] Local-only consent defaults, SQLite Online Backups, initial 120-scenario blind & 100k HNSW scale benchmark, cross-platform release binaries, `hive tour` & `/ui` tour, buyer-repositioned README (PRs #22–#23, `f5b91da`).
-- [x] Independent Evaluator Checkpoint #1 completed (`44/100`, NO-GO for commercial release yet; identified concrete P0 verification gaps leading to `v1.1.1`).
+- [x] Initial implementations of local-only defaults, online backups, 120-scenario blind & 100k HNSW benchmark, release binaries, tours, buyer README (PRs #22–#23, `f5b91da`).
+- [x] **Evaluator Checkpoint #1:** `44/100` (NO-GO; 0 PASS / 2 PARTIAL / 3 FAIL on P0s; directed `v1.1.1`).
 
-### v1.1.1 — Trust & Verification (ready to PR/release: 2026-12-12)
-- [x] **P0.4 Backup Identity Anchoring & Rollback-Safe Restore:** Zero-plaintext `manifest.json`, `--expected-pubkey` verification, undeclared-artifact rejection, exclusive `.restore.lock`, equal `--force` key protection, staged SHA-256 re-check, automatic swap-failure rollback (`3/3` backup unit tests passing).
-- [x] **P0.3 Granular Consent & Fail-Closed Pre-Send Egress Audit:** Independent `allow_peer_recall`/`allow_fl_updates`/`allow_gossip`/`allow_peer_discovery` gates (`explicit_opt_in` keeps FL & gossip off), fail-closed pre-send SQLite audit + delivery `outcome`/`http_status` across ALL outbound HTTP routes (recall, peer discovery, FL, gossip, vaccine attestation, revocation, TAXII, MISP), monotonic `egress_lifetime_stats`, exact wire-derived `fields_sent`.
-- [x] **P0.5 Zero-False-Positive UI & CLI Tours:** Balanced disposable notes, identical before/after queries with hard assertions, measured egress delta, genuine Rank #1 Q-flip, honest error/skip backup states, 1-click UI cleanup (`Archive Tour Notes`), live browser-verified on `http://127.0.0.1:7701/ui` (`0` console errors).
-- [x] **P0.1 Fail-Closed Deterministic Installer:** `scripts/install.sh` hard-fails on SHA-256 mismatch (verified via live tampered-checksum test), pins source builds to exact `refs/tags/<tag>`, verifies `/health` `service=="hived"` + matching `version`; `release.yml` bundles `install.sh` + digest in `SHA256SUMS.txt`.
-- [x] **P0.2 Frozen Equal-Information Benchmark & Relevance-Gated Scoring Fix:** External SHA-256 corpus (`benchmarks/corpus/blind_v1.1.1.json`, 360 unique distractors), 4 equal-info arms with 95% bootstrap CIs (`Text-Only MRR +0.3289 [+0.2664, +0.3900]`, `Structured MRR +0.0885 [+0.0543, +0.1240]`), 100k exact-ID (`100%`) + pure semantic-paraphrase (`90%`), live 100k persisted SQLite E2E HTTP `POST /v1/recall` (`p50=3.16ms`, `p95=3.43ms`, `315 QPS`, `0 B` egress), `8/8` threshold gates green, archived in `benchmarks/evidence-v1.1.1.json`.
-- [ ] Merge `v1.1.1` PR via `pr-automerge`, publish GitHub Release `v1.1.1` + binaries + `install.sh`, and run **Evaluator Checkpoint #2**.
+### v1.1.1 — Trust & Verification (live: 2026-12-12)
+- [x] Anchored backup manifests, granular consent separation, relevance-gated scoring fix, frozen blind corpus, 100k E2E HTTP benchmark, release evidence asset bundling (PR #24, `b1cdd88`).
+- [x] **Evaluator Checkpoint #2:** `59/100` (`+15`, NO-GO for v1.2.0 yet; 0 PASS / 4 PARTIAL / 1 FAIL on P0s; Docs FAIL; identified startup `--peers` bypass, unverified rollback error handling, wrong-version installer warning, non-strict rerank demo assertions, document-side baseline parity, and overbroad absolute wording; authorized focused `v1.1.2`).
 
-### v1.2.0 — Commercial Release (P1.1–P1.5) (next)
+### v1.1.2 — Trust Closure (implemented locally, awaiting PR/Release + independent Checkpoint #2B verification)
+- [x] Engineering implementation & local acceptance suite verified (`38/38` Rust tests including zero-wire-hit egress negative tests and secondary rollback fault injection, `9/9` TS tests including negative demo assertion fixtures, `7/7` installer matrix cases, `19/19` `--release-gate` benchmark gates across 100k E2E HTTP + `blind_v1.1.1` + unseen `holdout_v1.1.2`).
+- [ ] Merge `v1.1.2` PR via `pr-automerge`, publish GitHub Release `v1.1.2` + binaries + `install.sh` + mandatory `evidence-v1.1.2.json`, and pass **Independent Evaluator Checkpoint #2B** (independent PASS across all 5 P0 gates + Docs honesty before opening `v1.2.0`).
+
+### v1.2.0 — Commercial Release (P1.1–P1.5) (gated on Checkpoint #2B GO)
 - [ ] P1.1 Server-side 100k Memory Inspection Dashboard + explainability + guaranteed index-clean mutation.
 - [ ] P1.2 Durable Contradiction Resolution workflow + labeled conflict corpus (`≥90%` P / `≥85%` R).
 - [ ] P1.3 Structured Source Citations & Provenance + revocation propagation.
 - [ ] P1.4 Matched-Task A/B Token & Cost Savings ROI Harness + runtime telemetry.
-- [ ] P1.5 Lossless Cross-Agent Migration (`hive-portable-v1`, 3 agent ecosystems, 10k lossless round-trip).
-- [ ] Merge `v1.2.0` PR + GitHub Release `v1.2.0` → **Evaluator Checkpoint #3 (target ≥75/100)**.
+- [ ] P1.5 Lossless Cross-Agent Migration (`hive-portable-v1`, 3 ecosystems, 10k lossless round-trip).
 
-### v2.0.0 — Enterprise Release (P2 + Enterprise Controls) (upcoming)
-- [ ] Enterprise Identity & Deny-by-Default RBAC + Multi-Tenant Isolation + Tamper-Evident Hash-Chained Audit Log + Managed Fleet Administration (1k nodes) + Privacy-Preserving Organizational Learning Analytics + Signed Integration Marketplace + `/metrics` → GitHub Release `v2.0.0` → **Final Evaluator Sign-Off (target ≥90/100)**.
+### v2.0.0 — Enterprise Release (P2 + Enterprise Controls) (gated on Checkpoint #3 GO)
+- [ ] Enterprise Identity & Deny-by-Default RBAC + Multi-Tenant Isolation + Tamper-Evident Hash-Chained Audit Log + Managed Fleet Administration (1k nodes) + Privacy-Preserving Organizational Learning Analytics + Signed Integration Marketplace + `/metrics`.
 
 ## Work log
-- 2026-12-12 — Completed v1.0.0 (PRs #1–#9) and v1.1.0 (PRs #22–#23).
-- 2026-12-12 — Ran Independent Evaluator Checkpoint #1 on v1.1.0 (`44/100`, NO-GO; 0 PASS / 2 PARTIAL / 3 FAIL on P0s).
-- 2026-12-12 — Built & verified complete `v1.1.1` Trust & Verification hardening (`36/36` Rust tests, `6/6` TS tests, fail-closed `install.sh` test, live browser UI tour verification, `8/8` `hive-bench --check-thresholds` gates passing on 100k E2E HTTP + equal-info frozen blind corpus).
+- 2026-12-12 — Completed v1.0.0 (`32/100`), v1.1.0 (`44/100` CP1), and v1.1.1 (`59/100` CP2).
+- 2026-12-12 — Implemented focused `v1.1.2 — Trust Closure` addressing all 6 Checkpoint #2 blockers; preparing PR #25, GitHub Release `v1.1.2`, and Independent Evaluator Checkpoint #2B.

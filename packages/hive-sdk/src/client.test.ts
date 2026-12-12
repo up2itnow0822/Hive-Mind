@@ -56,9 +56,11 @@ describe("HiveClient live multi-node hived integration", () => {
       ],
       { stdio: "ignore" }
     );
-    procB = spawn(hivedBin, ["--node-id", "sdk-beta", "--port", "17702"], {
-      stdio: "ignore",
-    });
+    procB = spawn(
+      hivedBin,
+      ["--node-id", "sdk-beta", "--port", "17702", "--db", path.join(tmpDir, "beta.db")],
+      { stdio: "ignore" }
+    );
     await Promise.all([waitForHealth(clientA), waitForHealth(clientB)]);
   });
 

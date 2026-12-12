@@ -107,6 +107,7 @@ export const EgressLifetimeStatsSchema = z.object({
   allowed_events: z.number(),
   blocked_events: z.number(),
   total_bytes_sent: z.number(),
+  confirmed_bytes_sent: z.number().optional().default(0),
 });
 export type EgressLifetimeStats = z.infer<typeof EgressLifetimeStatsSchema>;
 
@@ -136,6 +137,7 @@ export const EgressAuditReportSchema = z.object({
   truncated: z.boolean().optional(),
   blocked_count: z.number(),
   total_bytes_sent: z.number(),
+  confirmed_bytes_sent: z.number().optional(),
   lifetime: EgressLifetimeStatsSchema.optional(),
   entries: z.array(EgressAuditEntrySchema),
 });

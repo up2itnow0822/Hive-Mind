@@ -1,5 +1,6 @@
 mod api;
 mod consolidator;
+mod egress;
 mod embedders;
 mod gossip;
 mod ui;
@@ -13,6 +14,7 @@ use tracing_subscriber::EnvFilter;
 
 use crate::api::{build_router, AppState};
 use crate::consolidator::build_consolidator;
+use crate::egress::OutboundGate;
 use crate::embedders::build_embedder;
 use crate::gossip::spawn_gossip_loop;
 
@@ -293,7 +295,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     state.backup_dir = backup_dir;
 
-    // Best-effort initial peer discovery + key pinning if --peers provided
+    // Best-effort initial peer discovery + key pinning if --peers provided.
+    // Strictly routed through GovernedHttpClient so local_only mode and missing durable store
+    // block bootstrap discovery with zero wire requests and auditable denial records.
     let peer_list: Vec<String> = args
         .peers
         .split(',')
@@ -303,40 +307,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !peer_list.is_empty() {
         let bg = state.clone();
         tokio::spawn(async move {
-            // Retry initial mesh discovery up to 5 times for multi-container startup ordering
-            for attempt in 0..5 {
-                tokio::time::sleep(std::time::Duration::from_millis(500 * (attempt + 1))).await;
-                let mut connected = 0usize;
-                for peer_url in &peer_list {
-                    if hive_core::validate_outbound_url(peer_url, bg.allow_private_net).is_err() {
-                        tracing::warn!(peer = %peer_url, "skipping bootstrap peer blocked by SSRF policy");
-                        continue;
-                    }
-                    let url = format!("{}/v1/federation/manifest", peer_url.trim_end_matches('/'));
-                    if let Ok(resp) = bg.http.get(&url).send().await {
-                        if let Ok(manifest) = resp.json::<hive_core::CoarseRoutingManifest>().await {
-                            let pid = manifest.node_id.clone();
-                            let pk = manifest.public_key_hex.clone();
-                            let mut n = bg.node.write().await;
-                            if n.register_peer_manifest(manifest).is_ok() {
-                                if !pk.is_empty() {
-                                    let _ = n.pin_trusted_peer(pid.clone(), pk);
-                                }
-                                drop(n);
-                                bg.peer_endpoints
-                                    .write()
-                                    .await
-                                    .insert(pid, peer_url.clone());
-                                connected += 1;
-                            }
-                        }
-                    }
-                }
-                if connected == peer_list.len() {
-                    tracing::info!(peers = connected, "connected & pinned all bootstrap peers");
-                    break;
-                }
-            }
+            bootstrap_peers_once(&bg, &peer_list, 5).await;
         });
     }
 
@@ -356,4 +327,62 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+/// Governed bootstrap peer discovery routine used at startup and verified by negative tests.
+/// Routes every outbound GET exclusively through `state.egress.governed_get(OutboundGate::PeerDiscovery)`.
+pub(crate) async fn bootstrap_peers_once(state: &AppState, peer_list: &[String], max_attempts: usize) -> usize {
+    let mut connected_total = 0usize;
+    for attempt in 0..max_attempts {
+        if attempt > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(500 * (attempt as u64 + 1))).await;
+        }
+        let mut connected = 0usize;
+        for peer_url in peer_list {
+            let url = format!("{}/v1/federation/manifest", peer_url.trim_end_matches('/'));
+            match state
+                .egress
+                .governed_get(
+                    state,
+                    OutboundGate::PeerDiscovery,
+                    "bootstrap_peer_discovery",
+                    peer_url,
+                    &url,
+                    &format!("bootstrap GET {url}"),
+                    state.allow_private_net,
+                )
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => {
+                    if let Ok(manifest) = resp.json::<hive_core::CoarseRoutingManifest>().await {
+                        let pid = manifest.node_id.clone();
+                        let pk = manifest.public_key_hex.clone();
+                        let mut n = state.node.write().await;
+                        if n.register_peer_manifest(manifest).is_ok() {
+                            if !pk.is_empty() {
+                                let _ = n.pin_trusted_peer(pid.clone(), pk);
+                            }
+                            drop(n);
+                            state
+                                .peer_endpoints
+                                .write()
+                                .await
+                                .insert(pid, peer_url.clone());
+                            connected += 1;
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(peer = %peer_url, reason = %err.message(), "bootstrap peer discovery blocked/failed");
+                }
+            }
+        }
+        connected_total = connected;
+        if connected == peer_list.len() {
+            tracing::info!(peers = connected, "connected & pinned all bootstrap peers");
+            break;
+        }
+    }
+    connected_total
 }

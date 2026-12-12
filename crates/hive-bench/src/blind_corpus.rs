@@ -91,6 +91,7 @@ pub struct CategoryEqualInfoMetrics {
     pub flat_text_only: ArmMetrics,
     pub hive_text_only: ArmMetrics,
     pub flat_structured: ArmMetrics,
+    pub flat_equal_doc_signals: ArmMetrics,
     pub hive_structured: ArmMetrics,
 }
 
@@ -108,12 +109,15 @@ pub struct BlindSuiteReport {
     pub overall_flat_text_only: ArmMetrics,
     pub overall_hive_text_only: ArmMetrics,
     pub overall_flat_structured: ArmMetrics,
+    pub overall_flat_equal_doc_signals: ArmMetrics,
     pub overall_hive_structured: ArmMetrics,
     pub bootstrap_resamples: usize,
     pub text_only_mrr_lift: BootstrapInterval,
     pub text_only_r1_lift: BootstrapInterval,
     pub structured_mrr_lift: BootstrapInterval,
     pub structured_r1_lift: BootstrapInterval,
+    pub equal_doc_signals_mrr_lift: BootstrapInterval,
+    pub equal_doc_signals_r1_lift: BootstrapInterval,
     pub hive_metadata_ablation_mrr_delta: BootstrapInterval,
     pub methodology_note: String,
 }
@@ -131,6 +135,9 @@ struct FlatDoc {
     embedding: Vec<f32>,
     tags: Vec<String>,
     kind: MemoryKind,
+    importance: u8,
+    q_value: f32,
+    contradiction_penalty: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -203,7 +210,6 @@ fn paired_bootstrap_ci(deltas: &[f64], resamples: usize, seed: u64) -> Bootstrap
     }
 }
 
-/// Resolves default corpus path relative to CWD or workspace root (`CARGO_MANIFEST_DIR`).
 pub fn resolve_default_corpus_path() -> PathBuf {
     let cwd_candidate = PathBuf::from("benchmarks/corpus/blind_v1.1.1.json");
     if cwd_candidate.is_file() {
@@ -211,6 +217,15 @@ pub fn resolve_default_corpus_path() -> PathBuf {
     }
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../benchmarks/corpus/blind_v1.1.1.json")
+}
+
+pub fn resolve_default_holdout_path() -> PathBuf {
+    let cwd_candidate = PathBuf::from("benchmarks/corpus/holdout_v1.1.2.json");
+    if cwd_candidate.is_file() {
+        return cwd_candidate;
+    }
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../benchmarks/corpus/holdout_v1.1.2.json")
 }
 
 pub fn resolve_default_manifest_path() -> PathBuf {
@@ -252,10 +267,14 @@ fn verify_corpus_manifest(corpus_path: &Path, actual_sha256: &str, manifest_path
     false
 }
 
-/// Runs an externalized, SHA-256 verified blind retrieval evaluation comparing four strictly
-/// matched equal-information arms (`flat_text_only` vs `hive_text_only` with zero metadata,
-/// and `flat_structured` vs `hive_structured` with identical tags & kind) with paired 95%
-/// bootstrap confidence intervals.
+/// Runs an externalized, SHA-256 verified retrieval ablation ladder comparing FIVE arms:
+/// 1. `flat_text_only` (cosine text-only)
+/// 2. `hive_text_only` (HIVE system-level lift with query tags & kind stripped)
+/// 3. `flat_structured` (cosine + identical query tags & desired_kind)
+/// 4. `flat_equal_doc_signals` (cosine + identical query tags & kind + identical document importance,
+///    learned Q-value, and contradiction penalty — true document-side & query-side parity)
+/// 5. `hive_structured` (full HIVE micro-actor engine: hybrid lexical + relevance-gated MemRL +
+///    2-hop causal spreading activation + stigmergy)
 pub fn run_blind_retrieval_benchmark(
     corpus_path: &Path,
     manifest_path: Option<&Path>,
@@ -277,7 +296,6 @@ pub fn run_blind_retrieval_benchmark(
     node.tier_policy.transition_cooldown_secs = 0;
     let embedder = LocalHashEmbedder::default();
 
-    // 1. Seed all unique background distractors
     for d in &corpus.distractors {
         node.ingest_fast_bulk(IngestRequest {
             content: d.content.clone(),
@@ -291,7 +309,6 @@ pub fn run_blind_retrieval_benchmark(
         });
     }
 
-    // 2. Seed all scenario documents, causal/contradiction edges, and historical feedback
     let mut evals: Vec<EvalRecord> = Vec::with_capacity(corpus.scenarios.len());
     let mut cat_order: Vec<String> = Vec::new();
     for (s_idx, sc) in corpus.scenarios.iter().enumerate() {
@@ -353,24 +370,38 @@ pub fn run_blind_retrieval_benchmark(
         });
     }
 
-    // Build flat baseline corpus over the EXACT same active documents
+    // Build flat baseline corpus over the EXACT same active documents — INCLUDING document-side
+    // importance, learned Q-value, and contradiction penalty so Arm 4 tests true document+query parity!
     let flat_corpus: Vec<FlatDoc> = node
         .engrams
         .values()
         .filter(|e| e.is_active && !e.quarantined)
-        .map(|e| FlatDoc {
-            id: e.id.clone(),
-            embedding: e.embedding.clone(),
-            tags: e.tags.iter().map(|t| t.to_lowercase()).collect(),
-            kind: e.kind,
+        .map(|e| {
+            let contra_pen = e
+                .edges
+                .iter()
+                .filter(|ed| ed.edge_type == EdgeType::Contradicts)
+                .filter_map(|ed| node.engrams.get(&ed.target_id))
+                .filter(|other| other.is_active && other.q_value > e.q_value)
+                .map(|other| other.q_value)
+                .fold(0.0_f32, f32::max);
+            FlatDoc {
+                id: e.id.clone(),
+                embedding: e.embedding.clone(),
+                tags: e.tags.iter().map(|t| t.to_lowercase()).collect(),
+                kind: e.kind,
+                importance: e.importance,
+                q_value: e.q_value,
+                contradiction_penalty: contra_pen,
+            }
         })
         .collect();
     let total_active_documents = flat_corpus.len();
 
-    // Per-category accumulators for all 4 arms
     let mut per_cat: HashMap<
         String,
         (
+            Vec<PerScenarioScores>,
             Vec<PerScenarioScores>,
             Vec<PerScenarioScores>,
             Vec<PerScenarioScores>,
@@ -381,6 +412,7 @@ pub fn run_blind_retrieval_benchmark(
     let mut all_ft = Vec::with_capacity(evals.len());
     let mut all_ht = Vec::with_capacity(evals.len());
     let mut all_fs = Vec::with_capacity(evals.len());
+    let mut all_fe = Vec::with_capacity(evals.len());
     let mut all_hs = Vec::with_capacity(evals.len());
 
     for ev in &evals {
@@ -399,7 +431,7 @@ pub fn run_blind_retrieval_benchmark(
             .position(|(_, id)| *id == ev.target_id)
             .map(|p| p + 1);
 
-        // Arm 2: HIVE MIND (text-only, metadata ablated: tags=[], desired_kind=None, uniform SLA)
+        // Arm 2: HIVE MIND (text-only query; tags=[], desired_kind=None, uniform Deep SLA)
         let mut q_text_only = QueryPacket::local(&ev.query, "blind-text-only");
         q_text_only.tags = Vec::new();
         q_text_only.desired_kind = None;
@@ -413,7 +445,7 @@ pub fn run_blind_retrieval_benchmark(
             .position(|w| w.engram_id == ev.target_id)
             .map(|p| p + 1);
 
-        // Arm 3: Flat Cosine + Equal Structured Metadata (same query_tags + desired_kind)
+        // Arm 3: Flat Cosine + Equal Query Metadata (same tags & desired_kind)
         let mut fs_ranked: Vec<(f32, &str)> = flat_corpus
             .iter()
             .map(|d| {
@@ -441,7 +473,40 @@ pub fn run_blind_retrieval_benchmark(
             .position(|(_, id)| *id == ev.target_id)
             .map(|p| p + 1);
 
-        // Arm 4: HIVE MIND (structured query: identical query_tags + desired_kind, uniform SLA)
+        // Arm 4: Flat Cosine + Equal Document-Side AND Query-Side Signals
+        // Receives identical tags, desired_kind, document importance, learned Q-value, and contradiction penalty.
+        let mut fe_ranked: Vec<(f32, &str)> = flat_corpus
+            .iter()
+            .map(|d| {
+                let cos = cosine_f32(&qv, &d.embedding).max(0.0);
+                let tag_score = if q_tags_lower.is_empty() {
+                    0.0
+                } else {
+                    let hits = q_tags_lower
+                        .iter()
+                        .filter(|qt| d.tags.contains(qt))
+                        .count();
+                    (hits as f32) / (q_tags_lower.len() as f32)
+                };
+                let kind_score = match ev.desired_kind {
+                    Some(k) if k == d.kind => 1.0_f32,
+                    _ => 0.0_f32,
+                };
+                let rel_gate = ((cos + 0.40 * tag_score) / 0.35).clamp(0.08, 1.0);
+                let doc_prior = rel_gate
+                    * (0.35 * (d.q_value - 0.5) + 0.08 * ((d.importance as f32) / 10.0)
+                        - 0.35 * d.contradiction_penalty);
+                (cos + 0.25 * tag_score + 0.10 * kind_score + doc_prior, d.id.as_str())
+            })
+            .collect();
+        fe_ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let fe_rank = fe_ranked
+            .iter()
+            .take(5)
+            .position(|(_, id)| *id == ev.target_id)
+            .map(|p| p + 1);
+
+        // Arm 5: HIVE MIND (structured query: identical query_tags + desired_kind, uniform Deep SLA)
         let mut q_struct = QueryPacket::local(&ev.query, "blind-structured");
         q_struct.tags = ev.tags.clone();
         q_struct.desired_kind = ev.desired_kind;
@@ -458,62 +523,44 @@ pub fn run_blind_retrieval_benchmark(
         let s_ft = rank_to_scores(ft_rank);
         let s_ht = rank_to_scores(ht_rank);
         let s_fs = rank_to_scores(fs_rank);
+        let s_fe = rank_to_scores(fe_rank);
         let s_hs = rank_to_scores(hs_rank);
 
         all_ft.push(s_ft);
         all_ht.push(s_ht);
         all_fs.push(s_fs);
+        all_fe.push(s_fe);
         all_hs.push(s_hs);
 
         let entry = per_cat
             .entry(ev.category.clone())
-            .or_insert_with(|| (Vec::new(), Vec::new(), Vec::new(), Vec::new()));
+            .or_insert_with(|| (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()));
         entry.0.push(s_ft);
         entry.1.push(s_ht);
         entry.2.push(s_fs);
-        entry.3.push(s_hs);
+        entry.3.push(s_fe);
+        entry.4.push(s_hs);
     }
 
     let mut categories = Vec::new();
     for cat in cat_order {
-        if let Some((ft, ht, fs, hs)) = per_cat.get(&cat) {
+        if let Some((ft, ht, fs, fe, hs)) = per_cat.get(&cat) {
             categories.push(CategoryEqualInfoMetrics {
                 category: cat,
                 scenarios: ft.len(),
                 flat_text_only: aggregate_arm(ft),
                 hive_text_only: aggregate_arm(ht),
                 flat_structured: aggregate_arm(fs),
+                flat_equal_doc_signals: aggregate_arm(fe),
                 hive_structured: aggregate_arm(hs),
             });
         }
     }
 
     let bootstrap_resamples = 1000;
-    let text_mrr_deltas: Vec<f64> = all_ht
-        .iter()
-        .zip(all_ft.iter())
-        .map(|(h, f)| h.mrr - f.mrr)
-        .collect();
-    let text_r1_deltas: Vec<f64> = all_ht
-        .iter()
-        .zip(all_ft.iter())
-        .map(|(h, f)| h.r1 - f.r1)
-        .collect();
-    let struct_mrr_deltas: Vec<f64> = all_hs
-        .iter()
-        .zip(all_fs.iter())
-        .map(|(h, f)| h.mrr - f.mrr)
-        .collect();
-    let struct_r1_deltas: Vec<f64> = all_hs
-        .iter()
-        .zip(all_fs.iter())
-        .map(|(h, f)| h.r1 - f.r1)
-        .collect();
-    let meta_ablation_deltas: Vec<f64> = all_hs
-        .iter()
-        .zip(all_ht.iter())
-        .map(|(s, t)| s.mrr - t.mrr)
-        .collect();
+    let deltas = |a: &[PerScenarioScores], b: &[PerScenarioScores], f: fn(&PerScenarioScores) -> f64| -> Vec<f64> {
+        a.iter().zip(b.iter()).map(|(x, y)| f(x) - f(y)).collect()
+    };
 
     Ok(BlindSuiteReport {
         suite_name: corpus.suite_name,
@@ -528,17 +575,16 @@ pub fn run_blind_retrieval_benchmark(
         overall_flat_text_only: aggregate_arm(&all_ft),
         overall_hive_text_only: aggregate_arm(&all_ht),
         overall_flat_structured: aggregate_arm(&all_fs),
+        overall_flat_equal_doc_signals: aggregate_arm(&all_fe),
         overall_hive_structured: aggregate_arm(&all_hs),
         bootstrap_resamples,
-        text_only_mrr_lift: paired_bootstrap_ci(&text_mrr_deltas, bootstrap_resamples, 20261212),
-        text_only_r1_lift: paired_bootstrap_ci(&text_r1_deltas, bootstrap_resamples, 20261213),
-        structured_mrr_lift: paired_bootstrap_ci(&struct_mrr_deltas, bootstrap_resamples, 20261214),
-        structured_r1_lift: paired_bootstrap_ci(&struct_r1_deltas, bootstrap_resamples, 20261215),
-        hive_metadata_ablation_mrr_delta: paired_bootstrap_ci(
-            &meta_ablation_deltas,
-            bootstrap_resamples,
-            20261216,
-        ),
-        methodology_note: "Equal-information comparison using external SHA-256 frozen corpus JSON with 360 unique non-repetitive distractors. Text-only arms receive zero tags/kind and uniform SLA; structured arms receive identical tags and desired_kind. Evaluators can substitute any external corpus via --corpus <path>.".to_string(),
+        text_only_mrr_lift: paired_bootstrap_ci(&deltas(&all_ht, &all_ft, |s| s.mrr), bootstrap_resamples, 20261212),
+        text_only_r1_lift: paired_bootstrap_ci(&deltas(&all_ht, &all_ft, |s| s.r1), bootstrap_resamples, 20261213),
+        structured_mrr_lift: paired_bootstrap_ci(&deltas(&all_hs, &all_fs, |s| s.mrr), bootstrap_resamples, 20261214),
+        structured_r1_lift: paired_bootstrap_ci(&deltas(&all_hs, &all_fs, |s| s.r1), bootstrap_resamples, 20261215),
+        equal_doc_signals_mrr_lift: paired_bootstrap_ci(&deltas(&all_hs, &all_fe, |s| s.mrr), bootstrap_resamples, 20261217),
+        equal_doc_signals_r1_lift: paired_bootstrap_ci(&deltas(&all_hs, &all_fe, |s| s.r1), bootstrap_resamples, 20261218),
+        hive_metadata_ablation_mrr_delta: paired_bootstrap_ci(&deltas(&all_hs, &all_ht, |s| s.mrr), bootstrap_resamples, 20261216),
+        methodology_note: "Five-arm ablation ladder isolating query-side parity, document-side parity (flat_equal_doc_signals receives identical tags, kind, importance, feedback Q-value, and contradiction penalty), and full HIVE system lift (lexical hybrid + relevance-gated MemRL + 2-hop spreading activation + stigmergy). Evaluators can substitute any unseen external corpus via --corpus / --holdout-corpus.".to_string(),
     })
 }

@@ -1,0 +1,4249 @@
+{
+  "schema_version": "1.1.2",
+  "suite_name": "hive-mind-frozen-holdout-60-v1.1.2",
+  "description": "Independent unseen 60-scenario holdout corpus with 180 brand-new unique distractors authored after v1.1.1 with zero retrieval weight tuning.",
+  "distractors": [
+    {
+      "id": "hdist-000",
+      "content": "Configured CockroachDB zone constraints to pin survivor-region leases inside us-central1 while keeping read replicas global.",
+      "kind": "episodic",
+      "tier": "medium",
+      "tags": [
+        "hdom_0",
+        "hsub_0"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "hdist-001",
+      "content": "Tuned MariaDB InnoDB buffer pool chunk size to 256MB reducing dirty page flush stalls during bulk catalog imports.",
+      "kind": "event",
+      "tier": "short",
+      "tags": [
+        "hdom_0",
+        "hsub_1"
+      ],
+      "importance": 4
+    },
+    {
+      "id": "hdist-002",
+      "content": "Added pg_stat_statements top-query collector exporting normalized digests every five minutes to internal observability dashboard.",
+      "kind": "fact",
+      "tier": "short",
+      "tags": [
+        "hdom_0",
+        "hsub_2"
+      ],
+      "importance": 5
+    },
+    {
+      "id": "hdist-003",
+      "content": "Switched MongoDB write concern on audit collections from w:1 to w:majority with journaled acknowledgment enabled.",
+      "kind": "task",
+      "tier": "short",
+      "tags": [
+        "hdom_0",
+        "hsub_3"
+      ],
+      "importance": 6
+    },
+    {
+      "id": "hdist-004",
+      "content": "Verified TimescaleDB continuous aggregate refresh policy handles out-of-order IoT sensor readings arriving up to 48 hours late.",
+      "kind": "episodic",
+      "tier": "short",
+      "tags": [
+        "hdom_0",
+        "hsub_4"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "hdist-005",
+      "content": "Migrated Elasticsearch index lifecycle policy to roll over shards at 40GB or 14 days preventing oversharding heap pressure.",
+      "kind": "event",
+      "tier": "short",
+      "tags": [
+        "hdom_0",
+        "hsub_5"
+      ],
+      "importance": 4
+    },
+    {
+      "id": "hdist-006",
+      "content": "Enabled Cassandra incremental repair cron on weekly stagger across token ranges avoiding cluster-wide compaction storms.",
+      "kind": "fact",
+      "tier": "medium",
+      "tags": [
+        "hdom_0",
+        "hsub_6"
+      ],
+      "importance": 5
+    },
+    {
+      "id": "hdist-007",
+      "content": "Configured SQLite pragma temp_store=MEMORY for short-lived analytics joins speeding up local report export by 2.1x.",
+      "kind": "task",
+      "tier": "short",
+      "tags": [
+        "hdom_0",
+        "hsub_7"
+      ],
+      "importance": 6
+    },
+    {
+      "id": "hdist-008",
+      "content": "Fixed DynamoDB hot partition throttling on tenant activity feed by appending modulo-16 write shard suffix to partition keys.",
+      "kind": "episodic",
+      "tier": "short",
+      "tags": [
+        "hdom_0",
+        "hsub_8"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "hdist-009",
+      "content": "Verified Vitess VReplication online DDL workflow alters 90-million-row invoice table without blocking application writes.",
+      "kind": "event",
+      "tier": "short",
+      "tags": [
+        "hdom_0",
+        "hsub_9"
+      ],
+      "importance": 4
+    },
+    {
+      "id": "hdist-010",
+      "content": "Replaced legacy NFS shared uploads mount with S3 presigned PUT URLs and asynchronous virus-scanning Lambda hook.",
+      "kind": "fact",
+      "tier": "short",
+      "tags": [
+        "hdom_0",
+        "hsub_0"
+      ],
+      "importance": 5
+    },
+    {
+      "id": "hdist-011",
+      "content": "Implemented Redis Streams consumer group pending-entry reclaimer recovering stuck jobs after worker SIGKILL after 90s.",
+      "kind": "task",
+      "tier": "short",
+      "tags": [
+        "hdom_0",
+        "hsub_1"
+      ],
+      "importance": 6
+    },
+    {
+      "id": "hdist-012",
+      "content": "Tuned ClickHouse async_insert_max_data_size to 10MB coalescing tiny telemetry batches into healthy MergeTree parts.",
+      "kind": "episodic",
+      "tier": "medium",
+      "tags": [
+        "hdom_0",
+        "hsub_2"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "hdist-013",
+      "content": "Audited Postgres toast table bloat on JSONB webhook payloads and scheduled pg_repack during low-traffic Sunday window.",
+      "kind": "event",
+      "tier": "short",
+      "tags": [
+        "hdom_0",
+        "hsub_3"
+      ],
+      "importance": 4
+    },
+    {
+      "id": "hdist-014",
+      "content": "Added automated read-replica promotion runbook verifying sequence offset continuity after unexpected primary failover.",
+      "kind": "fact",
+      "tier": "short",
+      "tags": [
+        "hdom_0",
+        "hsub_4"
+      ],
+      "importance": 5
+    },
+    {
+      "id": "hdist-015",
+      "content": "Switched RocksDB compaction style on local state store to universal compaction lowering write amplification on SSDs.",
+      "kind": "task",
+      "tier": "short",
+      "tags": [
+        "hdom_0",
+        "hsub_5"
+      ],
+      "importance": 6
+    },
+    {
+      "id": "hdist-016",
+      "content": "Configured Bigtable garbage collection rule retaining at most three cell versions per column family for user profiles.",
+      "kind": "episodic",
+      "tier": "short",
+      "tags": [
+        "hdom_0",
+        "hsub_6"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "hdist-017",
+      "content": "Verified FoundationDB backup continuous mutation log replays cleanly to point-in-time recovery target within 6 minutes.",
+      "kind": "event",
+      "tier": "short",
+      "tags": [
+        "hdom_0",
+        "hsub_7"
+      ],
+      "importance": 4
+    },
+    {
+      "id": "hdist-018",
+      "content": "Added query timeout middleware setting Postgres statement_timeout=12000ms on interactive user-facing search endpoints.",
+      "kind": "fact",
+      "tier": "medium",
+      "tags": [
+        "hdom_0",
+        "hsub_8"
+      ],
+      "importance": 5
+    },
+    {
+      "id": "hdist-019",
+      "content": "Migrated legacy memcached LRU slab rebalancing to automated automove policy reducing evictions on hot session slabs.",
+      "kind": "task",
+      "tier": "short",
+      "tags": [
+        "hdom_0",
+        "hsub_9"
+      ],
+      "importance": 6
+    },
+    {
+      "id": "hdist-020",
+      "content": "Implemented ZFS recordsize=16K tuning on dedicated database dataset matching Postgres 8KB/16KB page write patterns.",
+      "kind": "episodic",
+      "tier": "short",
+      "tags": [
+        "hdom_0",
+        "hsub_0"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "hdist-021",
+      "content": "Verified DuckDB httpfs extension reads partitioned Parquet datasets directly from private S3 via IAM instance profile.",
+      "kind": "event",
+      "tier": "short",
+      "tags": [
+        "hdom_0",
+        "hsub_1"
+      ],
+      "importance": 4
+    },
+    {
+      "id": "hdist-022",
+      "content": "Added strict foreign key index linter verifying every child reference column has a supporting B-tree index in migrations.",
+      "kind": "fact",
+      "tier": "short",
+      "tags": [
+        "hdom_0",
+        "hsub_2"
+      ],
+      "importance": 5
+    },
+    {
+      "id": "hdist-023",
+      "content": "Fixed CockroachDB transaction retry loop bug by distinguishing ambiguous commit errors from deterministic serialization aborts.",
+      "kind": "task",
+      "tier": "short",
+      "tags": [
+        "hdom_0",
+        "hsub_3"
+      ],
+      "importance": 6
+    },
+    {
+      "id": "hdist-024",
+      "content": "Configured Neo4j pagecache sizing to 60% of container memory limit stabilizing traversal latency under concurrent reads.",
+      "kind": "episodic",
+      "tier": "medium",
+      "tags": [
+        "hdom_0",
+        "hsub_4"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "hdist-025",
+      "content": "Replaced ad-hoc cron pg_dump scripts with pgBackRest stanza archiving encrypted WAL segments to object storage.",
+      "kind": "event",
+      "tier": "short",
+      "tags": [
+        "hdom_0",
+        "hsub_5"
+      ],
+      "importance": 4
+    },
+    {
+      "id": "hdist-026",
+      "content": "Implemented connection pool warmup routine pre-opening minimum idle connections during Kubernetes readiness probe.",
+      "kind": "fact",
+      "tier": "short",
+      "tags": [
+        "hdom_0",
+        "hsub_6"
+      ],
+      "importance": 5
+    },
+    {
+      "id": "hdist-027",
+      "content": "Tuned Kafka log.retention.bytes per high-volume clickstream topic preventing broker disk exhaustion during spikes.",
+      "kind": "task",
+      "tier": "short",
+      "tags": [
+        "hdom_0",
+        "hsub_7"
+      ],
+      "importance": 6
+    },
+    {
+      "id": "hdist-028",
+      "content": "Verified Spanner interleaved child table schema co-locates customer order lines on the same split reducing join latency.",
+      "kind": "episodic",
+      "tier": "short",
+      "tags": [
+        "hdom_0",
+        "hsub_8"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "hdist-029",
+      "content": "Added automated synthetic backup restore test verifying row counts and checksum digests on isolated weekly staging DB.",
+      "kind": "event",
+      "tier": "short",
+      "tags": [
+        "hdom_0",
+        "hsub_9"
+      ],
+      "importance": 4
+    },
+    {
+      "id": "hdist-030",
+      "content": "Configured BGP Anycast route health injection withdrawing edge PoP announcements automatically if upstream transit fails.",
+      "kind": "fact",
+      "tier": "medium",
+      "tags": [
+        "hdom_1",
+        "hsub_0"
+      ],
+      "importance": 5
+    },
+    {
+      "id": "hdist-031",
+      "content": "Enabled HTTP/3 QUIC alt-svc advertisement on Cloudflare edge listeners cutting mobile page load tail latency by 19%.",
+      "kind": "task",
+      "tier": "short",
+      "tags": [
+        "hdom_1",
+        "hsub_1"
+      ],
+      "importance": 6
+    },
+    {
+      "id": "hdist-032",
+      "content": "Tuned Linux kernel net.core.somaxconn and tcp_max_syn_backlog on high-concurrency ingress load balancers.",
+      "kind": "episodic",
+      "tier": "short",
+      "tags": [
+        "hdom_1",
+        "hsub_2"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "hdist-033",
+      "content": "Implemented Envoy circuit breaker max_pending_requests=512 protecting payment microservice from cascading retry storms.",
+      "kind": "event",
+      "tier": "short",
+      "tags": [
+        "hdom_1",
+        "hsub_3"
+      ],
+      "importance": 4
+    },
+    {
+      "id": "hdist-034",
+      "content": "Added mTLS SPIFFE workload identity verification between billing and ledger services via SPIRE agent socket.",
+      "kind": "fact",
+      "tier": "short",
+      "tags": [
+        "hdom_1",
+        "hsub_4"
+      ],
+      "importance": 5
+    },
+    {
+      "id": "hdist-035",
+      "content": "Switched internal gRPC health checks to grpc.health.v1 protocol enabling native Kubernetes pod liveness probes.",
+      "kind": "task",
+      "tier": "short",
+      "tags": [
+        "hdom_1",
+        "hsub_5"
+      ],
+      "importance": 6
+    },
+    {
+      "id": "hdist-036",
+      "content": "Configured WireGuard PersistentKeepalive=25s on NAT-traversed edge gateways keeping remote telemetry tunnels active.",
+      "kind": "episodic",
+      "tier": "medium",
+      "tags": [
+        "hdom_1",
+        "hsub_6"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "hdist-037",
+      "content": "Audited DNS TTL records prior to load balancer migration lowering A/AAAA TTL to 60 seconds 24 hours ahead of cutover.",
+      "kind": "event",
+      "tier": "short",
+      "tags": [
+        "hdom_1",
+        "hsub_7"
+      ],
+      "importance": 4
+    },
+    {
+      "id": "hdist-038",
+      "content": "Implemented token-bucket egress rate limiter per outbound webhook domain protecting partner APIs from accidental floods.",
+      "kind": "fact",
+      "tier": "short",
+      "tags": [
+        "hdom_1",
+        "hsub_8"
+      ],
+      "importance": 5
+    },
+    {
+      "id": "hdist-039",
+      "content": "Fixed IPv6 dual-stack happy-eyeballs fallback delay on Alpine Linux containers by updating musl resolver configuration.",
+      "kind": "task",
+      "tier": "short",
+      "tags": [
+        "hdom_1",
+        "hsub_9"
+      ],
+      "importance": 6
+    },
+    {
+      "id": "hdist-040",
+      "content": "Added synthetic HTTP canary probes from six global regions alerting if TLS handshake latency exceeds 250ms.",
+      "kind": "episodic",
+      "tier": "short",
+      "tags": [
+        "hdom_1",
+        "hsub_0"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "hdist-041",
+      "content": "Configured HAProxy stick-table tracking concurrent TCP connections per /24 prefix mitigating layer-4 syn floods.",
+      "kind": "event",
+      "tier": "short",
+      "tags": [
+        "hdom_1",
+        "hsub_1"
+      ],
+      "importance": 4
+    },
+    {
+      "id": "hdist-042",
+      "content": "Verified Tailscale MagicDNS split resolution routes internal corp.internal names cleanly without leaking public queries.",
+      "kind": "fact",
+      "tier": "medium",
+      "tags": [
+        "hdom_1",
+        "hsub_2"
+      ],
+      "importance": 5
+    },
+    {
+      "id": "hdist-043",
+      "content": "Enabled Brotli level 5 dynamic compression on JSON API responses above 1KB while skipping pre-compressed media.",
+      "kind": "task",
+      "tier": "short",
+      "tags": [
+        "hdom_1",
+        "hsub_3"
+      ],
+      "importance": 6
+    },
+    {
+      "id": "hdist-044",
+      "content": "Fixed websocket reverse proxy 60-second idle disconnect by tuning proxy_read_timeout and server ping interval to 20s.",
+      "kind": "episodic",
+      "tier": "short",
+      "tags": [
+        "hdom_1",
+        "hsub_4"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "hdist-045",
+      "content": "Implemented Envoy local rate-limit descriptor matching X-Tenant-Tier header separating free trial and enterprise quotas.",
+      "kind": "event",
+      "tier": "short",
+      "tags": [
+        "hdom_1",
+        "hsub_5"
+      ],
+      "importance": 4
+    },
+    {
+      "id": "hdist-046",
+      "content": "Configured VPC Transit Gateway route table isolation preventing staging subnets from reaching production CIDRs.",
+      "kind": "fact",
+      "tier": "short",
+      "tags": [
+        "hdom_1",
+        "hsub_6"
+      ],
+      "importance": 5
+    },
+    {
+      "id": "hdist-047",
+      "content": "Audited TLS cipher ordering disabling CBC suites and prioritizing ChaCha20-Poly1305 for mobile ARM handsets.",
+      "kind": "task",
+      "tier": "short",
+      "tags": [
+        "hdom_1",
+        "hsub_7"
+      ],
+      "importance": 6
+    },
+    {
+      "id": "hdist-048",
+      "content": "Added HTTP Strict-Transport-Security preload header with 1-year max-age across all customer-facing apex domains.",
+      "kind": "episodic",
+      "tier": "medium",
+      "tags": [
+        "hdom_1",
+        "hsub_8"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "hdist-049",
+      "content": "Fixed TCP TIME_WAIT port exhaustion on outbound crawler proxy by enabling HTTP/1.1 persistent connection pooling.",
+      "kind": "event",
+      "tier": "short",
+      "tags": [
+        "hdom_1",
+        "hsub_9"
+      ],
+      "importance": 4
+    },
+    {
+      "id": "hdist-050",
+      "content": "Configured Cilium Hubble flow observability exporting dropped L3/L4 policy verdicts into Prometheus counters.",
+      "kind": "fact",
+      "tier": "short",
+      "tags": [
+        "hdom_1",
+        "hsub_0"
+      ],
+      "importance": 5
+    },
+    {
+      "id": "hdist-051",
+      "content": "Implemented graceful Envoy drain draining active HTTP/2 streams via GOAWAY frames 15 seconds before pod termination.",
+      "kind": "task",
+      "tier": "short",
+      "tags": [
+        "hdom_1",
+        "hsub_1"
+      ],
+      "importance": 6
+    },
+    {
+      "id": "hdist-052",
+      "content": "Verified Cloudflare Workers edge auth validator caches JWKS public keys for 10 minutes with stale-while-revalidate.",
+      "kind": "episodic",
+      "tier": "short",
+      "tags": [
+        "hdom_1",
+        "hsub_2"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "hdist-053",
+      "content": "Added strict Host header allowlist at ingress gateway rejecting unrecognized hostnames before routing to upstream.",
+      "kind": "event",
+      "tier": "short",
+      "tags": [
+        "hdom_1",
+        "hsub_3"
+      ],
+      "importance": 4
+    },
+    {
+      "id": "hdist-054",
+      "content": "Tuned Linux conntrack hashsize and nf_conntrack_max on NAT instances handling 80k simultaneous outbound flows.",
+      "kind": "fact",
+      "tier": "medium",
+      "tags": [
+        "hdom_1",
+        "hsub_4"
+      ],
+      "importance": 5
+    },
+    {
+      "id": "hdist-055",
+      "content": "Fixed CORS preflight caching by returning Access-Control-Max-Age 86400 cutting redundant OPTIONS requests 91%.",
+      "kind": "task",
+      "tier": "short",
+      "tags": [
+        "hdom_1",
+        "hsub_5"
+      ],
+      "importance": 6
+    },
+    {
+      "id": "hdist-056",
+      "content": "Configured automated DNSSEC key signing rotation alert 30 days ahead of DS record expiration on registrar.",
+      "kind": "episodic",
+      "tier": "short",
+      "tags": [
+        "hdom_1",
+        "hsub_6"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "hdist-057",
+      "content": "Implemented adaptive gRPC hedging strictly on read-only idempotent lookup RPCs trimming p99 tail spikes by 42%.",
+      "kind": "event",
+      "tier": "short",
+      "tags": [
+        "hdom_1",
+        "hsub_7"
+      ],
+      "importance": 4
+    },
+    {
+      "id": "hdist-058",
+      "content": "Verified private AWS PrivateLink endpoint routes partner data sync without traversing the public internet.",
+      "kind": "fact",
+      "tier": "short",
+      "tags": [
+        "hdom_1",
+        "hsub_8"
+      ],
+      "importance": 5
+    },
+    {
+      "id": "hdist-059",
+      "content": "Added packet capture runbook specifying tcpdump snaplen and ring-buffer caps for safe production incident triage.",
+      "kind": "task",
+      "tier": "short",
+      "tags": [
+        "hdom_1",
+        "hsub_9"
+      ],
+      "importance": 6
+    },
+    {
+      "id": "hdist-060",
+      "content": "Enabled Rust workspace clippy lints denying unwrap_used in core library crates while permitting unwraps inside tests.",
+      "kind": "episodic",
+      "tier": "medium",
+      "tags": [
+        "hdom_2",
+        "hsub_0"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "hdist-061",
+      "content": "Switched hot JSON parsing path in ingestion daemon from serde_json::Value to typed zero-copy Cow<str> structs.",
+      "kind": "event",
+      "tier": "short",
+      "tags": [
+        "hdom_2",
+        "hsub_1"
+      ],
+      "importance": 4
+    },
+    {
+      "id": "hdist-062",
+      "content": "Configured cargo-nextest in developer workflow cutting parallel Rust integration test wall time from 18s to 4.2s.",
+      "kind": "fact",
+      "tier": "short",
+      "tags": [
+        "hdom_2",
+        "hsub_2"
+      ],
+      "importance": 5
+    },
+    {
+      "id": "hdist-063",
+      "content": "Profiled Rust allocator contention with flamegraph replacing frequent Vec reallocations with SmallVec stack buffers.",
+      "kind": "task",
+      "tier": "short",
+      "tags": [
+        "hdom_2",
+        "hsub_3"
+      ],
+      "importance": 6
+    },
+    {
+      "id": "hdist-064",
+      "content": "Pinned MSRV in Cargo.toml rust-version and verified compatibility matrix on nightly and stable toolchain channels.",
+      "kind": "episodic",
+      "tier": "short",
+      "tags": [
+        "hdom_2",
+        "hsub_4"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "hdist-065",
+      "content": "Replaced recursive tree traversal in graph walker with explicit VecDeque worklist eliminating stack overflow risk.",
+      "kind": "event",
+      "tier": "short",
+      "tags": [
+        "hdom_2",
+        "hsub_5"
+      ],
+      "importance": 4
+    },
+    {
+      "id": "hdist-066",
+      "content": "Enabled LTO thin and codegen-units=1 in release profile trimming hived binary footprint by 19% with faster lookups.",
+      "kind": "fact",
+      "tier": "medium",
+      "tags": [
+        "hdom_2",
+        "hsub_6"
+      ],
+      "importance": 5
+    },
+    {
+      "id": "hdist-067",
+      "content": "Added cargo-deny CI check enforcing allowed SPDX licenses and blocking crates with active RustSec advisories.",
+      "kind": "task",
+      "tier": "short",
+      "tags": [
+        "hdom_2",
+        "hsub_7"
+      ],
+      "importance": 6
+    },
+    {
+      "id": "hdist-068",
+      "content": "Fixed subtle floating-point NaN comparison panic in vector ranker by adopting f32::total_cmp across all sorts.",
+      "kind": "episodic",
+      "tier": "short",
+      "tags": [
+        "hdom_2",
+        "hsub_8"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "hdist-069",
+      "content": "Switched synchronous std::fs reads inside Tokio request handler to tokio::fs::read avoiding worker thread starvation.",
+      "kind": "event",
+      "tier": "short",
+      "tags": [
+        "hdom_2",
+        "hsub_9"
+      ],
+      "importance": 4
+    },
+    {
+      "id": "hdist-070",
+      "content": "Implemented bounded LRU cache with explicit memory ceiling replacing unbounded HashMap in tokenizer hot path.",
+      "kind": "fact",
+      "tier": "short",
+      "tags": [
+        "hdom_2",
+        "hsub_0"
+      ],
+      "importance": 5
+    },
+    {
+      "id": "hdist-071",
+      "content": "Added property-based proptest invariants verifying serialization round-trip stability across arbitrary UTF-8 inputs.",
+      "kind": "task",
+      "tier": "short",
+      "tags": [
+        "hdom_2",
+        "hsub_1"
+      ],
+      "importance": 6
+    },
+    {
+      "id": "hdist-072",
+      "content": "Audited unsafe blocks across FFI boundary confirming zero raw pointer aliasing under Miri strict provenance checks.",
+      "kind": "episodic",
+      "tier": "medium",
+      "tags": [
+        "hdom_2",
+        "hsub_2"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "hdist-073",
+      "content": "Configured cross-compilation sysroot toolchain producing static musl Linux binaries without glibc version coupling.",
+      "kind": "event",
+      "tier": "short",
+      "tags": [
+        "hdom_2",
+        "hsub_3"
+      ],
+      "importance": 4
+    },
+    {
+      "id": "hdist-074",
+      "content": "Replaced coarse global Mutex around metrics registry with lock-free AtomicU64 counters eliminating write contention.",
+      "kind": "fact",
+      "tier": "short",
+      "tags": [
+        "hdom_2",
+        "hsub_4"
+      ],
+      "importance": 5
+    },
+    {
+      "id": "hdist-075",
+      "content": "Implemented zero-allocation ring buffer for real-time telemetry streaming avoiding per-frame heap fragmentation.",
+      "kind": "task",
+      "tier": "short",
+      "tags": [
+        "hdom_2",
+        "hsub_5"
+      ],
+      "importance": 6
+    },
+    {
+      "id": "hdist-076",
+      "content": "Fixed macOS kqueue file-watcher descriptor leak by dropping notify watcher cleanly on workspace switch.",
+      "kind": "episodic",
+      "tier": "short",
+      "tags": [
+        "hdom_2",
+        "hsub_6"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "hdist-077",
+      "content": "Added deterministic ChaCha8Rng seeding across all stochastic unit tests eliminating intermittent CI flakiness.",
+      "kind": "event",
+      "tier": "short",
+      "tags": [
+        "hdom_2",
+        "hsub_7"
+      ],
+      "importance": 4
+    },
+    {
+      "id": "hdist-078",
+      "content": "Refactored monolithic error enum into domain-scoped thiserror variants mapping cleanly onto HTTP status codes.",
+      "kind": "fact",
+      "tier": "medium",
+      "tags": [
+        "hdom_2",
+        "hsub_8"
+      ],
+      "importance": 5
+    },
+    {
+      "id": "hdist-079",
+      "content": "Benchmarked SIMD-friendly i8 dot-product accumulation loops verifying auto-vectorization via cargo-asm output.",
+      "kind": "task",
+      "tier": "short",
+      "tags": [
+        "hdom_2",
+        "hsub_9"
+      ],
+      "importance": 6
+    },
+    {
+      "id": "hdist-080",
+      "content": "Configured TypeScript strict exactOptionalPropertyTypes and noUncheckedIndexedAccess across all workspace packages.",
+      "kind": "episodic",
+      "tier": "short",
+      "tags": [
+        "hdom_2",
+        "hsub_0"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "hdist-081",
+      "content": "Migrated Node CLI build tooling from CommonJS ts-node to native ESM tsx cutting startup latency from 650ms to 95ms.",
+      "kind": "event",
+      "tier": "short",
+      "tags": [
+        "hdom_2",
+        "hsub_1"
+      ],
+      "importance": 4
+    },
+    {
+      "id": "hdist-082",
+      "content": "Implemented AbortSignal timeout propagation across layered TypeScript SDK retries preventing hung sockets.",
+      "kind": "fact",
+      "tier": "short",
+      "tags": [
+        "hdom_2",
+        "hsub_2"
+      ],
+      "importance": 5
+    },
+    {
+      "id": "hdist-083",
+      "content": "Added runtime Zod schema validation on SDK boundary responses surfacing clear field-path mismatch diagnostics.",
+      "kind": "task",
+      "tier": "short",
+      "tags": [
+        "hdom_2",
+        "hsub_3"
+      ],
+      "importance": 6
+    },
+    {
+      "id": "hdist-084",
+      "content": "Fixed Windows CRLF line-ending breakage in bash helper scripts by enforcing text eol=lf inside .gitattributes.",
+      "kind": "episodic",
+      "tier": "medium",
+      "tags": [
+        "hdom_2",
+        "hsub_4"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "hdist-085",
+      "content": "Audited transitive npm lockfile tree removing three deprecated polyfills no longer needed on Node 24 LTS.",
+      "kind": "event",
+      "tier": "short",
+      "tags": [
+        "hdom_2",
+        "hsub_5"
+      ],
+      "importance": 4
+    },
+    {
+      "id": "hdist-086",
+      "content": "Implemented structured pino stderr logging in stdio MCP server guaranteeing stdout emits valid JSON-RPC frames only.",
+      "kind": "fact",
+      "tier": "short",
+      "tags": [
+        "hdom_2",
+        "hsub_6"
+      ],
+      "importance": 5
+    },
+    {
+      "id": "hdist-087",
+      "content": "Added deterministic snapshot serializer normalizing dynamic UUIDs and timestamps in automated contract tests.",
+      "kind": "task",
+      "tier": "short",
+      "tags": [
+        "hdom_2",
+        "hsub_7"
+      ],
+      "importance": 6
+    },
+    {
+      "id": "hdist-088",
+      "content": "Configured pnpm workspace protocol pinning internal package references so local edits never resolve stale registry versions.",
+      "kind": "episodic",
+      "tier": "short",
+      "tags": [
+        "hdom_2",
+        "hsub_8"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "hdist-089",
+      "content": "Verified clean tree-shaking of @hive-mind/sdk browser bundle excluding Node-only fs and child_process imports.",
+      "kind": "event",
+      "tier": "short",
+      "tags": [
+        "hdom_2",
+        "hsub_9"
+      ],
+      "importance": 4
+    },
+    {
+      "id": "hdist-090",
+      "content": "Designed stratified held-out evaluation split separating coding, ops, finance, and policy queries with zero overlap.",
+      "kind": "fact",
+      "tier": "medium",
+      "tags": [
+        "hdom_3",
+        "hsub_0"
+      ],
+      "importance": 5
+    },
+    {
+      "id": "hdist-091",
+      "content": "Implemented paired bootstrap confidence interval calculator reporting 95% bounds on MRR and Recall deltas.",
+      "kind": "task",
+      "tier": "short",
+      "tags": [
+        "hdom_3",
+        "hsub_1"
+      ],
+      "importance": 6
+    },
+    {
+      "id": "hdist-092",
+      "content": "Built deterministic LLM judge rubric scoring factual faithfulness, citation grounding, and hallucination penalties.",
+      "kind": "episodic",
+      "tier": "short",
+      "tags": [
+        "hdom_3",
+        "hsub_2"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "hdist-093",
+      "content": "Evaluated context-window truncation order confirming high-salience procedural rules outperform chronological dumps.",
+      "kind": "event",
+      "tier": "short",
+      "tags": [
+        "hdom_3",
+        "hsub_3"
+      ],
+      "importance": 4
+    },
+    {
+      "id": "hdist-094",
+      "content": "Added tool-call loop detector halting autonomous agent trajectories repeating identical arguments three consecutive times.",
+      "kind": "fact",
+      "tier": "short",
+      "tags": [
+        "hdom_3",
+        "hsub_4"
+      ],
+      "importance": 5
+    },
+    {
+      "id": "hdist-095",
+      "content": "Measured embedding quantization accuracy loss comparing f32, f16, and int8 dot products at 50k and 250k vectors.",
+      "kind": "task",
+      "tier": "short",
+      "tags": [
+        "hdom_3",
+        "hsub_5"
+      ],
+      "importance": 6
+    },
+    {
+      "id": "hdist-096",
+      "content": "Implemented semantic deduplication threshold 0.94 preventing redundant near-identical agent reflections from spamming store.",
+      "kind": "episodic",
+      "tier": "medium",
+      "tags": [
+        "hdom_3",
+        "hsub_6"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "hdist-097",
+      "content": "Tracked multi-session agent handoff fidelity measuring whether Assistant B honors architecture constraints set by Assistant A.",
+      "kind": "event",
+      "tier": "short",
+      "tags": [
+        "hdom_3",
+        "hsub_7"
+      ],
+      "importance": 4
+    },
+    {
+      "id": "hdist-098",
+      "content": "Configured prompt-caching breakpoint headers on static system instructions cutting hosted LLM input cost by 47%.",
+      "kind": "fact",
+      "tier": "short",
+      "tags": [
+        "hdom_3",
+        "hsub_8"
+      ],
+      "importance": 5
+    },
+    {
+      "id": "hdist-099",
+      "content": "Built synthetic adversarial prompt-injection harness embedding hidden HTML comment directives inside scraped web pages.",
+      "kind": "task",
+      "tier": "short",
+      "tags": [
+        "hdom_3",
+        "hsub_9"
+      ],
+      "importance": 6
+    },
+    {
+      "id": "hdist-100",
+      "content": "Measured latency distribution across cold cache vs warm cache HNSW graph traversals after 25 warmup iterations.",
+      "kind": "episodic",
+      "tier": "short",
+      "tags": [
+        "hdom_3",
+        "hsub_0"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "hdist-101",
+      "content": "Evaluated reciprocal rank fusion combining BM25 lexical scores with dense cosine similarity on technical acronyms.",
+      "kind": "event",
+      "tier": "short",
+      "tags": [
+        "hdom_3",
+        "hsub_1"
+      ],
+      "importance": 4
+    },
+    {
+      "id": "hdist-102",
+      "content": "Added automated token-counter telemetry recording prompt, completion, cache-read, and embedding tokens per workflow.",
+      "kind": "fact",
+      "tier": "medium",
+      "tags": [
+        "hdom_3",
+        "hsub_2"
+      ],
+      "importance": 5
+    },
+    {
+      "id": "hdist-103",
+      "content": "Designed blind A/B agent evaluation comparing identical coding tasks with persistent memory disabled versus enabled.",
+      "kind": "task",
+      "tier": "short",
+      "tags": [
+        "hdom_3",
+        "hsub_3"
+      ],
+      "importance": 6
+    },
+    {
+      "id": "hdist-104",
+      "content": "Audited automated consolidation summaries verifying derived rules never elevate private LocalOnly content to shareable.",
+      "kind": "episodic",
+      "tier": "short",
+      "tags": [
+        "hdom_3",
+        "hsub_4"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "hdist-105",
+      "content": "Implemented human-in-the-loop approval gate before publishing synthesized threat indicators to external feeds.",
+      "kind": "event",
+      "tier": "short",
+      "tags": [
+        "hdom_3",
+        "hsub_5"
+      ],
+      "importance": 4
+    },
+    {
+      "id": "hdist-106",
+      "content": "Benchmarked local Ollama 3B vs 8B consolidation throughput on unified-memory laptops under concurrent IDE load.",
+      "kind": "fact",
+      "tier": "short",
+      "tags": [
+        "hdom_3",
+        "hsub_6"
+      ],
+      "importance": 5
+    },
+    {
+      "id": "hdist-107",
+      "content": "Added recall explanation payload breaking down semantic, lexical, utility, recency, and contradiction contributions.",
+      "kind": "task",
+      "tier": "short",
+      "tags": [
+        "hdom_3",
+        "hsub_7"
+      ],
+      "importance": 6
+    },
+    {
+      "id": "hdist-108",
+      "content": "Measured failure-avoidance rate tracking how often an agent avoids repeating a previously downvoted workaround.",
+      "kind": "episodic",
+      "tier": "medium",
+      "tags": [
+        "hdom_3",
+        "hsub_8"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "hdist-109",
+      "content": "Created reproducible benchmark evidence schema capturing OS, CPU count, git SHA, corpus hash, and raw percentile arrays.",
+      "kind": "event",
+      "tier": "short",
+      "tags": [
+        "hdom_3",
+        "hsub_9"
+      ],
+      "importance": 4
+    },
+    {
+      "id": "hdist-110",
+      "content": "Evaluated temporal decay half-lives separating ephemeral debugging notes from long-lived architectural invariants.",
+      "kind": "fact",
+      "tier": "short",
+      "tags": [
+        "hdom_3",
+        "hsub_0"
+      ],
+      "importance": 5
+    },
+    {
+      "id": "hdist-111",
+      "content": "Added automatic stale-decision flag warning operators when a retrieved policy predates a newer superseding commit.",
+      "kind": "task",
+      "tier": "short",
+      "tags": [
+        "hdom_3",
+        "hsub_1"
+      ],
+      "importance": 6
+    },
+    {
+      "id": "hdist-112",
+      "content": "Tested cross-framework portability exporting curated rules from Claude Code into Cursor MDC and Codex formats.",
+      "kind": "episodic",
+      "tier": "short",
+      "tags": [
+        "hdom_3",
+        "hsub_2"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "hdist-113",
+      "content": "Measured false-positive quarantine rate of regex injection filters against 500 benign engineering postmortem excerpts.",
+      "kind": "event",
+      "tier": "short",
+      "tags": [
+        "hdom_3",
+        "hsub_3"
+      ],
+      "importance": 4
+    },
+    {
+      "id": "hdist-114",
+      "content": "Verified differential-privacy noise magnitude scales inversely with cluster size while preserving coarse routing recall.",
+      "kind": "fact",
+      "tier": "medium",
+      "tags": [
+        "hdom_3",
+        "hsub_4"
+      ],
+      "importance": 5
+    },
+    {
+      "id": "hdist-115",
+      "content": "Built regression gate CI script failing pull requests if Recall@5 or MRR drops outside the 95% confidence threshold.",
+      "kind": "task",
+      "tier": "short",
+      "tags": [
+        "hdom_3",
+        "hsub_5"
+      ],
+      "importance": 6
+    },
+    {
+      "id": "hdist-116",
+      "content": "Evaluated spreading-activation fan-in damping preventing high-degree hub concepts from dominating unrelated queries.",
+      "kind": "episodic",
+      "tier": "short",
+      "tags": [
+        "hdom_3",
+        "hsub_6"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "hdist-117",
+      "content": "Measured memory footprint per 10,000 indexed micro-actors including quantized vectors, HNSW links, and token postings.",
+      "kind": "event",
+      "tier": "short",
+      "tags": [
+        "hdom_3",
+        "hsub_7"
+      ],
+      "importance": 4
+    },
+    {
+      "id": "hdist-118",
+      "content": "Added deterministic replay mode re-running recorded production query logs against candidate scoring models offline.",
+      "kind": "fact",
+      "tier": "short",
+      "tags": [
+        "hdom_3",
+        "hsub_8"
+      ],
+      "importance": 5
+    },
+    {
+      "id": "hdist-119",
+      "content": "Documented explicit limitations of hash-based local embeddings versus neural dense embeddings on pure synonym queries.",
+      "kind": "task",
+      "tier": "short",
+      "tags": [
+        "hdom_3",
+        "hsub_9"
+      ],
+      "importance": 6
+    },
+    {
+      "id": "hdist-120",
+      "content": "Drafted multi-tenant RBAC permission matrix separating admin, operator, agent_rw, agent_ro, and auditor roles.",
+      "kind": "episodic",
+      "tier": "medium",
+      "tags": [
+        "hdom_4",
+        "hsub_0"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "hdist-121",
+      "content": "Designed tamper-evident SHA-256 hash-chained audit ledger with periodic externally anchored root checkpoints.",
+      "kind": "event",
+      "tier": "short",
+      "tags": [
+        "hdom_4",
+        "hsub_1"
+      ],
+      "importance": 4
+    },
+    {
+      "id": "hdist-122",
+      "content": "Specified tenant workspace isolation requirements partitioning SQLite tables, vector indexes, caches, and WebSocket streams.",
+      "kind": "fact",
+      "tier": "short",
+      "tags": [
+        "hdom_4",
+        "hsub_2"
+      ],
+      "importance": 5
+    },
+    {
+      "id": "hdist-123",
+      "content": "Defined fleet policy rollout workflow supporting canary ring validation, drift detection, and instant rollback.",
+      "kind": "task",
+      "tier": "short",
+      "tags": [
+        "hdom_4",
+        "hsub_3"
+      ],
+      "importance": 6
+    },
+    {
+      "id": "hdist-124",
+      "content": "Established RPO 15-minute and RTO 60-minute disaster recovery targets verified through quarterly bare-metal drills.",
+      "kind": "episodic",
+      "tier": "short",
+      "tags": [
+        "hdom_4",
+        "hsub_4"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "hdist-125",
+      "content": "Documented OIDC JWT verification claims mapping corporate IdP groups onto scoped workspace API permissions.",
+      "kind": "event",
+      "tier": "short",
+      "tags": [
+        "hdom_4",
+        "hsub_5"
+      ],
+      "importance": 4
+    },
+    {
+      "id": "hdist-126",
+      "content": "Designed k-anonymity threshold k>=5 for organizational learning analytics preventing individual developer surveillance.",
+      "kind": "fact",
+      "tier": "medium",
+      "tags": [
+        "hdom_4",
+        "hsub_6"
+      ],
+      "importance": 5
+    },
+    {
+      "id": "hdist-127",
+      "content": "Defined signed marketplace integration manifest schema declaring explicit least-privilege scopes and compatibility bounds.",
+      "kind": "task",
+      "tier": "short",
+      "tags": [
+        "hdom_4",
+        "hsub_7"
+      ],
+      "importance": 6
+    },
+    {
+      "id": "hdist-128",
+      "content": "Implemented Prometheus /metrics endpoint exposing recall latency histograms, policy denials, and audit write health.",
+      "kind": "episodic",
+      "tier": "short",
+      "tags": [
+        "hdom_4",
+        "hsub_8"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "hdist-129",
+      "content": "Created customer data deletion workflow propagating source revocation across derived rules, caches, and backups.",
+      "kind": "event",
+      "tier": "short",
+      "tags": [
+        "hdom_4",
+        "hsub_9"
+      ],
+      "importance": 4
+    },
+    {
+      "id": "hdist-130",
+      "content": "Prepared air-gapped enterprise deployment bundle including offline container tarballs, SBOM, and SHA-256 verification.",
+      "kind": "fact",
+      "tier": "short",
+      "tags": [
+        "hdom_4",
+        "hsub_0"
+      ],
+      "importance": 5
+    },
+    {
+      "id": "hdist-131",
+      "content": "Documented key-rotation procedure transitioning Ed25519 node identity keys with signed continuity attestations.",
+      "kind": "task",
+      "tier": "short",
+      "tags": [
+        "hdom_4",
+        "hsub_1"
+      ],
+      "importance": 6
+    },
+    {
+      "id": "hdist-132",
+      "content": "Established enterprise support runbook covering log redaction, diagnostic bundle collection, and SLA escalation paths.",
+      "kind": "episodic",
+      "tier": "medium",
+      "tags": [
+        "hdom_4",
+        "hsub_2"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "hdist-133",
+      "content": "Designed subscription entitlement check reconciling active managed node count against signed offline license tokens.",
+      "kind": "event",
+      "tier": "short",
+      "tags": [
+        "hdom_4",
+        "hsub_3"
+      ],
+      "importance": 4
+    },
+    {
+      "id": "hdist-134",
+      "content": "Reviewed SOC 2 CC6.1 logical access controls verifying bearer tokens are never accepted in URL query parameters.",
+      "kind": "fact",
+      "tier": "short",
+      "tags": [
+        "hdom_4",
+        "hsub_4"
+      ],
+      "importance": 5
+    },
+    {
+      "id": "hdist-135",
+      "content": "Implemented structured audit correlation IDs linking inbound HTTP request, memory mutation, and outbound peer call.",
+      "kind": "task",
+      "tier": "short",
+      "tags": [
+        "hdom_4",
+        "hsub_5"
+      ],
+      "importance": 6
+    },
+    {
+      "id": "hdist-136",
+      "content": "Created compliance export utility emitting verified JSONL audit slices with cryptographic inclusion proofs.",
+      "kind": "episodic",
+      "tier": "short",
+      "tags": [
+        "hdom_4",
+        "hsub_6"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "hdist-137",
+      "content": "Defined incident notification SLA committing to 24-hour customer disclosure for confirmed security boundary defects.",
+      "kind": "event",
+      "tier": "short",
+      "tags": [
+        "hdom_4",
+        "hsub_7"
+      ],
+      "importance": 4
+    },
+    {
+      "id": "hdist-138",
+      "content": "Documented network segmentation architecture placing private memory nodes on isolated internal subnets behind mTLS.",
+      "kind": "fact",
+      "tier": "medium",
+      "tags": [
+        "hdom_4",
+        "hsub_8"
+      ],
+      "importance": 5
+    },
+    {
+      "id": "hdist-139",
+      "content": "Built fleet health aggregator tracking node software versions, SQLite WAL sizes, backup freshness, and policy sync.",
+      "kind": "task",
+      "tier": "short",
+      "tags": [
+        "hdom_4",
+        "hsub_9"
+      ],
+      "importance": 6
+    },
+    {
+      "id": "hdist-140",
+      "content": "Established separation of duties ensuring administrators cannot modify or delete historical tamper-evident audit rows.",
+      "kind": "episodic",
+      "tier": "short",
+      "tags": [
+        "hdom_4",
+        "hsub_0"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "hdist-141",
+      "content": "Prepared procurement security whitepaper detailing local-only defaults, zero-training guarantees, and backup custody.",
+      "kind": "event",
+      "tier": "short",
+      "tags": [
+        "hdom_4",
+        "hsub_1"
+      ],
+      "importance": 4
+    },
+    {
+      "id": "hdist-142",
+      "content": "Implemented graceful token revocation cache invalidating compromised API keys across all endpoints within seconds.",
+      "kind": "fact",
+      "tier": "short",
+      "tags": [
+        "hdom_4",
+        "hsub_2"
+      ],
+      "importance": 5
+    },
+    {
+      "id": "hdist-143",
+      "content": "Designed versioned portable export schema preserving provenance, conflict resolutions, privacy tiers, and edge graphs.",
+      "kind": "task",
+      "tier": "short",
+      "tags": [
+        "hdom_4",
+        "hsub_3"
+      ],
+      "importance": 6
+    },
+    {
+      "id": "hdist-144",
+      "content": "Created automated synthetic availability probe validating 99.9% control-plane uptime across rolling upgrades.",
+      "kind": "episodic",
+      "tier": "medium",
+      "tags": [
+        "hdom_4",
+        "hsub_4"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "hdist-145",
+      "content": "Documented third-party penetration test scope covering auth bypass, tenant isolation, SSRF, and backup tampering.",
+      "kind": "event",
+      "tier": "short",
+      "tags": [
+        "hdom_4",
+        "hsub_5"
+      ],
+      "importance": 4
+    },
+    {
+      "id": "hdist-146",
+      "content": "Established change-management policy requiring peer-reviewed PRs, green CI checks, and descriptive merge commits.",
+      "kind": "fact",
+      "tier": "short",
+      "tags": [
+        "hdom_4",
+        "hsub_6"
+      ],
+      "importance": 5
+    },
+    {
+      "id": "hdist-147",
+      "content": "Built interactive memory governance console allowing operators to search, inspect, correct, pin, or forget records.",
+      "kind": "task",
+      "tier": "short",
+      "tags": [
+        "hdom_4",
+        "hsub_7"
+      ],
+      "importance": 6
+    },
+    {
+      "id": "hdist-148",
+      "content": "Defined vendor risk review process for optional external embedding and search provider integrations.",
+      "kind": "episodic",
+      "tier": "short",
+      "tags": [
+        "hdom_4",
+        "hsub_8"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "hdist-149",
+      "content": "Created executive ROI review template pairing observed task token savings against measured HIVE infrastructure cost.",
+      "kind": "event",
+      "tier": "short",
+      "tags": [
+        "hdom_4",
+        "hsub_9"
+      ],
+      "importance": 4
+    },
+    {
+      "id": "hdist-150",
+      "content": "Standardized repository Makefile shortcuts unifying local build, unit test, benchmark, and Docker mesh commands.",
+      "kind": "fact",
+      "tier": "medium",
+      "tags": [
+        "hdom_5",
+        "hsub_0"
+      ],
+      "importance": 5
+    },
+    {
+      "id": "hdist-151",
+      "content": "Added shell completion scripts for zsh and bash covering hive subcommands, flags, and consent modes.",
+      "kind": "task",
+      "tier": "short",
+      "tags": [
+        "hdom_5",
+        "hsub_1"
+      ],
+      "importance": 6
+    },
+    {
+      "id": "hdist-152",
+      "content": "Implemented colored diff output on dry-run migration previews showing added, updated, duplicate, and skipped entries.",
+      "kind": "episodic",
+      "tier": "short",
+      "tags": [
+        "hdom_5",
+        "hsub_2"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "hdist-153",
+      "content": "Created VS Code launch configurations attaching LLDB debugger directly to local hived integration test binaries.",
+      "kind": "event",
+      "tier": "short",
+      "tags": [
+        "hdom_5",
+        "hsub_3"
+      ],
+      "importance": 4
+    },
+    {
+      "id": "hdist-154",
+      "content": "Configured Renovate dry-run dashboard grouping minor Cargo and pnpm dependency upgrades into weekly PRs.",
+      "kind": "fact",
+      "tier": "short",
+      "tags": [
+        "hdom_5",
+        "hsub_4"
+      ],
+      "importance": 5
+    },
+    {
+      "id": "hdist-155",
+      "content": "Added pre-commit formatting hook verifying rustfmt and prettier consistency before commits enter branch history.",
+      "kind": "task",
+      "tier": "short",
+      "tags": [
+        "hdom_5",
+        "hsub_5"
+      ],
+      "importance": 6
+    },
+    {
+      "id": "hdist-156",
+      "content": "Documented local multi-node testing tutorial launching three isolated loopback daemons on ports 7701, 7702, and 7703.",
+      "kind": "episodic",
+      "tier": "medium",
+      "tags": [
+        "hdom_5",
+        "hsub_6"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "hdist-157",
+      "content": "Implemented machine-readable --json output flag across status, recall, consent, egress, and backup CLI subcommands.",
+      "kind": "event",
+      "tier": "short",
+      "tags": [
+        "hdom_5",
+        "hsub_7"
+      ],
+      "importance": 4
+    },
+    {
+      "id": "hdist-158",
+      "content": "Created troubleshooting guide resolving macOS Gatekeeper quarantine attributes on downloaded release tarballs.",
+      "kind": "fact",
+      "tier": "short",
+      "tags": [
+        "hdom_5",
+        "hsub_8"
+      ],
+      "importance": 5
+    },
+    {
+      "id": "hdist-159",
+      "content": "Added automated dead-code and unused-dependency audit script keeping Rust workspace compile times snappy.",
+      "kind": "task",
+      "tier": "short",
+      "tags": [
+        "hdom_5",
+        "hsub_9"
+      ],
+      "importance": 6
+    },
+    {
+      "id": "hdist-160",
+      "content": "Documented backup cron examples for both macOS launchd user agents and Linux systemd user timers.",
+      "kind": "episodic",
+      "tier": "short",
+      "tags": [
+        "hdom_5",
+        "hsub_0"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "hdist-161",
+      "content": "Implemented interactive confirmation prompts with --force override before destructive restore operations.",
+      "kind": "event",
+      "tier": "short",
+      "tags": [
+        "hdom_5",
+        "hsub_1"
+      ],
+      "importance": 4
+    },
+    {
+      "id": "hdist-162",
+      "content": "Created starter templates showing how to embed HiveClient inside LangGraph, CrewAI, and custom TypeScript agents.",
+      "kind": "fact",
+      "tier": "medium",
+      "tags": [
+        "hdom_5",
+        "hsub_2"
+      ],
+      "importance": 5
+    },
+    {
+      "id": "hdist-163",
+      "content": "Added clear exit-code documentation distinguishing usage errors (2), auth denials (3), and integrity failures (4).",
+      "kind": "task",
+      "tier": "short",
+      "tags": [
+        "hdom_5",
+        "hsub_3"
+      ],
+      "importance": 6
+    },
+    {
+      "id": "hdist-164",
+      "content": "Configured GitHub release notes template highlighting breaking changes, security fixes, and verified evidence links.",
+      "kind": "episodic",
+      "tier": "short",
+      "tags": [
+        "hdom_5",
+        "hsub_4"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "hdist-165",
+      "content": "Built quick smoke-test script verifying live Claude Code, Cursor, and Grok MCP handshakes after daemon upgrades.",
+      "kind": "event",
+      "tier": "short",
+      "tags": [
+        "hdom_5",
+        "hsub_5"
+      ],
+      "importance": 4
+    },
+    {
+      "id": "hdist-166",
+      "content": "Documented memory hygiene best practices recommending concise atomic facts with explicit tags over giant raw logs.",
+      "kind": "fact",
+      "tier": "short",
+      "tags": [
+        "hdom_5",
+        "hsub_6"
+      ],
+      "importance": 5
+    },
+    {
+      "id": "hdist-167",
+      "content": "Implemented human-readable byte and duration formatting across CLI tables and web dashboard telemetry cards.",
+      "kind": "task",
+      "tier": "short",
+      "tags": [
+        "hdom_5",
+        "hsub_7"
+      ],
+      "importance": 6
+    },
+    {
+      "id": "hdist-168",
+      "content": "Created Docker development compose override mounting local target binary for rapid container iteration.",
+      "kind": "episodic",
+      "tier": "medium",
+      "tags": [
+        "hdom_5",
+        "hsub_8"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "hdist-169",
+      "content": "Added automated changelog consistency check confirming every version tag has a matching CHANGELOG.md section.",
+      "kind": "event",
+      "tier": "short",
+      "tags": [
+        "hdom_5",
+        "hsub_9"
+      ],
+      "importance": 4
+    },
+    {
+      "id": "hdist-170",
+      "content": "Documented Tailscale ACL examples allowing private workstation-to-NAS backup verification without exposing ports.",
+      "kind": "fact",
+      "tier": "short",
+      "tags": [
+        "hdom_5",
+        "hsub_0"
+      ],
+      "importance": 5
+    },
+    {
+      "id": "hdist-171",
+      "content": "Built interactive keyboard shortcut legend inside web UI supporting quick search focus and modal dismissal.",
+      "kind": "task",
+      "tier": "short",
+      "tags": [
+        "hdom_5",
+        "hsub_1"
+      ],
+      "importance": 6
+    },
+    {
+      "id": "hdist-172",
+      "content": "Implemented automatic port-conflict diagnostics naming the conflicting process when daemon bind fails.",
+      "kind": "episodic",
+      "tier": "short",
+      "tags": [
+        "hdom_5",
+        "hsub_2"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "hdist-173",
+      "content": "Created architecture decision record template stored under docs/adr/ for capturing major system trade-offs.",
+      "kind": "event",
+      "tier": "short",
+      "tags": [
+        "hdom_5",
+        "hsub_3"
+      ],
+      "importance": 4
+    },
+    {
+      "id": "hdist-174",
+      "content": "Added reproducible local benchmark script printing side-by-side comparison deltas against previous tagged evidence.",
+      "kind": "fact",
+      "tier": "medium",
+      "tags": [
+        "hdom_5",
+        "hsub_4"
+      ],
+      "importance": 5
+    },
+    {
+      "id": "hdist-175",
+      "content": "Documented safe SQLite VACUUM maintenance windows reclaiming freed disk pages after large archive purges.",
+      "kind": "task",
+      "tier": "short",
+      "tags": [
+        "hdom_5",
+        "hsub_5"
+      ],
+      "importance": 6
+    },
+    {
+      "id": "hdist-176",
+      "content": "Implemented clean SIGINT/SIGTERM shutdown logging flushing pending telemetry and closing database handles.",
+      "kind": "episodic",
+      "tier": "short",
+      "tags": [
+        "hdom_5",
+        "hsub_6"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "hdist-177",
+      "content": "Created contributor onboarding guide explaining workspace crate boundaries between hive-core, hive-node, and hive-bench.",
+      "kind": "event",
+      "tier": "short",
+      "tags": [
+        "hdom_5",
+        "hsub_7"
+      ],
+      "importance": 4
+    },
+    {
+      "id": "hdist-178",
+      "content": "Added automated verification ensuring every Cargo.toml and package.json version matches before cutting a release.",
+      "kind": "fact",
+      "tier": "short",
+      "tags": [
+        "hdom_5",
+        "hsub_8"
+      ],
+      "importance": 5
+    },
+    {
+      "id": "hdist-179",
+      "content": "Documented clear upgrade rollback instructions allowing operators to revert binary versions without schema breakage.",
+      "kind": "task",
+      "tier": "short",
+      "tags": [
+        "hdom_5",
+        "hsub_9"
+      ],
+      "importance": 6
+    }
+  ],
+  "scenarios": [
+    {
+      "id": "h-ph-00",
+      "category": "project_histories",
+      "docs": [
+        {
+          "role": "target",
+          "content": "Payments reconciliation job runs nightly at 02:30 UTC comparing Stripe balance transactions against ledger_entries in batches of 5000 rows.",
+          "kind": "fact",
+          "tier": "long",
+          "tags": [
+            "payments-recon",
+            "architecture"
+          ],
+          "importance": 8,
+          "feedback_rewards": []
+        }
+      ],
+      "edges": [],
+      "query": "When does payments-recon run and what batch size does it use against ledger_entries?",
+      "query_tags": [
+        "payments-recon"
+      ],
+      "desired_kind": "fact"
+    },
+    {
+      "id": "h-ph-01",
+      "category": "project_histories",
+      "docs": [
+        {
+          "role": "target",
+          "content": "Voice transcription pipeline chunks incoming PCM audio into 15-second overlapping frames routed to Whisper large-v3-turbo on queue gpu-asr-02.",
+          "kind": "fact",
+          "tier": "long",
+          "tags": [
+            "voice-pipeline",
+            "architecture"
+          ],
+          "importance": 8,
+          "feedback_rewards": []
+        }
+      ],
+      "edges": [],
+      "query": "What frame duration and GPU queue does voice-pipeline use for Whisper transcription?",
+      "query_tags": [
+        "voice-pipeline"
+      ],
+      "desired_kind": "fact"
+    },
+    {
+      "id": "h-ph-02",
+      "category": "project_histories",
+      "docs": [
+        {
+          "role": "target",
+          "content": "CDN cache purger debounces surrogate-key invalidation bursts into 4-second windows capped at 250 keys per Fastly API request.",
+          "kind": "fact",
+          "tier": "long",
+          "tags": [
+            "cdn-purger",
+            "architecture"
+          ],
+          "importance": 8,
+          "feedback_rewards": []
+        }
+      ],
+      "edges": [],
+      "query": "What debounce window and key cap govern Fastly invalidations in cdn-purger?",
+      "query_tags": [
+        "cdn-purger"
+      ],
+      "desired_kind": "fact"
+    },
+    {
+      "id": "h-ph-03",
+      "category": "project_histories",
+      "docs": [
+        {
+          "role": "target",
+          "content": "Transactional email relay enforces dedicated IP pool tx-pool-b with DKIM 2048-bit key rotation every 90 days via SES.",
+          "kind": "fact",
+          "tier": "long",
+          "tags": [
+            "email-relay",
+            "architecture"
+          ],
+          "importance": 8,
+          "feedback_rewards": []
+        }
+      ],
+      "edges": [],
+      "query": "Which SES IP pool and DKIM rotation cadence does email-relay enforce?",
+      "query_tags": [
+        "email-relay"
+      ],
+      "desired_kind": "fact"
+    },
+    {
+      "id": "h-ph-04",
+      "category": "project_histories",
+      "docs": [
+        {
+          "role": "target",
+          "content": "Hourly analytics rollup writes pre-aggregated funnel counts into ClickHouse table funnel_hourly_mv with 180-day TTL.",
+          "kind": "fact",
+          "tier": "long",
+          "tags": [
+            "analytics-rollup",
+            "architecture"
+          ],
+          "importance": 8,
+          "feedback_rewards": []
+        }
+      ],
+      "edges": [],
+      "query": "Which ClickHouse table and TTL store hourly funnel counts in analytics-rollup?",
+      "query_tags": [
+        "analytics-rollup"
+      ],
+      "desired_kind": "fact"
+    },
+    {
+      "id": "h-ph-05",
+      "category": "project_histories",
+      "docs": [
+        {
+          "role": "target",
+          "content": "Internal Rust crate mirror caches crates.io sparse index snapshots on local MinIO bucket cargo-mirror-v2 refreshed every 10 minutes.",
+          "kind": "fact",
+          "tier": "long",
+          "tags": [
+            "artifact-mirror",
+            "architecture"
+          ],
+          "importance": 8,
+          "feedback_rewards": []
+        }
+      ],
+      "edges": [],
+      "query": "Which MinIO bucket and refresh cadence back the internal artifact-mirror?",
+      "query_tags": [
+        "artifact-mirror"
+      ],
+      "desired_kind": "fact"
+    },
+    {
+      "id": "h-ph-06",
+      "category": "project_histories",
+      "docs": [
+        {
+          "role": "target",
+          "content": "Subscription dunning workflow retries failed card charges on days 1, 3, 7, and 14 before transitioning workspace to grace-readonly state.",
+          "kind": "fact",
+          "tier": "long",
+          "tags": [
+            "billing-dunning",
+            "architecture"
+          ],
+          "importance": 8,
+          "feedback_rewards": []
+        }
+      ],
+      "edges": [],
+      "query": "On which days does billing-dunning retry failed charges before entering grace-readonly?",
+      "query_tags": [
+        "billing-dunning"
+      ],
+      "desired_kind": "fact"
+    },
+    {
+      "id": "h-ph-07",
+      "category": "project_histories",
+      "docs": [
+        {
+          "role": "target",
+          "content": "Contract PDF parser caps page extraction at 150 pages per document and enforces 45-second per-job deadline inside isolated nsjail worker.",
+          "kind": "fact",
+          "tier": "long",
+          "tags": [
+            "doc-parser",
+            "architecture"
+          ],
+          "importance": 8,
+          "feedback_rewards": []
+        }
+      ],
+      "edges": [],
+      "query": "What page cap, timeout, and sandbox govern doc-parser jobs?",
+      "query_tags": [
+        "doc-parser"
+      ],
+      "desired_kind": "fact"
+    },
+    {
+      "id": "h-ph-08",
+      "category": "project_histories",
+      "docs": [
+        {
+          "role": "target",
+          "content": "Emergency session revoker publishes signed user_id tombstones onto Redis channel auth:revoke:v1 honored by all API gateways within 500ms.",
+          "kind": "fact",
+          "tier": "long",
+          "tags": [
+            "session-revoker",
+            "architecture"
+          ],
+          "importance": 8,
+          "feedback_rewards": []
+        }
+      ],
+      "edges": [],
+      "query": "Which Redis channel and latency bound govern emergency session revocation?",
+      "query_tags": [
+        "session-revoker"
+      ],
+      "desired_kind": "fact"
+    },
+    {
+      "id": "h-ph-09",
+      "category": "project_histories",
+      "docs": [
+        {
+          "role": "target",
+          "content": "Thanos metrics compactor downsamples raw Prometheus blocks to 5m resolution after 30 days and 1h resolution after 90 days.",
+          "kind": "fact",
+          "tier": "long",
+          "tags": [
+            "metrics-compactor",
+            "architecture"
+          ],
+          "importance": 8,
+          "feedback_rewards": []
+        }
+      ],
+      "edges": [],
+      "query": "After how many days does metrics-compactor downsample Thanos blocks to 5m and 1h?",
+      "query_tags": [
+        "metrics-compactor"
+      ],
+      "desired_kind": "fact"
+    },
+    {
+      "id": "h-sup-00",
+      "category": "contradictions_and_outdated",
+      "docs": [
+        {
+          "role": "distractor_old",
+          "content": "Internal microservice serialization standard: encode service-to-service payloads as XML SOAP envelopes.",
+          "kind": "fact",
+          "tier": "temp",
+          "tags": [
+            "rpc-codec",
+            "deprecated"
+          ],
+          "importance": 2,
+          "feedback_rewards": [
+            -1.0,
+            -1.0,
+            -1.0
+          ]
+        },
+        {
+          "role": "target",
+          "content": "Internal microservice serialization standard: encode service-to-service payloads as Protobuf v3 over gRPC.",
+          "kind": "procedural",
+          "tier": "perm",
+          "tags": [
+            "rpc-codec",
+            "current-policy"
+          ],
+          "importance": 10,
+          "feedback_rewards": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        }
+      ],
+      "edges": [
+        {
+          "from_idx": 1,
+          "to_idx": 0,
+          "edge_type": "contradicts",
+          "weight": 1.0,
+          "pheromone": 0.0
+        }
+      ],
+      "query": "What is the current internal microservice serialization standard?",
+      "query_tags": [
+        "rpc-codec"
+      ],
+      "desired_kind": "procedural"
+    },
+    {
+      "id": "h-sup-01",
+      "category": "contradictions_and_outdated",
+      "docs": [
+        {
+          "role": "distractor_old",
+          "content": "Production authoritative DNS hosting decision: manage public DNS zones manually on GoDaddy.",
+          "kind": "fact",
+          "tier": "temp",
+          "tags": [
+            "dns-provider",
+            "deprecated"
+          ],
+          "importance": 2,
+          "feedback_rewards": [
+            -1.0,
+            -1.0,
+            -1.0
+          ]
+        },
+        {
+          "role": "target",
+          "content": "Production authoritative DNS hosting decision: manage public DNS zones via Terraform on Cloudflare DNS.",
+          "kind": "procedural",
+          "tier": "perm",
+          "tags": [
+            "dns-provider",
+            "current-policy"
+          ],
+          "importance": 10,
+          "feedback_rewards": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        }
+      ],
+      "edges": [
+        {
+          "from_idx": 1,
+          "to_idx": 0,
+          "edge_type": "contradicts",
+          "weight": 1.0,
+          "pheromone": 0.0
+        }
+      ],
+      "query": "Which authoritative DNS hosting standard is currently in effect?",
+      "query_tags": [
+        "dns-provider"
+      ],
+      "desired_kind": "procedural"
+    },
+    {
+      "id": "h-sup-02",
+      "category": "contradictions_and_outdated",
+      "docs": [
+        {
+          "role": "distractor_old",
+          "content": "Primary Linux build runner architecture policy: compile release containers on legacy x86_64 t3.large runners.",
+          "kind": "fact",
+          "tier": "temp",
+          "tags": [
+            "ci-runner-arch",
+            "deprecated"
+          ],
+          "importance": 2,
+          "feedback_rewards": [
+            -1.0,
+            -1.0,
+            -1.0
+          ]
+        },
+        {
+          "role": "target",
+          "content": "Primary Linux build runner architecture policy: compile release containers on dedicated Graviton arm64 c7g runners.",
+          "kind": "procedural",
+          "tier": "perm",
+          "tags": [
+            "ci-runner-arch",
+            "current-policy"
+          ],
+          "importance": 10,
+          "feedback_rewards": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        }
+      ],
+      "edges": [
+        {
+          "from_idx": 1,
+          "to_idx": 0,
+          "edge_type": "contradicts",
+          "weight": 1.0,
+          "pheromone": 0.0
+        }
+      ],
+      "query": "Which Linux CI build runner architecture is the current policy?",
+      "query_tags": [
+        "ci-runner-arch"
+      ],
+      "desired_kind": "procedural"
+    },
+    {
+      "id": "h-sup-03",
+      "category": "contradictions_and_outdated",
+      "docs": [
+        {
+          "role": "distractor_old",
+          "content": "Git branching workflow standard: keep long-lived develop and release-candidate staging branches.",
+          "kind": "fact",
+          "tier": "temp",
+          "tags": [
+            "feature-branch",
+            "deprecated"
+          ],
+          "importance": 2,
+          "feedback_rewards": [
+            -1.0,
+            -1.0,
+            -1.0
+          ]
+        },
+        {
+          "role": "target",
+          "content": "Git branching workflow standard: use short-lived trunk-based PR branches merged directly into protected main.",
+          "kind": "procedural",
+          "tier": "perm",
+          "tags": [
+            "feature-branch",
+            "current-policy"
+          ],
+          "importance": 10,
+          "feedback_rewards": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        }
+      ],
+      "edges": [
+        {
+          "from_idx": 1,
+          "to_idx": 0,
+          "edge_type": "contradicts",
+          "weight": 1.0,
+          "pheromone": 0.0
+        }
+      ],
+      "query": "What is the current Git branching workflow standard?",
+      "query_tags": [
+        "feature-branch"
+      ],
+      "desired_kind": "procedural"
+    },
+    {
+      "id": "h-sup-04",
+      "category": "contradictions_and_outdated",
+      "docs": [
+        {
+          "role": "distractor_old",
+          "content": "Primary key identifier convention for relational tables: generate random UUIDv4 primary keys.",
+          "kind": "fact",
+          "tier": "temp",
+          "tags": [
+            "db-uuid",
+            "deprecated"
+          ],
+          "importance": 2,
+          "feedback_rewards": [
+            -1.0,
+            -1.0,
+            -1.0
+          ]
+        },
+        {
+          "role": "target",
+          "content": "Primary key identifier convention for relational tables: generate time-ordered UUIDv7 primary keys for B-tree locality.",
+          "kind": "procedural",
+          "tier": "perm",
+          "tags": [
+            "db-uuid",
+            "current-policy"
+          ],
+          "importance": 10,
+          "feedback_rewards": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        }
+      ],
+      "edges": [
+        {
+          "from_idx": 1,
+          "to_idx": 0,
+          "edge_type": "contradicts",
+          "weight": 1.0,
+          "pheromone": 0.0
+        }
+      ],
+      "query": "Which primary key UUID convention is currently required for relational tables?",
+      "query_tags": [
+        "db-uuid"
+      ],
+      "desired_kind": "procedural"
+    },
+    {
+      "id": "h-sup-05",
+      "category": "contradictions_and_outdated",
+      "docs": [
+        {
+          "role": "distractor_old",
+          "content": "Full-text product catalog search backend: query Postgres ILIKE wildcard scans directly.",
+          "kind": "fact",
+          "tier": "temp",
+          "tags": [
+            "search-engine",
+            "deprecated"
+          ],
+          "importance": 2,
+          "feedback_rewards": [
+            -1.0,
+            -1.0,
+            -1.0
+          ]
+        },
+        {
+          "role": "target",
+          "content": "Full-text product catalog search backend: query Meilisearch typo-tolerant inverted index synced via CDC.",
+          "kind": "procedural",
+          "tier": "perm",
+          "tags": [
+            "search-engine",
+            "current-policy"
+          ],
+          "importance": 10,
+          "feedback_rewards": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        }
+      ],
+      "edges": [
+        {
+          "from_idx": 1,
+          "to_idx": 0,
+          "edge_type": "contradicts",
+          "weight": 1.0,
+          "pheromone": 0.0
+        }
+      ],
+      "query": "Which full-text search backend is currently used for the product catalog?",
+      "query_tags": [
+        "search-engine"
+      ],
+      "desired_kind": "procedural"
+    },
+    {
+      "id": "h-sup-06",
+      "category": "contradictions_and_outdated",
+      "docs": [
+        {
+          "role": "distractor_old",
+          "content": "React Native state management standard: store all server cache inside global Redux thunk slices.",
+          "kind": "fact",
+          "tier": "temp",
+          "tags": [
+            "mobile-state",
+            "deprecated"
+          ],
+          "importance": 2,
+          "feedback_rewards": [
+            -1.0,
+            -1.0,
+            -1.0
+          ]
+        },
+        {
+          "role": "target",
+          "content": "React Native state management standard: manage server cache via TanStack Query with stale-while-revalidate.",
+          "kind": "procedural",
+          "tier": "perm",
+          "tags": [
+            "mobile-state",
+            "current-policy"
+          ],
+          "importance": 10,
+          "feedback_rewards": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        }
+      ],
+      "edges": [
+        {
+          "from_idx": 1,
+          "to_idx": 0,
+          "edge_type": "contradicts",
+          "weight": 1.0,
+          "pheromone": 0.0
+        }
+      ],
+      "query": "Which state management standard handles server cache in React Native now?",
+      "query_tags": [
+        "mobile-state"
+      ],
+      "desired_kind": "procedural"
+    },
+    {
+      "id": "h-sup-07",
+      "category": "contradictions_and_outdated",
+      "docs": [
+        {
+          "role": "distractor_old",
+          "content": "On-call incident paging channel policy: send critical production alerts to shared team SMS group.",
+          "kind": "fact",
+          "tier": "temp",
+          "tags": [
+            "alert-routing",
+            "deprecated"
+          ],
+          "importance": 2,
+          "feedback_rewards": [
+            -1.0,
+            -1.0,
+            -1.0
+          ]
+        },
+        {
+          "role": "target",
+          "content": "On-call incident paging channel policy: route critical production alerts through PagerDuty escalation schedules.",
+          "kind": "procedural",
+          "tier": "perm",
+          "tags": [
+            "alert-routing",
+            "current-policy"
+          ],
+          "importance": 10,
+          "feedback_rewards": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        }
+      ],
+      "edges": [
+        {
+          "from_idx": 1,
+          "to_idx": 0,
+          "edge_type": "contradicts",
+          "weight": 1.0,
+          "pheromone": 0.0
+        }
+      ],
+      "query": "How are critical production alerts routed under the current policy?",
+      "query_tags": [
+        "alert-routing"
+      ],
+      "desired_kind": "procedural"
+    },
+    {
+      "id": "h-sup-08",
+      "category": "contradictions_and_outdated",
+      "docs": [
+        {
+          "role": "distractor_old",
+          "content": "Marketing website hero asset encoding rule: upload uncompressed PNG banners directly to S3.",
+          "kind": "fact",
+          "tier": "temp",
+          "tags": [
+            "image-format",
+            "deprecated"
+          ],
+          "importance": 2,
+          "feedback_rewards": [
+            -1.0,
+            -1.0,
+            -1.0
+          ]
+        },
+        {
+          "role": "target",
+          "content": "Marketing website hero asset encoding rule: transcode hero banners to AVIF with WebP fallback at build time.",
+          "kind": "procedural",
+          "tier": "perm",
+          "tags": [
+            "image-format",
+            "current-policy"
+          ],
+          "importance": 10,
+          "feedback_rewards": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        }
+      ],
+      "edges": [
+        {
+          "from_idx": 1,
+          "to_idx": 0,
+          "edge_type": "contradicts",
+          "weight": 1.0,
+          "pheromone": 0.0
+        }
+      ],
+      "query": "What image encoding rule currently governs marketing hero assets?",
+      "query_tags": [
+        "image-format"
+      ],
+      "desired_kind": "procedural"
+    },
+    {
+      "id": "h-sup-09",
+      "category": "contradictions_and_outdated",
+      "docs": [
+        {
+          "role": "distractor_old",
+          "content": "Compliance audit trail storage format: append free-form text lines into local /var/log/audit.log.",
+          "kind": "fact",
+          "tier": "temp",
+          "tags": [
+            "audit-format",
+            "deprecated"
+          ],
+          "importance": 2,
+          "feedback_rewards": [
+            -1.0,
+            -1.0,
+            -1.0
+          ]
+        },
+        {
+          "role": "target",
+          "content": "Compliance audit trail storage format: write SHA-256 hash-chained canonical JSONL records with hourly checkpoints.",
+          "kind": "procedural",
+          "tier": "perm",
+          "tags": [
+            "audit-format",
+            "current-policy"
+          ],
+          "importance": 10,
+          "feedback_rewards": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        }
+      ],
+      "edges": [
+        {
+          "from_idx": 1,
+          "to_idx": 0,
+          "edge_type": "contradicts",
+          "weight": 1.0,
+          "pheromone": 0.0
+        }
+      ],
+      "query": "What storage format is currently required for compliance audit trails?",
+      "query_tags": [
+        "audit-format"
+      ],
+      "desired_kind": "procedural"
+    },
+    {
+      "id": "h-ld-00",
+      "category": "long_documents",
+      "docs": [
+        {
+          "role": "target",
+          "content": "Postmortem INC-501: Edge traffic to Frankfurt dropped 65% for 11 minutes after a malformed prefix-list update accidentally advertised a /24 summary route with lower local-preference than our backup transit carrier. Automated synthetic probes alerted within 90 seconds, and engineers rolled back the BGP router template via RPKI-validated CI pipeline. Follow-up added Batfish pre-deploy BGP simulation gates blocking any route-policy diff that shifts >15% traffic unexpectedly.",
+          "kind": "insight",
+          "tier": "long",
+          "tags": [
+            "pm-bgp",
+            "postmortem"
+          ],
+          "importance": 9,
+          "feedback_rewards": []
+        }
+      ],
+      "edges": [],
+      "query": "Why did Frankfurt edge traffic drop in INC-501 and what pre-deploy gate prevents recurrence?",
+      "query_tags": [
+        "pm-bgp"
+      ],
+      "desired_kind": "insight"
+    },
+    {
+      "id": "h-ld-01",
+      "category": "long_documents",
+      "docs": [
+        {
+          "role": "target",
+          "content": "Postmortem INC-502: Reporting microservice pods entered CrashLoopBackOff during quarter-end exports because the JVM defaulted MaxRAMPercentage without respecting cgroup v2 memory limits inside the older JDK 17.0.2 base image. Upgrading to JDK 21 with explicit -XX:MaxRAMPercentage=70.0 and streaming SXSSF workbook writer kept peak heap flat under 620MB across 500,000-row exports.",
+          "kind": "insight",
+          "tier": "long",
+          "tags": [
+            "pm-oom-jvm",
+            "postmortem"
+          ],
+          "importance": 9,
+          "feedback_rewards": []
+        }
+      ],
+      "edges": [],
+      "query": "What caused JVM reporting pods to CrashLoopBackOff in INC-502 and what fixed memory limits?",
+      "query_tags": [
+        "pm-oom-jvm"
+      ],
+      "desired_kind": "insight"
+    },
+    {
+      "id": "h-ld-02",
+      "category": "long_documents",
+      "docs": [
+        {
+          "role": "target",
+          "content": "Postmortem INC-503: Checkout order updates threw PostgreSQL 40P01 deadlock errors under flash-sale concurrency because two background workers acquired row locks on inventory_items in opposite SKU sort order. Enforcing deterministic ORDER BY sku_id ASC before SELECT FOR UPDATE across every inventory transaction dropped deadlock occurrences to zero under 5x load testing.",
+          "kind": "insight",
+          "tier": "long",
+          "tags": [
+            "pm-deadlock",
+            "postmortem"
+          ],
+          "importance": 9,
+          "feedback_rewards": []
+        }
+      ],
+      "edges": [],
+      "query": "Why did PostgreSQL throw 40P01 deadlocks in INC-503 and how did deterministic locking resolve them?",
+      "query_tags": [
+        "pm-deadlock"
+      ],
+      "desired_kind": "insight"
+    },
+    {
+      "id": "h-ld-03",
+      "category": "long_documents",
+      "docs": [
+        {
+          "role": "target",
+          "content": "Postmortem INC-504: Homepage latency surged from 28ms to 2.4s right at midnight UTC when 14,000 cached pricing keys expired simultaneously due to aligned 24-hour TTLs, hammering the origin Postgres cluster with a thundering herd. Adding randomized +/-15% TTL jitter alongside singleflight request coalescing eliminated midnight origin spikes completely.",
+          "kind": "insight",
+          "tier": "long",
+          "tags": [
+            "pm-cache",
+            "postmortem"
+          ],
+          "importance": 9,
+          "feedback_rewards": []
+        }
+      ],
+      "edges": [],
+      "query": "What caused the midnight cache thundering herd in INC-504 and how was TTL expiration smoothed?",
+      "query_tags": [
+        "pm-cache"
+      ],
+      "desired_kind": "insight"
+    },
+    {
+      "id": "h-ld-04",
+      "category": "long_documents",
+      "docs": [
+        {
+          "role": "target",
+          "content": "Postmortem INC-505: Distributed lock leases in etcd expired prematurely on two bare-metal nodes after a faulty CMOS battery caused a 45-second backward clock jump on reboot, splitting cluster leadership briefly. Operations enabled monotonic clock lease validation, configured chronyd slew-only mode, and added Prometheus node_timex_offset_seconds alerts at 500ms.",
+          "kind": "insight",
+          "tier": "long",
+          "tags": [
+            "pm-ntp",
+            "postmortem"
+          ],
+          "importance": 9,
+          "feedback_rewards": []
+        }
+      ],
+      "edges": [],
+      "query": "Why did etcd lock leases split leadership in INC-505 and how were clock jumps mitigated?",
+      "query_tags": [
+        "pm-ntp"
+      ],
+      "desired_kind": "insight"
+    },
+    {
+      "id": "h-ld-05",
+      "category": "long_documents",
+      "docs": [
+        {
+          "role": "target",
+          "content": "Postmortem INC-506: Customer archive upload worker exhausted 120GB ephemeral disk when a malicious 4MB nested zip payload expanded to 98GB during extraction. Engineers replaced unbounded unzip with a streaming archive reader enforcing 50MB decompressed byte cap, max compression ratio 20:1, and strict path-traversal rejection.",
+          "kind": "insight",
+          "tier": "long",
+          "tags": [
+            "pm-zipbomb",
+            "postmortem"
+          ],
+          "importance": 9,
+          "feedback_rewards": []
+        }
+      ],
+      "edges": [],
+      "query": "How did INC-506 defend the archive upload worker against 4MB zip-bomb disk exhaustion?",
+      "query_tags": [
+        "pm-zipbomb"
+      ],
+      "desired_kind": "insight"
+    },
+    {
+      "id": "h-ld-06",
+      "category": "long_documents",
+      "docs": [
+        {
+          "role": "target",
+          "content": "Postmortem INC-507: Outbound customer webhook queue backed up to 180,000 delayed events because a single slow partner endpoint held connections open for 60 seconds without responding, tying up all shared HTTP worker threads. Isolating outbound deliveries into per-tenant bulkhead queues with a strict 5-second timeout and automatic circuit-breaker pause restored p95 delivery latency under 400ms.",
+          "kind": "insight",
+          "tier": "long",
+          "tags": [
+            "pm-webhook",
+            "postmortem"
+          ],
+          "importance": 9,
+          "feedback_rewards": []
+        }
+      ],
+      "edges": [],
+      "query": "Why did one slow partner stall all webhooks in INC-507 and how did bulkheads fix it?",
+      "query_tags": [
+        "pm-webhook"
+      ],
+      "desired_kind": "insight"
+    },
+    {
+      "id": "h-ld-07",
+      "category": "long_documents",
+      "docs": [
+        {
+          "role": "target",
+          "content": "Postmortem INC-508: Quarterly disaster recovery drill discovered that rsync snapshots taken while SQLite was actively writing WAL frames failed PRAGMA integrity_check on restore. Engineering replaced filesystem file copies with SQLite Online Backup API snapshots verified immediately via isolated restore and recall probe before marking backups green.",
+          "kind": "insight",
+          "tier": "long",
+          "tags": [
+            "pm-corrupt-bkp",
+            "postmortem"
+          ],
+          "importance": 9,
+          "feedback_rewards": []
+        }
+      ],
+      "edges": [],
+      "query": "Why did rsync SQLite backups fail integrity checks in INC-508 and what replaced them?",
+      "query_tags": [
+        "pm-corrupt-bkp"
+      ],
+      "desired_kind": "insight"
+    },
+    {
+      "id": "h-ld-08",
+      "category": "long_documents",
+      "docs": [
+        {
+          "role": "target",
+          "content": "Postmortem INC-509: Newly provisioned RDS read replica remained unreachable from API pods for 30 minutes because CoreDNS cached the initial NXDOMAIN response from an early pre-ready probe under the zone SOA minimum TTL. Setting negative cache TTL ceiling to 15 seconds in Corefile and delaying DNS probes until RDS status becomes available eliminated provisioning stalls.",
+          "kind": "insight",
+          "tier": "long",
+          "tags": [
+            "pm-dns-neg",
+            "postmortem"
+          ],
+          "importance": 9,
+          "feedback_rewards": []
+        }
+      ],
+      "edges": [],
+      "query": "Why did API pods fail to reach the new RDS replica for 30 minutes in INC-509?",
+      "query_tags": [
+        "pm-dns-neg"
+      ],
+      "desired_kind": "insight"
+    },
+    {
+      "id": "h-ld-09",
+      "category": "long_documents",
+      "docs": [
+        {
+          "role": "target",
+          "content": "Postmortem INC-510: User-supplied plugin script hung a Rust worker thread indefinitely inside an infinite while(true) loop because Wasmtime fuel metering had been disabled in staging config. Re-enabling strict epoch interruption plus 10M instruction fuel budgets per invocation capped misbehaving plugin execution cleanly at 12ms.",
+          "kind": "insight",
+          "tier": "long",
+          "tags": [
+            "pm-wasm",
+            "postmortem"
+          ],
+          "importance": 9,
+          "feedback_rewards": []
+        }
+      ],
+      "edges": [],
+      "query": "How did INC-510 stop infinite loops inside untrusted WebAssembly plugin scripts?",
+      "query_tags": [
+        "pm-wasm"
+      ],
+      "desired_kind": "insight"
+    },
+    {
+      "id": "h-mh-00",
+      "category": "multihop_causal",
+      "docs": [
+        {
+          "role": "symptom",
+          "content": "ERR_QUARTZ_101 appears on PDF invoice download",
+          "kind": "event",
+          "tier": "medium",
+          "tags": [
+            "symptom"
+          ],
+          "importance": 7,
+          "feedback_rewards": []
+        },
+        {
+          "role": "cause",
+          "content": "ERR_QUARTZ_101 traces to missing Noto Sans CJK glyph package on minimal slim container",
+          "kind": "insight",
+          "tier": "medium",
+          "tags": [
+            "root-cause"
+          ],
+          "importance": 8,
+          "feedback_rewards": []
+        },
+        {
+          "role": "target",
+          "content": "Install fonts-noto-cjk package in runtime Dockerfile and rebuild headless renderer image",
+          "kind": "procedural",
+          "tier": "long",
+          "tags": [
+            "remediation"
+          ],
+          "importance": 9,
+          "feedback_rewards": []
+        }
+      ],
+      "edges": [
+        {
+          "from_idx": 0,
+          "to_idx": 1,
+          "edge_type": "causes",
+          "weight": 1.1,
+          "pheromone": 1.4
+        },
+        {
+          "from_idx": 1,
+          "to_idx": 2,
+          "edge_type": "causes",
+          "weight": 1.2,
+          "pheromone": 1.4
+        }
+      ],
+      "query": "Troubleshooting PDF invoice download error ERR_QUARTZ_101",
+      "query_tags": [],
+      "desired_kind": "procedural"
+    },
+    {
+      "id": "h-mh-01",
+      "category": "multihop_causal",
+      "docs": [
+        {
+          "role": "symptom",
+          "content": "ERR_OPAL_202 stalls nightly SFTP partner sync",
+          "kind": "event",
+          "tier": "medium",
+          "tags": [
+            "symptom"
+          ],
+          "importance": 7,
+          "feedback_rewards": []
+        },
+        {
+          "role": "cause",
+          "content": "ERR_OPAL_202 happens because OpenSSH 9 deprecated legacy ssh-rsa SHA-1 host key handshake",
+          "kind": "insight",
+          "tier": "medium",
+          "tags": [
+            "root-cause"
+          ],
+          "importance": 8,
+          "feedback_rewards": []
+        },
+        {
+          "role": "target",
+          "content": "Upgrade partner host key to ssh-ed25519 and register pinned fingerprint in known_hosts",
+          "kind": "procedural",
+          "tier": "long",
+          "tags": [
+            "remediation"
+          ],
+          "importance": 9,
+          "feedback_rewards": []
+        }
+      ],
+      "edges": [
+        {
+          "from_idx": 0,
+          "to_idx": 1,
+          "edge_type": "causes",
+          "weight": 1.1,
+          "pheromone": 1.4
+        },
+        {
+          "from_idx": 1,
+          "to_idx": 2,
+          "edge_type": "causes",
+          "weight": 1.2,
+          "pheromone": 1.4
+        }
+      ],
+      "query": "Debugging nightly SFTP partner sync stall ERR_OPAL_202",
+      "query_tags": [],
+      "desired_kind": "procedural"
+    },
+    {
+      "id": "h-mh-02",
+      "category": "multihop_causal",
+      "docs": [
+        {
+          "role": "symptom",
+          "content": "ERR_TOPAZ_303 fails Kubernetes rolling pod eviction",
+          "kind": "event",
+          "tier": "medium",
+          "tags": [
+            "symptom"
+          ],
+          "importance": 7,
+          "feedback_rewards": []
+        },
+        {
+          "role": "cause",
+          "content": "ERR_TOPAZ_303 is caused by PodDisruptionBudget minAvailable set equal to total replica count",
+          "kind": "insight",
+          "tier": "medium",
+          "tags": [
+            "root-cause"
+          ],
+          "importance": 8,
+          "feedback_rewards": []
+        },
+        {
+          "role": "target",
+          "content": "Adjust PodDisruptionBudget to maxUnavailable 1 allowing safe single-node drain",
+          "kind": "procedural",
+          "tier": "long",
+          "tags": [
+            "remediation"
+          ],
+          "importance": 9,
+          "feedback_rewards": []
+        }
+      ],
+      "edges": [
+        {
+          "from_idx": 0,
+          "to_idx": 1,
+          "edge_type": "causes",
+          "weight": 1.1,
+          "pheromone": 1.4
+        },
+        {
+          "from_idx": 1,
+          "to_idx": 2,
+          "edge_type": "causes",
+          "weight": 1.2,
+          "pheromone": 1.4
+        }
+      ],
+      "query": "Resolving Kubernetes pod eviction failure ERR_TOPAZ_303",
+      "query_tags": [],
+      "desired_kind": "procedural"
+    },
+    {
+      "id": "h-mh-03",
+      "category": "multihop_causal",
+      "docs": [
+        {
+          "role": "symptom",
+          "content": "ERR_GARNET_404 rejects large GraphQL file uploads",
+          "kind": "event",
+          "tier": "medium",
+          "tags": [
+            "symptom"
+          ],
+          "importance": 7,
+          "feedback_rewards": []
+        },
+        {
+          "role": "cause",
+          "content": "ERR_GARNET_404 stems from nginx default client_max_body_size 1m rejecting multipart chunks",
+          "kind": "insight",
+          "tier": "medium",
+          "tags": [
+            "root-cause"
+          ],
+          "importance": 8,
+          "feedback_rewards": []
+        },
+        {
+          "role": "target",
+          "content": "Raise ingress proxy-body-size annotation to 32m and stream uploads directly to object storage",
+          "kind": "procedural",
+          "tier": "long",
+          "tags": [
+            "remediation"
+          ],
+          "importance": 9,
+          "feedback_rewards": []
+        }
+      ],
+      "edges": [
+        {
+          "from_idx": 0,
+          "to_idx": 1,
+          "edge_type": "causes",
+          "weight": 1.1,
+          "pheromone": 1.4
+        },
+        {
+          "from_idx": 1,
+          "to_idx": 2,
+          "edge_type": "causes",
+          "weight": 1.2,
+          "pheromone": 1.4
+        }
+      ],
+      "query": "Fixing rejected GraphQL file upload error ERR_GARNET_404",
+      "query_tags": [],
+      "desired_kind": "procedural"
+    },
+    {
+      "id": "h-mh-04",
+      "category": "multihop_causal",
+      "docs": [
+        {
+          "role": "symptom",
+          "content": "ERR_ONYX_505 triggers silent cron job overlap",
+          "kind": "event",
+          "tier": "medium",
+          "tags": [
+            "symptom"
+          ],
+          "importance": 7,
+          "feedback_rewards": []
+        },
+        {
+          "role": "cause",
+          "content": "ERR_ONYX_505 occurs when previous batch job runs longer than 5-minute schedule interval",
+          "kind": "insight",
+          "tier": "medium",
+          "tags": [
+            "root-cause"
+          ],
+          "importance": 8,
+          "feedback_rewards": []
+        },
+        {
+          "role": "target",
+          "content": "Wrap worker entry point with PostgreSQL advisory lock pg_try_advisory_lock before processing",
+          "kind": "procedural",
+          "tier": "long",
+          "tags": [
+            "remediation"
+          ],
+          "importance": 9,
+          "feedback_rewards": []
+        }
+      ],
+      "edges": [
+        {
+          "from_idx": 0,
+          "to_idx": 1,
+          "edge_type": "causes",
+          "weight": 1.1,
+          "pheromone": 1.4
+        },
+        {
+          "from_idx": 1,
+          "to_idx": 2,
+          "edge_type": "causes",
+          "weight": 1.2,
+          "pheromone": 1.4
+        }
+      ],
+      "query": "Diagnosing overlapping cron job error ERR_ONYX_505",
+      "query_tags": [],
+      "desired_kind": "procedural"
+    },
+    {
+      "id": "h-mh-05",
+      "category": "multihop_causal",
+      "docs": [
+        {
+          "role": "symptom",
+          "content": "ERR_AMBER_606 corrupts floating chart totals in Safari",
+          "kind": "event",
+          "tier": "medium",
+          "tags": [
+            "symptom"
+          ],
+          "importance": 7,
+          "feedback_rewards": []
+        },
+        {
+          "role": "cause",
+          "content": "ERR_AMBER_606 arises from parsing hyphenated YYYY-MM-DD HH:mm timestamps without ISO T separator",
+          "kind": "insight",
+          "tier": "medium",
+          "tags": [
+            "root-cause"
+          ],
+          "importance": 8,
+          "feedback_rewards": []
+        },
+        {
+          "role": "target",
+          "content": "Format all backend timestamps as strict RFC 3339 UTC strings ending with Z",
+          "kind": "procedural",
+          "tier": "long",
+          "tags": [
+            "remediation"
+          ],
+          "importance": 9,
+          "feedback_rewards": []
+        }
+      ],
+      "edges": [
+        {
+          "from_idx": 0,
+          "to_idx": 1,
+          "edge_type": "causes",
+          "weight": 1.1,
+          "pheromone": 1.4
+        },
+        {
+          "from_idx": 1,
+          "to_idx": 2,
+          "edge_type": "causes",
+          "weight": 1.2,
+          "pheromone": 1.4
+        }
+      ],
+      "query": "Resolving Safari chart total error ERR_AMBER_606",
+      "query_tags": [],
+      "desired_kind": "procedural"
+    },
+    {
+      "id": "h-mh-06",
+      "category": "multihop_causal",
+      "docs": [
+        {
+          "role": "symptom",
+          "content": "ERR_JADE_707 spikes memory usage in Python worker",
+          "kind": "event",
+          "tier": "medium",
+          "tags": [
+            "symptom"
+          ],
+          "importance": 7,
+          "feedback_rewards": []
+        },
+        {
+          "role": "cause",
+          "content": "ERR_JADE_707 stems from glibc malloc arena fragmentation across 32 worker threads",
+          "kind": "insight",
+          "tier": "medium",
+          "tags": [
+            "root-cause"
+          ],
+          "importance": 8,
+          "feedback_rewards": []
+        },
+        {
+          "role": "target",
+          "content": "Set MALLOC_ARENA_MAX=2 and switch allocator to jemalloc in container entrypoint",
+          "kind": "procedural",
+          "tier": "long",
+          "tags": [
+            "remediation"
+          ],
+          "importance": 9,
+          "feedback_rewards": []
+        }
+      ],
+      "edges": [
+        {
+          "from_idx": 0,
+          "to_idx": 1,
+          "edge_type": "causes",
+          "weight": 1.1,
+          "pheromone": 1.4
+        },
+        {
+          "from_idx": 1,
+          "to_idx": 2,
+          "edge_type": "causes",
+          "weight": 1.2,
+          "pheromone": 1.4
+        }
+      ],
+      "query": "Investigating Python worker memory spike ERR_JADE_707",
+      "query_tags": [],
+      "desired_kind": "procedural"
+    },
+    {
+      "id": "h-mh-07",
+      "category": "multihop_causal",
+      "docs": [
+        {
+          "role": "symptom",
+          "content": "ERR_PEARL_808 drops SSE streaming tokens behind proxy",
+          "kind": "event",
+          "tier": "medium",
+          "tags": [
+            "symptom"
+          ],
+          "importance": 7,
+          "feedback_rewards": []
+        },
+        {
+          "role": "cause",
+          "content": "ERR_PEARL_808 happens because reverse proxy buffers response chunks until 4KB threshold",
+          "kind": "insight",
+          "tier": "medium",
+          "tags": [
+            "root-cause"
+          ],
+          "importance": 8,
+          "feedback_rewards": []
+        },
+        {
+          "role": "target",
+          "content": "Emit X-Accel-Buffering no header and flush response stream after every newline frame",
+          "kind": "procedural",
+          "tier": "long",
+          "tags": [
+            "remediation"
+          ],
+          "importance": 9,
+          "feedback_rewards": []
+        }
+      ],
+      "edges": [
+        {
+          "from_idx": 0,
+          "to_idx": 1,
+          "edge_type": "causes",
+          "weight": 1.1,
+          "pheromone": 1.4
+        },
+        {
+          "from_idx": 1,
+          "to_idx": 2,
+          "edge_type": "causes",
+          "weight": 1.2,
+          "pheromone": 1.4
+        }
+      ],
+      "query": "Fixing dropped SSE streaming tokens ERR_PEARL_808",
+      "query_tags": [],
+      "desired_kind": "procedural"
+    },
+    {
+      "id": "h-mh-08",
+      "category": "multihop_causal",
+      "docs": [
+        {
+          "role": "symptom",
+          "content": "ERR_RUBY_909 breaks git submodule fetch in CI",
+          "kind": "event",
+          "tier": "medium",
+          "tags": [
+            "symptom"
+          ],
+          "importance": 7,
+          "feedback_rewards": []
+        },
+        {
+          "role": "cause",
+          "content": "ERR_RUBY_909 is triggered by GITHUB_TOKEN lacking read scope on private submodule repository",
+          "kind": "insight",
+          "tier": "medium",
+          "tags": [
+            "root-cause"
+          ],
+          "importance": 8,
+          "feedback_rewards": []
+        },
+        {
+          "role": "target",
+          "content": "Authenticate CI fetch using fine-grained deploy key or GitHub App installation token",
+          "kind": "procedural",
+          "tier": "long",
+          "tags": [
+            "remediation"
+          ],
+          "importance": 9,
+          "feedback_rewards": []
+        }
+      ],
+      "edges": [
+        {
+          "from_idx": 0,
+          "to_idx": 1,
+          "edge_type": "causes",
+          "weight": 1.1,
+          "pheromone": 1.4
+        },
+        {
+          "from_idx": 1,
+          "to_idx": 2,
+          "edge_type": "causes",
+          "weight": 1.2,
+          "pheromone": 1.4
+        }
+      ],
+      "query": "Resolving CI git submodule fetch failure ERR_RUBY_909",
+      "query_tags": [],
+      "desired_kind": "procedural"
+    },
+    {
+      "id": "h-mh-09",
+      "category": "multihop_causal",
+      "docs": [
+        {
+          "role": "symptom",
+          "content": "ERR_BERYL_010 causes sudden TLS handshake reset",
+          "kind": "event",
+          "tier": "medium",
+          "tags": [
+            "symptom"
+          ],
+          "importance": 7,
+          "feedback_rewards": []
+        },
+        {
+          "role": "cause",
+          "content": "ERR_BERYL_010 traces to asymmetric MTU blackhole dropping oversized post-quantum ML-KEM ClientHello",
+          "kind": "insight",
+          "tier": "medium",
+          "tags": [
+            "root-cause"
+          ],
+          "importance": 8,
+          "feedback_rewards": []
+        },
+        {
+          "role": "target",
+          "content": "Enable TCP MSS clamping 1360 on VPN gateway so fragmented TLS ClientHello traverses cleanly",
+          "kind": "procedural",
+          "tier": "long",
+          "tags": [
+            "remediation"
+          ],
+          "importance": 9,
+          "feedback_rewards": []
+        }
+      ],
+      "edges": [
+        {
+          "from_idx": 0,
+          "to_idx": 1,
+          "edge_type": "causes",
+          "weight": 1.1,
+          "pheromone": 1.4
+        },
+        {
+          "from_idx": 1,
+          "to_idx": 2,
+          "edge_type": "causes",
+          "weight": 1.2,
+          "pheromone": 1.4
+        }
+      ],
+      "query": "Troubleshooting sudden TLS handshake reset ERR_BERYL_010",
+      "query_tags": [],
+      "desired_kind": "procedural"
+    },
+    {
+      "id": "h-fl-00",
+      "category": "failure_learning",
+      "docs": [
+        {
+          "role": "failed_attempt",
+          "content": "Rust async connection cleanup error: spawn detached sleep loops inside Drop trait.",
+          "kind": "episodic",
+          "tier": "temp",
+          "tags": [
+            "rust-async-drop",
+            "failed-attempt"
+          ],
+          "importance": 2,
+          "feedback_rewards": [
+            -1.0,
+            -1.0,
+            -1.0
+          ]
+        },
+        {
+          "role": "target",
+          "content": "Rust async connection cleanup error: provide explicit async shutdown() method awaited prior to process exit.",
+          "kind": "procedural",
+          "tier": "long",
+          "tags": [
+            "rust-async-drop",
+            "verified-fix"
+          ],
+          "importance": 9,
+          "feedback_rewards": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        }
+      ],
+      "edges": [],
+      "query": "How to handle Rust async connection cleanup safely on shutdown?",
+      "query_tags": [
+        "rust-async-drop"
+      ],
+      "desired_kind": "procedural"
+    },
+    {
+      "id": "h-fl-01",
+      "category": "failure_learning",
+      "docs": [
+        {
+          "role": "failed_attempt",
+          "content": "Kubernetes pod restarts during cold model load: disable livenessProbe completely.",
+          "kind": "episodic",
+          "tier": "temp",
+          "tags": [
+            "k8s-oom-probe",
+            "failed-attempt"
+          ],
+          "importance": 2,
+          "feedback_rewards": [
+            -1.0,
+            -1.0,
+            -1.0
+          ]
+        },
+        {
+          "role": "target",
+          "content": "Kubernetes pod restarts during cold model load: configure startupProbe with generous failureThreshold separate from livenessProbe.",
+          "kind": "procedural",
+          "tier": "long",
+          "tags": [
+            "k8s-oom-probe",
+            "verified-fix"
+          ],
+          "importance": 9,
+          "feedback_rewards": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        }
+      ],
+      "edges": [],
+      "query": "How to stop Kubernetes from killing pods during slow cold model load?",
+      "query_tags": [
+        "k8s-oom-probe"
+      ],
+      "desired_kind": "procedural"
+    },
+    {
+      "id": "h-fl-02",
+      "category": "failure_learning",
+      "docs": [
+        {
+          "role": "failed_attempt",
+          "content": "TypeScript ESM circular barrel export undefined at runtime: disable strictNullChecks.",
+          "kind": "episodic",
+          "tier": "temp",
+          "tags": [
+            "ts-circular",
+            "failed-attempt"
+          ],
+          "importance": 2,
+          "feedback_rewards": [
+            -1.0,
+            -1.0,
+            -1.0
+          ]
+        },
+        {
+          "role": "target",
+          "content": "TypeScript ESM circular barrel export undefined at runtime: import directly from leaf module paths and avoid re-exporting cycles in index.ts.",
+          "kind": "procedural",
+          "tier": "long",
+          "tags": [
+            "ts-circular",
+            "verified-fix"
+          ],
+          "importance": 9,
+          "feedback_rewards": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        }
+      ],
+      "edges": [],
+      "query": "How to fix TypeScript ESM circular barrel export runtime undefined errors?",
+      "query_tags": [
+        "ts-circular"
+      ],
+      "desired_kind": "procedural"
+    },
+    {
+      "id": "h-fl-03",
+      "category": "failure_learning",
+      "docs": [
+        {
+          "role": "failed_attempt",
+          "content": "Adding Postgres index blocks production writes for 8 minutes: run CREATE INDEX during peak traffic anyway.",
+          "kind": "episodic",
+          "tier": "temp",
+          "tags": [
+            "pg-index-lock",
+            "failed-attempt"
+          ],
+          "importance": 2,
+          "feedback_rewards": [
+            -1.0,
+            -1.0,
+            -1.0
+          ]
+        },
+        {
+          "role": "target",
+          "content": "Adding Postgres index blocks production writes for 8 minutes: use CREATE INDEX CONCURRENTLY outside an explicit transaction block.",
+          "kind": "procedural",
+          "tier": "long",
+          "tags": [
+            "pg-index-lock",
+            "verified-fix"
+          ],
+          "importance": 9,
+          "feedback_rewards": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        }
+      ],
+      "edges": [],
+      "query": "How to add a PostgreSQL index without blocking production writes?",
+      "query_tags": [
+        "pg-index-lock"
+      ],
+      "desired_kind": "procedural"
+    },
+    {
+      "id": "h-fl-04",
+      "category": "failure_learning",
+      "docs": [
+        {
+          "role": "failed_attempt",
+          "content": "Docker COPY . . invalidates Cargo dependency cache on every edit: pass --no-cache on every build.",
+          "kind": "episodic",
+          "tier": "temp",
+          "tags": [
+            "docker-cache",
+            "failed-attempt"
+          ],
+          "importance": 2,
+          "feedback_rewards": [
+            -1.0,
+            -1.0,
+            -1.0
+          ]
+        },
+        {
+          "role": "target",
+          "content": "Docker COPY . . invalidates Cargo dependency cache on every edit: copy Cargo.toml and Cargo.lock first and pre-build dummy crate dependencies before copying src/.",
+          "kind": "procedural",
+          "tier": "long",
+          "tags": [
+            "docker-cache",
+            "verified-fix"
+          ],
+          "importance": 9,
+          "feedback_rewards": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        }
+      ],
+      "edges": [],
+      "query": "How to avoid invalidating Docker Cargo dependency cache on every source edit?",
+      "query_tags": [
+        "docker-cache"
+      ],
+      "desired_kind": "procedural"
+    },
+    {
+      "id": "h-fl-05",
+      "category": "failure_learning",
+      "docs": [
+        {
+          "role": "failed_attempt",
+          "content": "Bash function called inside if ! func silently disables set -e error checks: remove set -e from the script.",
+          "kind": "episodic",
+          "tier": "temp",
+          "tags": [
+            "bash-errexit",
+            "failed-attempt"
+          ],
+          "importance": 2,
+          "feedback_rewards": [
+            -1.0,
+            -1.0,
+            -1.0
+          ]
+        },
+        {
+          "role": "target",
+          "content": "Bash function called inside if ! func silently disables set -e error checks: invoke function directly and inspect explicit state variable instead of negating function call.",
+          "kind": "procedural",
+          "tier": "long",
+          "tags": [
+            "bash-errexit",
+            "verified-fix"
+          ],
+          "importance": 9,
+          "feedback_rewards": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        }
+      ],
+      "edges": [],
+      "query": "How to avoid Bash errexit suppression when calling shell functions?",
+      "query_tags": [
+        "bash-errexit"
+      ],
+      "desired_kind": "procedural"
+    },
+    {
+      "id": "h-fl-06",
+      "category": "failure_learning",
+      "docs": [
+        {
+          "role": "failed_attempt",
+          "content": "Restore rollback suppresses copy errors with let _ = and deletes rollback dir: ignore restore failures.",
+          "kind": "episodic",
+          "tier": "temp",
+          "tags": [
+            "sqlite-rollback",
+            "failed-attempt"
+          ],
+          "importance": 2,
+          "feedback_rewards": [
+            -1.0,
+            -1.0,
+            -1.0
+          ]
+        },
+        {
+          "role": "target",
+          "content": "Restore rollback suppresses copy errors with let _ = and deletes rollback dir: check every recovery error, re-verify restored DB SHA-256 and PRAGMA integrity_check, and preserve rollback dir if rollback fails.",
+          "kind": "procedural",
+          "tier": "long",
+          "tags": [
+            "sqlite-rollback",
+            "verified-fix"
+          ],
+          "importance": 9,
+          "feedback_rewards": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        }
+      ],
+      "edges": [],
+      "query": "How to make database restore rollback fail-safe without losing recovery copies?",
+      "query_tags": [
+        "sqlite-rollback"
+      ],
+      "desired_kind": "procedural"
+    },
+    {
+      "id": "h-fl-07",
+      "category": "failure_learning",
+      "docs": [
+        {
+          "role": "failed_attempt",
+          "content": "Startup peer bootstrap calls raw reqwest client bypassing consent gate: add duplicate if-checks in every handler.",
+          "kind": "episodic",
+          "tier": "temp",
+          "tags": [
+            "http-egress-bypass",
+            "failed-attempt"
+          ],
+          "importance": 2,
+          "feedback_rewards": [
+            -1.0,
+            -1.0,
+            -1.0
+          ]
+        },
+        {
+          "role": "target",
+          "content": "Startup peer bootstrap calls raw reqwest client bypassing consent gate: encapsulate reqwest::Client privately inside a single GovernedHttpClient enforcing consent, durable pre-send audit, and wire field extraction.",
+          "kind": "procedural",
+          "tier": "long",
+          "tags": [
+            "http-egress-bypass",
+            "verified-fix"
+          ],
+          "importance": 9,
+          "feedback_rewards": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        }
+      ],
+      "edges": [],
+      "query": "How to prevent outbound HTTP paths from bypassing federation consent and audit?",
+      "query_tags": [
+        "http-egress-bypass"
+      ],
+      "desired_kind": "procedural"
+    },
+    {
+      "id": "h-fl-08",
+      "category": "failure_learning",
+      "docs": [
+        {
+          "role": "failed_attempt",
+          "content": "GitHub Actions macOS ARM64 release job fails with macos-14 unsupported error: drop macOS builds from releases.",
+          "kind": "episodic",
+          "tier": "temp",
+          "tags": [
+            "gha-macos-runner",
+            "failed-attempt"
+          ],
+          "importance": 2,
+          "feedback_rewards": [
+            -1.0,
+            -1.0,
+            -1.0
+          ]
+        },
+        {
+          "role": "target",
+          "content": "GitHub Actions macOS ARM64 release job fails with macos-14 unsupported error: migrate workflow matrix runner from retired macos-14 to macos-latest.",
+          "kind": "procedural",
+          "tier": "long",
+          "tags": [
+            "gha-macos-runner",
+            "verified-fix"
+          ],
+          "importance": 9,
+          "feedback_rewards": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        }
+      ],
+      "edges": [],
+      "query": "How to fix GitHub Actions failure saying macos-14 runner is unsupported?",
+      "query_tags": [
+        "gha-macos-runner"
+      ],
+      "desired_kind": "procedural"
+    },
+    {
+      "id": "h-fl-09",
+      "category": "failure_learning",
+      "docs": [
+        {
+          "role": "failed_attempt",
+          "content": "Reinforced high-Q Perm memories hijack Rank #1 on completely unrelated queries: disable MemRL feedback learning.",
+          "kind": "episodic",
+          "tier": "temp",
+          "tags": [
+            "bench-prior-hijack",
+            "failed-attempt"
+          ],
+          "importance": 2,
+          "feedback_rewards": [
+            -1.0,
+            -1.0,
+            -1.0
+          ]
+        },
+        {
+          "role": "target",
+          "content": "Reinforced high-Q Perm memories hijack Rank #1 on completely unrelated queries: relevance-gate query-independent utility priors and Stage-1 wakeup by query similarity.",
+          "kind": "procedural",
+          "tier": "long",
+          "tags": [
+            "bench-prior-hijack",
+            "verified-fix"
+          ],
+          "importance": 9,
+          "feedback_rewards": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        }
+      ],
+      "edges": [],
+      "query": "How to prevent heavily reinforced memories from hijacking unrelated search queries?",
+      "query_tags": [
+        "bench-prior-hijack"
+      ],
+      "desired_kind": "procedural"
+    },
+    {
+      "id": "h-ho-00",
+      "category": "cross_agent_handoff",
+      "docs": [
+        {
+          "role": "target",
+          "content": "Release workflow rule: every tagged GitHub Release MUST bundle version-matched benchmarks/evidence-vX.Y.Z.json with all_thresholds_passed=true inside SHA256SUMS.txt.",
+          "kind": "fact",
+          "tier": "perm",
+          "tags": [
+            "release-evidence",
+            "handoff"
+          ],
+          "importance": 10,
+          "feedback_rewards": []
+        }
+      ],
+      "edges": [],
+      "query": "What mandatory evidence file must every tagged GitHub Release bundle and verify?",
+      "query_tags": [
+        "release-evidence"
+      ],
+      "desired_kind": "fact"
+    },
+    {
+      "id": "h-ho-01",
+      "category": "cross_agent_handoff",
+      "docs": [
+        {
+          "role": "target",
+          "content": "Installer safety policy: if an existing hived process on the target port runs a different version than requested, scripts/install.sh must fail closed instead of warning.",
+          "kind": "fact",
+          "tier": "perm",
+          "tags": [
+            "installer-ver-gate",
+            "handoff"
+          ],
+          "importance": 10,
+          "feedback_rewards": []
+        }
+      ],
+      "edges": [],
+      "query": "How must scripts/install.sh handle an existing hived daemon running a mismatched version?",
+      "query_tags": [
+        "installer-ver-gate"
+      ],
+      "desired_kind": "fact"
+    },
+    {
+      "id": "h-ho-02",
+      "category": "cross_agent_handoff",
+      "docs": [
+        {
+          "role": "target",
+          "content": "Egress durability rule: governed outbound HTTP transmission requires a persistent SQLite store (--db); in-memory nodes without --db must abort governed network egress.",
+          "kind": "fact",
+          "tier": "perm",
+          "tags": [
+            "durable-egress-req",
+            "handoff"
+          ],
+          "importance": 10,
+          "feedback_rewards": []
+        }
+      ],
+      "edges": [],
+      "query": "What storage prerequisite is mandatory before governed outbound HTTP transmission?",
+      "query_tags": [
+        "durable-egress-req"
+      ],
+      "desired_kind": "fact"
+    },
+    {
+      "id": "h-ho-03",
+      "category": "cross_agent_handoff",
+      "docs": [
+        {
+          "role": "target",
+          "content": "Egress accounting convention: distinguish pre-send authorized total_bytes_sent from HTTP 2xx confirmed_bytes_sent in egress_lifetime_stats.",
+          "kind": "fact",
+          "tier": "perm",
+          "tags": [
+            "confirmed-bytes",
+            "handoff"
+          ],
+          "importance": 10,
+          "feedback_rewards": []
+        }
+      ],
+      "edges": [],
+      "query": "How does egress_lifetime_stats distinguish attempted vs confirmed outbound bytes?",
+      "query_tags": [
+        "confirmed-bytes"
+      ],
+      "desired_kind": "fact"
+    },
+    {
+      "id": "h-ho-04",
+      "category": "cross_agent_handoff",
+      "docs": [
+        {
+          "role": "target",
+          "content": "Backup restore invariant: verify_backup_anchored must pass its exact in-memory authenticated BackupManifest to restore_backup_anchored without re-reading manifest.json from disk.",
+          "kind": "fact",
+          "tier": "perm",
+          "tags": [
+            "manifest-toctou",
+            "handoff"
+          ],
+          "importance": 10,
+          "feedback_rewards": []
+        }
+      ],
+      "edges": [],
+      "query": "How does restore avoid a manifest TOCTOU re-read between verify and restore?",
+      "query_tags": [
+        "manifest-toctou"
+      ],
+      "desired_kind": "fact"
+    },
+    {
+      "id": "h-ho-05",
+      "category": "cross_agent_handoff",
+      "docs": [
+        {
+          "role": "target",
+          "content": "Demo honesty standard: first-run tours must assert that the proven fix strictly improves its rank (Rank #2 to Rank #1) on identical before/after queries.",
+          "kind": "preference",
+          "tier": "perm",
+          "tags": [
+            "tour-rerank-proof",
+            "handoff"
+          ],
+          "importance": 10,
+          "feedback_rewards": []
+        }
+      ],
+      "edges": [],
+      "query": "What rank transition must first-run tours assert to prove genuine learned reranking?",
+      "query_tags": [
+        "tour-rerank-proof"
+      ],
+      "desired_kind": "preference"
+    },
+    {
+      "id": "h-ho-06",
+      "category": "cross_agent_handoff",
+      "docs": [
+        {
+          "role": "target",
+          "content": "Commercial ROI benchmark rule: measure real matched-task token consumption and cost per successful task rather than converting retrieved text length into hypothetical dollars.",
+          "kind": "preference",
+          "tier": "perm",
+          "tags": [
+            "p1-roi-rule",
+            "handoff"
+          ],
+          "importance": 10,
+          "feedback_rewards": []
+        }
+      ],
+      "edges": [],
+      "query": "How must v1.2.0 token and cost savings ROI be measured?",
+      "query_tags": [
+        "p1-roi-rule"
+      ],
+      "desired_kind": "preference"
+    },
+    {
+      "id": "h-ho-07",
+      "category": "cross_agent_handoff",
+      "docs": [
+        {
+          "role": "target",
+          "content": "Contradiction resolution rule: preserve competing evidence side by side with human resolution decisions instead of silently overwriting older assertions.",
+          "kind": "preference",
+          "tier": "perm",
+          "tags": [
+            "p1-conflict-rule",
+            "handoff"
+          ],
+          "importance": 10,
+          "feedback_rewards": []
+        }
+      ],
+      "edges": [],
+      "query": "How must v1.2.0 contradiction resolution treat conflicting evidence?",
+      "query_tags": [
+        "p1-conflict-rule"
+      ],
+      "desired_kind": "preference"
+    },
+    {
+      "id": "h-ho-08",
+      "category": "cross_agent_handoff",
+      "docs": [
+        {
+          "role": "target",
+          "content": "Enterprise multi-tenancy rule: isolate tenant_id across SQLite rows, vector HNSW partitions, caches, WebSocket streams, backups, and exports — never UI-only filters.",
+          "kind": "fact",
+          "tier": "perm",
+          "tags": [
+            "p2-tenant-rule",
+            "handoff"
+          ],
+          "importance": 10,
+          "feedback_rewards": []
+        }
+      ],
+      "edges": [],
+      "query": "Where must enterprise tenant_id isolation be enforced in v2.0.0?",
+      "query_tags": [
+        "p2-tenant-rule"
+      ],
+      "desired_kind": "fact"
+    },
+    {
+      "id": "h-ho-09",
+      "category": "cross_agent_handoff",
+      "docs": [
+        {
+          "role": "target",
+          "content": "Enterprise audit ledger invariant: records must be cryptographically SHA-256 hash-chained and append-only with zero admin edit or delete endpoints.",
+          "kind": "fact",
+          "tier": "perm",
+          "tags": [
+            "p2-audit-chain",
+            "handoff"
+          ],
+          "importance": 10,
+          "feedback_rewards": []
+        }
+      ],
+      "edges": [],
+      "query": "What immutability invariant governs the v2.0.0 enterprise audit chain?",
+      "query_tags": [
+        "p2-audit-chain"
+      ],
+      "desired_kind": "fact"
+    }
+  ]
+}

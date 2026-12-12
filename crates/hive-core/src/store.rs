@@ -105,12 +105,23 @@ impl HiveStore {
                      total_events INTEGER NOT NULL DEFAULT 0,
                      allowed_events INTEGER NOT NULL DEFAULT 0,
                      blocked_events INTEGER NOT NULL DEFAULT 0,
-                     total_bytes_sent INTEGER NOT NULL DEFAULT 0
-                 );
-                 INSERT OR IGNORE INTO egress_lifetime_stats (id, total_events, allowed_events, blocked_events, total_bytes_sent)
-                 VALUES (1, 0, 0, 0, 0);",
+                     total_bytes_sent INTEGER NOT NULL DEFAULT 0,
+                     confirmed_bytes_sent INTEGER NOT NULL DEFAULT 0
+                 );",
         )
-        .map_err(|e| HiveError::Storage(e.to_string()))
+        .map_err(|e| HiveError::Storage(e.to_string()))?;
+        // Safe idempotent migration for pre-v1.1.2 databases BEFORE inserting seed row
+        let _ = conn.execute(
+            "ALTER TABLE egress_lifetime_stats ADD COLUMN confirmed_bytes_sent INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        conn.execute(
+            "INSERT OR IGNORE INTO egress_lifetime_stats (id, total_events, allowed_events, blocked_events, total_bytes_sent, confirmed_bytes_sent)
+             VALUES (1, 0, 0, 0, 0, 0)",
+            [],
+        )
+        .map_err(|e| HiveError::Storage(e.to_string()))?;
+        Ok(())
     }
 
     pub fn upsert_engram(&self, actor: &EngramActor) -> HiveResult<()> {
@@ -525,11 +536,14 @@ impl HiveStore {
         outcome: &str,
         http_status: Option<u16>,
     ) -> HiveResult<()> {
-        let conn = self
+        let mut conn = self
             .conn
             .lock()
             .map_err(|e| HiveError::Storage(e.to_string()))?;
-        let existing: Option<String> = conn
+        let tx = conn
+            .transaction()
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        let existing: Option<String> = tx
             .query_row(
                 "SELECT payload_json FROM egress_audit WHERE id = ?1",
                 params![id],
@@ -541,14 +555,30 @@ impl HiveStore {
             return Ok(());
         };
         let mut entry: EgressAuditEntry = serde_json::from_str(&raw)?;
+        let newly_confirmed_bytes: i64 =
+            if outcome == "sent" && entry.outcome != "sent" && entry.allowed {
+                entry.bytes_sent as i64
+            } else {
+                0
+            };
         entry.outcome = outcome.to_string();
         entry.http_status = http_status;
         let updated = serde_json::to_string(&entry)?;
-        conn.execute(
+        tx.execute(
             "UPDATE egress_audit SET payload_json = ?1 WHERE id = ?2",
             params![updated, id],
         )
         .map_err(|e| HiveError::Storage(e.to_string()))?;
+        if newly_confirmed_bytes > 0 {
+            tx.execute(
+                "UPDATE egress_lifetime_stats
+                 SET confirmed_bytes_sent = confirmed_bytes_sent + ?1
+                 WHERE id = 1",
+                params![newly_confirmed_bytes],
+            )
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        }
+        tx.commit().map_err(|e| HiveError::Storage(e.to_string()))?;
         Ok(())
     }
 
@@ -559,7 +589,7 @@ impl HiveStore {
             .map_err(|e| HiveError::Storage(e.to_string()))?;
         let row = conn
             .query_row(
-                "SELECT total_events, allowed_events, blocked_events, total_bytes_sent
+                "SELECT total_events, allowed_events, blocked_events, total_bytes_sent, confirmed_bytes_sent
                  FROM egress_lifetime_stats WHERE id = 1",
                 [],
                 |r| {
@@ -568,6 +598,7 @@ impl HiveStore {
                         allowed_events: r.get::<_, i64>(1)?.max(0) as u64,
                         blocked_events: r.get::<_, i64>(2)?.max(0) as u64,
                         total_bytes_sent: r.get::<_, i64>(3)?.max(0) as u64,
+                        confirmed_bytes_sent: r.get::<_, i64>(4)?.max(0) as u64,
                     })
                 },
             )
@@ -816,6 +847,65 @@ mod tests {
         assert_eq!(md_entries.len(), 2);
         assert_eq!(md_entries[0].kind, MemoryKind::Preference);
         assert_eq!(md_entries[1].kind, MemoryKind::Fact);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upgrades_v111_egress_lifetime_stats_schema_cleanly() {
+        let dir = std::env::temp_dir().join(format!("hive_upgrade_v111_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("legacy-v111.db");
+        {
+            // Simulate a v1.1.1 database whose egress_lifetime_stats lacks confirmed_bytes_sent.
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE egress_lifetime_stats (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    total_events INTEGER NOT NULL DEFAULT 0,
+                    allowed_events INTEGER NOT NULL DEFAULT 0,
+                    blocked_events INTEGER NOT NULL DEFAULT 0,
+                    total_bytes_sent INTEGER NOT NULL DEFAULT 0
+                );
+                INSERT INTO egress_lifetime_stats
+                    (id, total_events, allowed_events, blocked_events, total_bytes_sent)
+                VALUES (1, 12, 5, 7, 1024);",
+            )
+            .unwrap();
+        }
+
+        let store = HiveStore::open(&db_path).expect("v1.1.1 schema must upgrade cleanly");
+        let stats = store.load_egress_lifetime_stats().unwrap();
+        assert_eq!(stats.total_events, 12);
+        assert_eq!(stats.allowed_events, 5);
+        assert_eq!(stats.blocked_events, 7);
+        assert_eq!(stats.total_bytes_sent, 1024);
+        assert_eq!(stats.confirmed_bytes_sent, 0);
+
+        let entry = EgressAuditEntry {
+            id: "audit-upgrade-1".to_string(),
+            timestamp: 1_700_000_000,
+            direction: "outbound".to_string(),
+            kind: "peer_recall".to_string(),
+            target_peer: "peer-1".to_string(),
+            endpoint: "http://peer:7701/v1/peer/bid".to_string(),
+            bytes_sent: 256,
+            fields_sent: vec!["query_text".to_string()],
+            payload_preview: "sanitized query".to_string(),
+            metadata_stripped: true,
+            allowed: true,
+            outcome: "pending".to_string(),
+            http_status: None,
+            reason: None,
+        };
+        store.append_egress_audit(&entry).unwrap();
+        store
+            .update_egress_audit_outcome(&entry.id, "sent", Some(200))
+            .unwrap();
+        let after = store.load_egress_lifetime_stats().unwrap();
+        assert_eq!(after.total_events, 13);
+        assert_eq!(after.total_bytes_sent, 1280);
+        assert_eq!(after.confirmed_bytes_sent, 256);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
