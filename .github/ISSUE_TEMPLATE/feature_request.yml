@@ -1,0 +1,26 @@
+name: Feature Request
+description: Propose a new capability or enhancement for HIVE MIND
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / Use Case
+      description: What workflow or capability are you trying to enable?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the API, CLI, MCP tool, or swarm behavior you envision.
+    validations:
+      required: true
+  - type: checkboxes
+    id: invariants
+    attributes:
+      label: Alignment with HIVE MIND Invariants
+      options:
+        - label: Preserves privacy-by-default (no raw private memory or raw embedding leakage)
+        - label: Strictly defensive (no offensive or hack-back behavior)

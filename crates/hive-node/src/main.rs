@@ -14,7 +14,7 @@ use crate::embedders::build_embedder;
 use crate::gossip::spawn_gossip_loop;
 
 #[derive(Parser, Debug)]
-#[command(name = "hived", about = "HIVE MIND sovereign federated agent-memory daemon")]
+#[command(name = "hived", version, about = "HIVE MIND sovereign federated agent-memory daemon")]
 struct Args {
     /// Unique sovereign node identifier
     #[arg(long, default_value = "hive-alpha")]

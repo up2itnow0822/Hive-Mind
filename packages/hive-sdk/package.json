@@ -1,6 +1,13 @@
 {
   "name": "@hive-mind/sdk",
-  "version": "0.1.0",
+  "version": "1.0.0",
+  "description": "Typed Zod-validated TypeScript SDK for HIVE MIND sovereign agent-memory nodes",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/up2itnow0822/Hive-Mind.git",
+    "directory": "packages/hive-sdk"
+  },
   "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",

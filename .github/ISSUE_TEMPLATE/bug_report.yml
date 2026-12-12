@@ -1,0 +1,47 @@
+name: Bug Report
+description: Report a bug or unexpected behavior in HIVE MIND
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: Clear and concise summary of what went wrong.
+    validations:
+      required: true
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - hive-core (Rust core)
+        - hive-node (hived daemon / REST / UI)
+        - "@hive-mind/mcp (MCP server)"
+        - "@hive-mind/forager (Research Forager swarm)"
+        - "@hive-mind/sdk / @hive-mind/cli"
+        - Docker / Installer scripts
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce
+      description: Exact command, curl payload, or MCP call to reproduce.
+      placeholder: |
+        1. Run `hived ...`
+        2. Execute `...`
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs Actual Behavior
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, Rust version, Node.js version, HIVE MIND version (`hived --version`).
+      placeholder: "macOS 15, rustc 1.97, Node 24, hived 1.0.0"

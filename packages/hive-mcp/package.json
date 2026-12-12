@@ -1,6 +1,13 @@
 {
   "name": "@hive-mind/mcp",
-  "version": "0.1.0",
+  "version": "1.0.0",
+  "description": "Native Model Context Protocol (MCP) stdio server connecting AI agents (Claude, Grok, Cursor) to HIVE MIND",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/up2itnow0822/Hive-Mind.git",
+    "directory": "packages/hive-mcp"
+  },
   "type": "module",
   "bin": {
     "hive-mcp": "dist/index.js"
