@@ -83,6 +83,49 @@ export const ContradictionAlertSchema = z.object({
   reason: z.string(),
 });
 
+export const FederationModeSchema = z.enum([
+  "local_only",
+  "explicit_opt_in",
+  "mesh_enabled",
+]);
+export type FederationMode = z.infer<typeof FederationModeSchema>;
+
+export const FederationPolicySchema = z.object({
+  mode: FederationModeSchema,
+  allow_peer_recall: z.boolean(),
+  allow_fl_updates: z.boolean(),
+  allow_gossip: z.boolean(),
+  strip_query_metadata: z.boolean().default(true),
+  updated_at: z.number(),
+  updated_by: z.string(),
+});
+export type FederationPolicy = z.infer<typeof FederationPolicySchema>;
+
+export const EgressAuditEntrySchema = z.object({
+  id: z.string(),
+  timestamp: z.number(),
+  direction: z.string(),
+  kind: z.string(),
+  target_peer: z.string(),
+  endpoint: z.string(),
+  bytes_sent: z.number(),
+  fields_sent: z.array(z.string()),
+  payload_preview: z.string(),
+  metadata_stripped: z.boolean(),
+  allowed: z.boolean(),
+  reason: z.string().nullable().optional(),
+});
+export type EgressAuditEntry = z.infer<typeof EgressAuditEntrySchema>;
+
+export const EgressAuditReportSchema = z.object({
+  federation_policy: FederationPolicySchema,
+  count: z.number(),
+  blocked_count: z.number(),
+  total_bytes_sent: z.number(),
+  entries: z.array(EgressAuditEntrySchema),
+});
+export type EgressAuditReport = z.infer<typeof EgressAuditReportSchema>;
+
 export const RecallCoalitionSchema = z.object({
   query_id: z.string(),
   winners: z.array(RecallBidSchema),
@@ -91,6 +134,7 @@ export const RecallCoalitionSchema = z.object({
   peers_queried: z.number(),
   latency_ms: z.number(),
   index_strategy: z.string(),
+  federation_blocked_reason: z.string().nullable().optional(),
 });
 export type RecallCoalition = z.infer<typeof RecallCoalitionSchema>;
 
@@ -152,6 +196,8 @@ export const NodeStatusSchema = z.object({
   shunned_peers: z.array(z.string()),
   peer_reputation: z.record(z.number()),
   pending_fl_samples: z.number(),
+  federation_policy: FederationPolicySchema.optional(),
+  egress_event_count: z.number().optional(),
 });
 export type NodeStatus = z.infer<typeof NodeStatusSchema>;
 
@@ -178,6 +224,47 @@ export interface VaccineAttestation {
   public_key_hex: string;
   signature_hex: string;
 }
+
+export const BackupVerificationReportSchema = z.object({
+  passed: z.boolean(),
+  snapshot_dir: z.string(),
+  backup_id: z.string(),
+  node_id: z.string(),
+  signature_valid: z.boolean(),
+  db_sha256_valid: z.boolean(),
+  key_sha256_valid: z.boolean(),
+  sqlite_integrity_ok: z.boolean(),
+  counts_match: z.boolean(),
+  recall_probe_ok: z.boolean(),
+  engram_count: z.number(),
+  active_engram_count: z.number(),
+  fl_round: z.number(),
+  checks: z.array(z.string()),
+  errors: z.array(z.string()),
+});
+export type BackupVerificationReport = z.infer<typeof BackupVerificationReportSchema>;
+
+export const BackupSummarySchema = z.object({
+  snapshot_name: z.string(),
+  snapshot_dir: z.string(),
+  backup_id: z.string(),
+  node_id: z.string(),
+  created_at: z.number(),
+  db_bytes: z.number(),
+  engram_count: z.number(),
+  active_engram_count: z.number(),
+  fl_round: z.number(),
+  includes_identity_key: z.boolean(),
+});
+export type BackupSummary = z.infer<typeof BackupSummarySchema>;
+
+export const BackupCreateReportSchema = z.object({
+  snapshot_name: z.string(),
+  snapshot_dir: z.string(),
+  manifest: z.record(z.unknown()),
+  verification: BackupVerificationReportSchema,
+});
+export type BackupCreateReport = z.infer<typeof BackupCreateReportSchema>;
 
 export interface CreateVaccineInput {
   title: string;

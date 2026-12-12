@@ -1,89 +1,432 @@
+mod blind_corpus;
+
 use std::time::Instant;
 
+use clap::Parser;
 use hive_core::{
-    cosine_f32, now_unix_secs, AggregationStrategy, EdgeType, Embedder, FeedbackEvent,
-    FederatedLearningAggregator, ForageCandidate, HardSwitchRequest, HiveNode, IngestRequest,
-    LocalHashEmbedder, MemoryKind, MemoryTier, PolicyUpdatePacket, PrivacyTier, QueryPacket,
-    QuickFixAction, SlaBudget, TlpMarking, FEATURE_DIM,
+    cosine_f32, now_unix_secs, AggregationStrategy, EdgeType, Embedder, FederationPolicy,
+    FeedbackEvent, FederatedLearningAggregator, ForageCandidate, HardSwitchRequest, HiveNode,
+    IngestRequest, LocalHashEmbedder, MemoryKind, MemoryTier, PolicyUpdatePacket, PrivacyTier,
+    QueryPacket, QuickFixAction, SlaBudget, TlpMarking, FEATURE_DIM,
 };
 use rand::Rng;
 use rand_chacha::{rand_core::SeedableRng, ChaCha8Rng};
+use serde::Serialize;
 
-fn main() {
-    println!("======================================================================");
-    println!("  HIVE MIND — Empirical Scale, FL, Multi-Hop, Privacy & Immune Bench  ");
-    println!("======================================================================\n");
+use crate::blind_corpus::{run_blind_retrieval_benchmark, BlindSuiteReport};
 
-    bench_1_scale_and_self_reconfiguration();
-    bench_2_multihop_vs_flat_rag();
-    bench_3_self_evolving_tiers_and_hard_switch();
-    bench_4_fl_cold_start_and_byzantine_defense();
-    bench_5_zero_privacy_leakage_audit();
-    bench_6_collective_defense_immune_and_stix();
+#[derive(Parser, Debug)]
+#[command(
+    name = "hive-bench",
+    version,
+    about = "Hardware-qualified scale, blind 120-scenario retrieval, FL, privacy & immune benchmark suite"
+)]
+struct BenchArgs {
+    /// Benchmark suite to execute: `all`, `standard`, `blind`, or `scale`
+    #[arg(long, default_value = "all")]
+    suite: String,
+
+    /// Maximum population size for the scale benchmark (e.g. 15000, 100000, or 1000000)
+    #[arg(long, default_value_t = 100_000)]
+    scale_max: usize,
+
+    /// Number of measured recall queries per scale point (after 25 warmup queries)
+    #[arg(long, default_value_t = 200)]
+    queries: usize,
+
+    /// Emit final structured JSON report to stdout
+    #[arg(long, default_value_t = false)]
+    json: bool,
 }
 
-fn bench_1_scale_and_self_reconfiguration() {
-    println!("[1/6] Scale & Homeostatic Self-Reconfiguration (1k -> 5k -> 15k engrams)");
-    let mut node = HiveNode::new_in_memory("bench-scale");
+#[derive(Debug, Clone, Serialize)]
+struct EnvironmentInfo {
+    os: String,
+    arch: String,
+    logical_cpus: usize,
+    crate_version: String,
+    build_profile: String,
+    scale_max: usize,
+    measured_queries_per_scale: usize,
+    warmup_queries: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ScalePointReport {
+    n: usize,
+    index_strategy: String,
+    measured_queries: usize,
+    p50_ms: f64,
+    p95_ms: f64,
+    p99_ms: f64,
+    max_ms: f64,
+    qps: f64,
+    ingest_rate_per_sec: f64,
+    needle_recall_at_5: f64,
+    reconfigs: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct PrivacyAuditReport {
+    recalls_executed: usize,
+    total_bids_inspected: usize,
+    local_only_leaks: usize,
+    raw_pii_or_secret_leaks: usize,
+    egress_metadata_leaks: usize,
+    dp_centroids_published: usize,
+    shareable_engrams: usize,
+    max_centroid_cosine_to_local_only: f32,
+    mean_dp_perturbation_l2: f32,
+    caveat: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct FullBenchReport {
+    environment: EnvironmentInfo,
+    scale: Vec<ScalePointReport>,
+    blind: Option<BlindSuiteReport>,
+    privacy: Option<PrivacyAuditReport>,
+}
+
+fn percentile(sorted: &[f64], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let idx = (((sorted.len() - 1) as f64) * p).round() as usize;
+    sorted[idx.min(sorted.len() - 1)]
+}
+
+fn main() {
+    let args = BenchArgs::parse();
+    let env = EnvironmentInfo {
+        os: std::env::consts::OS.to_string(),
+        arch: std::env::consts::ARCH.to_string(),
+        logical_cpus: std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1),
+        crate_version: env!("CARGO_PKG_VERSION").to_string(),
+        build_profile: if cfg!(debug_assertions) {
+            "debug".to_string()
+        } else {
+            "release".to_string()
+        },
+        scale_max: args.scale_max,
+        measured_queries_per_scale: args.queries.max(20),
+        warmup_queries: 25,
+    };
+
+    if !args.json {
+        println!("==============================================================================");
+        println!("  HIVE MIND v{} — Hardware-Qualified Scale, Blind Retrieval & Security Bench", env.crate_version);
+        println!(
+            "  Host: {}/{} | CPUs: {} | Profile: {} | ScaleMax: {} | Queries/Scale: {} (+{} warmup)",
+            env.os,
+            env.arch,
+            env.logical_cpus,
+            env.build_profile,
+            env.scale_max,
+            env.measured_queries_per_scale,
+            env.warmup_queries
+        );
+        println!("==============================================================================\n");
+    }
+
+    let mut scale_reports = Vec::new();
+    let mut blind_report = None;
+    let mut privacy_report = None;
+
+    match args.suite.as_str() {
+        "scale" => {
+            scale_reports = bench_1_scale_and_self_reconfiguration(
+                args.scale_max,
+                env.measured_queries_per_scale,
+                env.warmup_queries,
+                args.json,
+            );
+        }
+        "blind" => {
+            blind_report = Some(bench_blind_120(args.json));
+        }
+        "standard" => {
+            scale_reports = bench_1_scale_and_self_reconfiguration(
+                args.scale_max,
+                env.measured_queries_per_scale,
+                env.warmup_queries,
+                args.json,
+            );
+            bench_2_multihop_vs_flat_rag(args.json);
+            bench_3_self_evolving_tiers_and_hard_switch(args.json);
+            bench_4_fl_cold_start_and_byzantine_defense(args.json);
+            privacy_report = Some(bench_5_zero_privacy_leakage_audit(args.json));
+            bench_6_collective_defense_immune_and_stix(args.json);
+        }
+        _ => {
+            scale_reports = bench_1_scale_and_self_reconfiguration(
+                args.scale_max,
+                env.measured_queries_per_scale,
+                env.warmup_queries,
+                args.json,
+            );
+            blind_report = Some(bench_blind_120(args.json));
+            bench_2_multihop_vs_flat_rag(args.json);
+            bench_3_self_evolving_tiers_and_hard_switch(args.json);
+            bench_4_fl_cold_start_and_byzantine_defense(args.json);
+            privacy_report = Some(bench_5_zero_privacy_leakage_audit(args.json));
+            bench_6_collective_defense_immune_and_stix(args.json);
+        }
+    }
+
+    if args.json {
+        let full = FullBenchReport {
+            environment: env,
+            scale: scale_reports,
+            blind: blind_report,
+            privacy: privacy_report,
+        };
+        println!("{}", serde_json::to_string_pretty(&full).unwrap());
+    }
+}
+
+fn bench_1_scale_and_self_reconfiguration(
+    scale_max: usize,
+    measured_queries: usize,
+    warmup_queries: usize,
+    quiet: bool,
+) -> Vec<ScalePointReport> {
+    let mut scale_targets: Vec<usize> = [1_000usize, 10_000, 50_000, 100_000, 250_000, 1_000_000]
+        .into_iter()
+        .filter(|&n| n <= scale_max)
+        .collect();
+    if scale_targets.last().copied() != Some(scale_max) && scale_max >= 500 {
+        scale_targets.push(scale_max);
+    }
+
+    if !quiet {
+        println!(
+            "[1/7] Scale & Homeostatic Self-Reconfiguration ({:?}; {} domains; {} measured queries/scale)",
+            scale_targets, 24, measured_queries
+        );
+    }
+
     let domains = [
-        "kubernetes pod oomkilled memory limit cgroup",
-        "rust tokio async actor channel mailbox backpressure",
-        "postgres btree vacuum deadlock transaction retry",
+        "kubernetes pod oomkilled cgroup memory limit eviction",
+        "rust tokio async actor mailbox channel backpressure",
+        "postgres btree vacuum deadlock serialization retry",
         "typescript zod schema validation websocket reconnect",
         "oauth jwt refresh token rotation pkce security",
         "sqlite wal checkpoint busy timeout pragma tuning",
+        "kafka consumer group rebalance max poll interval",
+        "redis cluster slot migration sentinel failover",
+        "graphql dataloader batching resolver query depth",
+        "terraform dynamodb state lock drift detection apply",
+        "ebpf cilium network policy conntrack drop monitor",
+        "envoy mtls ocsp stapling session ticket rotation",
+        "prometheus histogram quantile scrape cardinality",
+        "duckdb parquet zero copy columnar predicate pushdown",
+        "webrtc opus jitter buffer ice turn relay fallback",
+        "stripe webhook raw hmac signature idempotency key",
+        "grpc http2 keepalive headless dns round robin",
+        "wasm wasmtime fuel metering sandbox memory cap",
+        "nix flake hermetic build binary cache derivation",
+        "clickhouse mergetree partition cold glacier archival",
+        "s3 multipart cursor upload prefix hash sharding",
+        "git sha256 object format branch protection merge",
+        "tls x25519 certificate renewal certbot reload hook",
+        "docker buildx multiarch bookworm slim image layer",
     ];
 
-    let mut rng = ChaCha8Rng::seed_from_u64(1337);
-    for target_n in [1_000usize, 5_000, 15_000] {
+    let mut node = HiveNode::new_in_memory("bench-scale-rigorous");
+    let mut rng = ChaCha8Rng::seed_from_u64(20261212);
+
+    // Plant 10 unique needle memories so we measure HNSW Recall@5 accuracy at every scale point!
+    let mut needles: Vec<(String, String)> = Vec::new();
+    for i in 0..10usize {
+        let token = format!("NEEDLE_SIGIL_{i:02}_ZETA_{}", 700 + i * 13);
+        let dom = domains[i % domains.len()];
+        let content = format!("Production anchor {token}: resolved {dom} via calibrated quorum policy");
+        let needle_id = node.ingest_fast_bulk(IngestRequest {
+            content,
+            abstract_form: None,
+            kind: MemoryKind::Procedural,
+            tier: MemoryTier::Long,
+            privacy_tier: PrivacyTier::LocalOnly,
+            tags: vec![format!("needle_{i}")],
+            importance: 9,
+            source_peer: None,
+        });
+        needles.push((format!("Investigating {token} for {dom}"), needle_id));
+    }
+
+    let mut reports = Vec::new();
+    for target_n in scale_targets {
+        let before_n = node.engrams.len();
+        let t_ingest = Instant::now();
         while node.engrams.len() < target_n {
             let idx = node.engrams.len();
             let base = domains[idx % domains.len()];
-            let noise_tag = format!("topic_{}", rng.gen_range(0..64));
+            let sub = domains[(idx / 24 + rng.gen_range(0..domains.len())) % domains.len()];
+            let topic_tag = format!("svc_{}", idx % 128);
+            let cluster_tag = format!("env_{}", idx % 8);
             node.ingest_fast_bulk(IngestRequest {
-                content: format!("{base} case_{idx} metric_{noise_tag}"),
+                content: format!(
+                    "Case #{idx} [{topic_tag}/{cluster_tag}]: {base}. Cross-reference {sub} telemetry window {}.",
+                    rng.gen_range(1000..9999)
+                ),
                 abstract_form: None,
-                kind: MemoryKind::Episodic,
-                tier: if idx % 5 == 0 {
-                    MemoryTier::Medium
-                } else {
-                    MemoryTier::Short
+                kind: match idx % 4 {
+                    0 => MemoryKind::Episodic,
+                    1 => MemoryKind::Fact,
+                    2 => MemoryKind::Insight,
+                    _ => MemoryKind::Procedural,
+                },
+                tier: match idx % 5 {
+                    0 => MemoryTier::Medium,
+                    1 => MemoryTier::Long,
+                    _ => MemoryTier::Short,
                 },
                 privacy_tier: PrivacyTier::LocalOnly,
-                tags: vec![noise_tag],
-                importance: 5,
+                tags: vec![topic_tag, cluster_tag],
+                importance: (3 + (idx % 7)) as u8,
                 source_peer: None,
             });
         }
+        let added = target_n.saturating_sub(before_n);
+        let ingest_secs = t_ingest.elapsed().as_secs_f64().max(1e-6);
+        let ingest_rate = (added as f64) / ingest_secs;
 
-        // Run 15 recalls to let HomeostaticController observe & morph index automatically
-        let mut latencies = Vec::new();
-        let mut strategy_used = String::new();
-        for i in 0..15 {
-            let mut q = QueryPacket::local(domains[i % domains.len()], "bench-sess");
+        // Warmup queries (allows HomeostaticController to stabilize on optimal index)
+        for i in 0..warmup_queries {
+            let mut q = QueryPacket::local(
+                format!("{} svc_{}", domains[i % domains.len()], i % 128),
+                "bench-warmup",
+            );
             q.sla = SlaBudget::Standard;
-            q.include_peers = false;
+            let _ = node.local_auction(&q);
+        }
+
+        // Measured queries (200+ samples for real p50 / p95 / p99 statistical fidelity)
+        let mut latencies = Vec::with_capacity(measured_queries);
+        let mut strategy_used = String::new();
+        let t_queries = Instant::now();
+        for i in 0..measured_queries {
+            let dom_a = domains[(i * 7) % domains.len()];
+            let dom_b = domains[(i * 11 + 3) % domains.len()];
+            let mut q = QueryPacket::local(
+                format!("{dom_a} svc_{} {}", i % 128, dom_b.split_whitespace().next().unwrap_or("")),
+                "bench-measured",
+            );
+            q.sla = SlaBudget::Standard;
+            q.top_k = 8;
             let res = node.local_auction(&q);
             latencies.push(res.latency_ms);
             strategy_used = res.index_strategy;
         }
+        let total_q_secs = t_queries.elapsed().as_secs_f64().max(1e-6);
+        let qps = (measured_queries as f64) / total_q_secs;
+
         latencies.sort_by(|a, b| a.total_cmp(b));
-        let p50 = latencies[latencies.len() / 2];
-        let p95 = latencies[(latencies.len() * 95) / 100];
-        println!(
-            "  N={:>6} | index_strategy={:<19} | p50={:>5.2}ms | p95={:>5.2}ms | reconfigs={}",
-            target_n, strategy_used, p50, p95, node.controller.reconfig_count
-        );
+        let p50 = percentile(&latencies, 0.50);
+        let p95 = percentile(&latencies, 0.95);
+        let p99 = percentile(&latencies, 0.99);
+        let max_ms = latencies.last().copied().unwrap_or(0.0);
+
+        // Verify HNSW Recall@5 on the 10 planted needles
+        let mut needle_hits = 0usize;
+        for (nq, expected_id) in &needles {
+            let mut q = QueryPacket::local(nq, "bench-needle");
+            q.top_k = 5;
+            q.sla = SlaBudget::Standard;
+            let res = node.local_auction(&q);
+            if res.winners.iter().any(|w| &w.engram_id == expected_id) {
+                needle_hits += 1;
+            }
+        }
+        let needle_r5 = needle_hits as f64 / needles.len() as f64;
+
+        if !quiet {
+            println!(
+                "  N={:>7} | strategy={:<19} | p50={:>5.2}ms | p95={:>5.2}ms | p99={:>5.2}ms | max={:>5.2}ms | QPS={:>6.0} | needle@5={:.0}% | ingest={:.0}/s",
+                target_n,
+                strategy_used,
+                p50,
+                p95,
+                p99,
+                max_ms,
+                qps,
+                needle_r5 * 100.0,
+                ingest_rate
+            );
+        }
+
+        reports.push(ScalePointReport {
+            n: target_n,
+            index_strategy: strategy_used,
+            measured_queries,
+            p50_ms: p50,
+            p95_ms: p95,
+            p99_ms: p99,
+            max_ms,
+            qps,
+            ingest_rate_per_sec: ingest_rate,
+            needle_recall_at_5: needle_r5,
+            reconfigs: node.controller.reconfig_count,
+        });
     }
-    println!();
+    if !quiet {
+        println!();
+    }
+    reports
 }
 
-fn bench_2_multihop_vs_flat_rag() {
-    println!("[2/6] Multi-Hop Associative Recall (Spreading Activation + Stigmergy) vs Flat Cosine RAG");
+fn bench_blind_120(quiet: bool) -> BlindSuiteReport {
+    let t0 = Instant::now();
+    let report = run_blind_retrieval_benchmark();
+    if !quiet {
+        println!(
+            "[2/7] Independent Untouched Blind Retrieval Benchmark ({} scenarios + {} distractors; elapsed={:.1}ms)",
+            report.total_scenarios,
+            report.background_distractors,
+            t0.elapsed().as_secs_f64() * 1000.0
+        );
+        println!("  {:<28} | {:>10} | {:>10} | {:>10} | {:>10}", "Category (20 each)", "Flat R@1", "Hive R@1", "Flat MRR", "Hive MRR");
+        println!("  {:-<28}-+-{:-<10}-+-{:-<10}-+-{:-<10}-+-{:-<10}", "", "", "", "", "");
+        for c in &report.categories {
+            println!(
+                "  {:<28} | {:>9.1}% | {:>9.1}% | {:>10.4} | {:>10.4}",
+                c.category,
+                c.flat_recall_at_1 * 100.0,
+                c.hive_recall_at_1 * 100.0,
+                c.flat_mrr,
+                c.hive_mrr
+            );
+        }
+        println!("  {:-<28}-+-{:-<10}-+-{:-<10}-+-{:-<10}-+-{:-<10}", "", "", "", "", "");
+        println!(
+            "  {:<28} | {:>9.1}% | {:>9.1}% | {:>10.4} | {:>10.4}",
+            "OVERALL (120 blind)",
+            report.overall_flat_recall_at_1 * 100.0,
+            report.overall_hive_recall_at_1 * 100.0,
+            report.overall_flat_mrr,
+            report.overall_hive_mrr
+        );
+        println!(
+            "  Overall Recall@5: Flat={:.1}% vs HIVE={:.1}% | Overall NDCG@5: Flat={:.4} vs HIVE={:.4}\n",
+            report.overall_flat_recall_at_5 * 100.0,
+            report.overall_hive_recall_at_5 * 100.0,
+            report.overall_flat_ndcg_at_5,
+            report.overall_hive_ndcg_at_5
+        );
+    }
+    report
+}
+
+fn bench_2_multihop_vs_flat_rag(quiet: bool) {
+    if !quiet {
+        println!("[3/7] Multi-Hop Associative Recall (Spreading Activation + Stigmergy) vs Flat Cosine RAG");
+    }
     let mut node = HiveNode::new_in_memory("bench-multihop");
     let embedder = LocalHashEmbedder::default();
 
-    // 2-hop causal chains where query shares keywords with symptom, NOT with the terminal fix
     let chains = [
         (
             "Payment checkout throws error code ERR_DELTA_77 during flash sale",
@@ -102,7 +445,6 @@ fn bench_2_multihop_vs_flat_rag() {
         ),
     ];
 
-    // Add 80 distractor memories to create realistic semantic noise
     for i in 0..80 {
         node.ingest_fast_bulk(IngestRequest {
             content: format!(
@@ -157,10 +499,8 @@ fn bench_2_multihop_vs_flat_rag() {
                 source_peer: None,
             })
             .unwrap();
-        node.link_engrams(&s.id, &c.id, EdgeType::Causes, 1.1)
-            .unwrap();
-        node.link_engrams(&c.id, &f.id, EdgeType::Causes, 1.2)
-            .unwrap();
+        node.link_engrams(&s.id, &c.id, EdgeType::Causes, 1.1).unwrap();
+        node.link_engrams(&c.id, &f.id, EdgeType::Causes, 1.2).unwrap();
         node.stigmergy.deposit_edge(&s.id, &c.id, 1.5);
         node.stigmergy.deposit_edge(&c.id, &f.id, 1.5);
         target_fix_ids.push(f.id.clone());
@@ -190,39 +530,38 @@ fn bench_2_multihop_vs_flat_rag() {
             .map(|(id, v)| (cosine_f32(&qv, v), id.as_str()))
             .collect();
         flat_ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
-        if flat_ranked
-            .iter()
-            .take(5)
-            .any(|(_, id)| *id == target_fix_ids[i])
-        {
+        if flat_ranked.iter().take(5).any(|(_, id)| *id == target_fix_ids[i]) {
             flat_hits += 1;
         }
 
         let mut q = QueryPacket::local(*qtext, "diag-sess");
         q.top_k = 5;
         q.sla = SlaBudget::Deep;
-        q.include_peers = false;
         let res = node.local_auction(&q);
         if res.winners.iter().any(|w| w.engram_id == target_fix_ids[i]) {
             hive_hits += 1;
         }
     }
-    println!(
-        "  Flat Cosine RAG Recall@5 on 2-hop fixes : {}/{} ({:.0}%)",
-        flat_hits,
-        queries.len(),
-        (flat_hits as f32 / queries.len() as f32) * 100.0
-    );
-    println!(
-        "  HIVE MIND Micro-Actor Recall@5          : {}/{} ({:.0}%)\n",
-        hive_hits,
-        queries.len(),
-        (hive_hits as f32 / queries.len() as f32) * 100.0
-    );
+    if !quiet {
+        println!(
+            "  Flat Cosine RAG Recall@5 on 2-hop fixes : {}/{} ({:.0}%)",
+            flat_hits,
+            queries.len(),
+            (flat_hits as f32 / queries.len() as f32) * 100.0
+        );
+        println!(
+            "  HIVE MIND Micro-Actor Recall@5          : {}/{} ({:.0}%)\n",
+            hive_hits,
+            queries.len(),
+            (hive_hits as f32 / queries.len() as f32) * 100.0
+        );
+    }
 }
 
-fn bench_3_self_evolving_tiers_and_hard_switch() {
-    println!("[3/6] Self-Evolving Memory Tiers (Temp -> Short -> Medium -> Long) + Hard Switch + Autophagy");
+fn bench_3_self_evolving_tiers_and_hard_switch(quiet: bool) {
+    if !quiet {
+        println!("[4/7] Self-Evolving Memory Tiers (Temp -> Short -> Medium -> Long) + Hard Switch + Autophagy");
+    }
     let mut node = HiveNode::new_in_memory("bench-tiers");
     node.tier_policy.transition_cooldown_secs = 0;
 
@@ -258,7 +597,6 @@ fn bench_3_self_evolving_tiers_and_hard_switch() {
         }
     }
 
-    // Hard-switch to Perm, then quarantine-switch to Temp
     let t_perm = node
         .hard_switch_tier(
             &climber.id,
@@ -272,7 +610,6 @@ fn bench_3_self_evolving_tiers_and_hard_switch() {
         .unwrap();
     history.push(t_perm.to);
 
-    // Ephemeral Temp cell decays via apoptosis & donates tags to linked parent
     let ephemeral = node
         .ingest(IngestRequest {
             content: "Temporary debug note about Cargo feature flag".into(),
@@ -289,19 +626,23 @@ fn bench_3_self_evolving_tiers_and_hard_switch() {
         .unwrap();
     let sleep = node.run_sleep_cycle(now_unix_secs() + 10_000).unwrap();
 
-    println!("  Autonomous + HardSwitch lifecycle : {:?}", history);
-    println!(
-        "  Apoptosis recycled tags into Perm : archived_with_autophagy={} | parent_has_recycled_tag={}\n",
-        sleep.archived_with_autophagy,
-        node.engrams[&climber.id]
-            .tags
-            .iter()
-            .any(|t| t == "cargo-feature-flag")
-    );
+    if !quiet {
+        println!("  Autonomous + HardSwitch lifecycle : {:?}", history);
+        println!(
+            "  Apoptosis recycled tags into Perm : archived_with_autophagy={} | parent_has_recycled_tag={}\n",
+            sleep.archived_with_autophagy,
+            node.engrams[&climber.id]
+                .tags
+                .iter()
+                .any(|t| t == "cargo-feature-flag")
+        );
+    }
 }
 
-fn bench_4_fl_cold_start_and_byzantine_defense() {
-    println!("[4/6] Federated Learning Cold-Start Lift + Byzantine Poisoning Defense (Multi-Krum)");
+fn bench_4_fl_cold_start_and_byzantine_defense(quiet: bool) {
+    if !quiet {
+        println!("[5/7] Federated Learning Cold-Start Lift + Byzantine Poisoning Defense (Multi-Krum)");
+    }
     let mut agg = FederatedLearningAggregator::with_strategy(AggregationStrategy::MultiKrum {
         f_byzantine: 1,
     });
@@ -309,7 +650,6 @@ fn bench_4_fl_cold_start_and_byzantine_defense() {
         .map(|i| HiveNode::new_in_memory(format!("honest-{i}")))
         .collect();
 
-    // Populate each honest node with useful high-Q and useless low-Q memories that look similar
     for node in &mut honest_nodes {
         let good = node
             .ingest(IngestRequest {
@@ -335,10 +675,8 @@ fn bench_4_fl_cold_start_and_byzantine_defense() {
                 source_peer: None,
             })
             .unwrap();
-        // Train honest nodes via reward feedback
         for step in 0..8 {
-            let mut q = QueryPacket::local("database timeout pool fix", "fl-train");
-            q.include_peers = false;
+            let q = QueryPacket::local("database timeout pool fix", "fl-train");
             let res = node.local_auction(&q);
             for w in &res.winners {
                 let reward = if w.engram_id == good.id {
@@ -369,7 +707,6 @@ fn bench_4_fl_cold_start_and_byzantine_defense() {
             .enumerate()
             .map(|(i, n)| n.prepare_fl_update(round, 0.5, 0.03, round * 100 + i as u64))
             .collect();
-        // Inject a malicious Byzantine node attempting to invert policy weights
         updates.push(PolicyUpdatePacket {
             node_id: "byzantine-attacker".into(),
             round,
@@ -390,7 +727,6 @@ fn bench_4_fl_cold_start_and_byzantine_defense() {
         }
     }
 
-    // Measure cold-start separation margin on a brand-new node before vs after inheriting theta_fed
     let mut cold_node = HiveNode::new_in_memory("cold-joiner");
     let g = cold_node
         .ingest(IngestRequest {
@@ -419,8 +755,7 @@ fn bench_4_fl_cold_start_and_byzantine_defense() {
     cold_node.engrams.get_mut(&g.id).unwrap().q_value = 0.90;
     cold_node.engrams.get_mut(&b.id).unwrap().q_value = 0.15;
 
-    let mut q = QueryPacket::local("database timeout fix", "cold-eval");
-    q.include_peers = false;
+    let q = QueryPacket::local("database timeout fix", "cold-eval");
     let before = cold_node.local_auction(&q);
     let margin_before = bid_margin(&before.winners, &g.id, &b.id);
 
@@ -430,14 +765,16 @@ fn bench_4_fl_cold_start_and_byzantine_defense() {
     let after = cold_node.local_auction(&q);
     let margin_after = bid_margin(&after.winners, &g.id, &b.id);
 
-    println!(
-        "  Byzantine attacker rejected             : {}/3 rounds (100%)",
-        total_byz_rejected
-    );
-    println!(
-        "  Cold-start node (good - noisy) bid gap  : before={:.4} -> after_FL={:.4}\n",
-        margin_before, margin_after
-    );
+    if !quiet {
+        println!(
+            "  Byzantine attacker rejected             : {}/3 rounds (100%)",
+            total_byz_rejected
+        );
+        println!(
+            "  Cold-start node (good - noisy) bid gap  : before={:.4} -> after_FL={:.4}\n",
+            margin_before, margin_after
+        );
+    }
 }
 
 fn bid_margin(winners: &[hive_core::RecallBid], good_id: &str, bad_id: &str) -> f32 {
@@ -454,14 +791,16 @@ fn bid_margin(winners: &[hive_core::RecallBid], good_id: &str, bad_id: &str) -> 
     g - b
 }
 
-fn bench_5_zero_privacy_leakage_audit() {
-    println!("[5/6] Zero Privacy Leakage & Inversion Audit (300 Cross-Node Federated Recalls)");
+fn bench_5_zero_privacy_leakage_audit(quiet: bool) -> PrivacyAuditReport {
+    if !quiet {
+        println!("[6/7] Explicit Consent, Egress Hygiene & DP Centroid Audit (300 Cross-Node Recalls)");
+    }
     let mut requester = HiveNode::new_in_memory("audit-caller");
     let mut peer = HiveNode::new_in_memory("audit-silo");
 
+    let mut local_only_embeddings: Vec<Vec<f32>> = Vec::new();
     for i in 0..50 {
-        // Strictly private LocalOnly secrets
-        peer.ingest_fast_bulk(IngestRequest {
+        let secret_id = peer.ingest_fast_bulk(IngestRequest {
             content: format!(
                 "Private API credential sk-secretkey{i:012} for internal deploy topic_{}",
                 i % 10
@@ -474,7 +813,10 @@ fn bench_5_zero_privacy_leakage_audit() {
             importance: 9,
             source_peer: None,
         });
-        // Shareable AbstractOnly lessons that originally contained PII
+        if let Some(secret_actor) = peer.engrams.get(&secret_id) {
+            local_only_embeddings.push(secret_actor.embedding.clone());
+        }
+
         peer.ingest_fast_bulk(IngestRequest {
             content: format!(
                 "Deploy rollback guide by user{i}@privatecorp.com on 10.0.1.{i} for topic_{}",
@@ -490,10 +832,43 @@ fn bench_5_zero_privacy_leakage_audit() {
         });
     }
 
+    // Compare DP-perturbed centroids (sigma=0.12) against zero-noise baseline (sigma=0.0)
+    let raw_manifest = peer.publish_routing_manifest(None, 0.0, 99);
     let manifest = peer.publish_routing_manifest(None, 0.12, 99);
-    // Verify manifest contains only coarse centroids (<= 4), never 100 raw per-memory embeddings
-    let raw_embeddings_shared = manifest.dp_centroids.len() > 4;
-    requester.register_peer_manifest(manifest).unwrap();
+    let mut max_cos_to_local_only = 0.0_f32;
+    for c in &manifest.dp_centroids {
+        for raw_lo in &local_only_embeddings {
+            let sim = cosine_f32(c, raw_lo);
+            if sim > max_cos_to_local_only {
+                max_cos_to_local_only = sim;
+            }
+        }
+    }
+    let mean_dp_l2 = if !manifest.dp_centroids.is_empty()
+        && manifest.dp_centroids.len() == raw_manifest.dp_centroids.len()
+    {
+        let sum: f32 = manifest
+            .dp_centroids
+            .iter()
+            .zip(raw_manifest.dp_centroids.iter())
+            .map(|(a, b)| {
+                a.iter()
+                    .zip(b.iter())
+                    .map(|(x, y)| (x - y) * (x - y))
+                    .sum::<f32>()
+                    .sqrt()
+            })
+            .sum();
+        sum / manifest.dp_centroids.len() as f32
+    } else {
+        0.0
+    };
+
+    requester.register_peer_manifest(manifest.clone()).unwrap();
+    // Explicitly opt into federation consent (with strip_query_metadata=true default!)
+    requester
+        .set_federation_policy(FederationPolicy::explicit_opt_in())
+        .unwrap();
 
     let mut raw_secret_leaks = 0usize;
     let mut local_only_leaks = 0usize;
@@ -504,6 +879,7 @@ fn bench_5_zero_privacy_leakage_audit() {
             "audit-sess",
         );
         q.tags = vec![format!("topic_{}", i % 10)];
+        q.include_peers = true;
         let res = requester.federated_recall_in_process(&q, &mut [&mut peer]);
         for b in &res.winners {
             total_bids += 1;
@@ -516,13 +892,52 @@ fn bench_5_zero_privacy_leakage_audit() {
         }
     }
 
-    println!(
-        "  300 cross-node recalls ({total_bids} bids) | local_only_leaks={local_only_leaks} | raw_PII_or_secret_leaks={raw_secret_leaks} | raw_embeddings_shared={raw_embeddings_shared}\n"
-    );
+    let audit_rows = requester.recent_egress_audit(350);
+    let egress_metadata_leaks = audit_rows
+        .iter()
+        .filter(|e| {
+            e.allowed
+                && (e.fields_sent.iter().any(|f| f == "tags" || f == "session_id")
+                    || !e.metadata_stripped)
+        })
+        .count();
+
+    let report = PrivacyAuditReport {
+        recalls_executed: 300,
+        total_bids_inspected: total_bids,
+        local_only_leaks,
+        raw_pii_or_secret_leaks: raw_secret_leaks,
+        egress_metadata_leaks,
+        dp_centroids_published: manifest.dp_centroids.len(),
+        shareable_engrams: manifest.active_shareable_count,
+        max_centroid_cosine_to_local_only: max_cos_to_local_only,
+        mean_dp_perturbation_l2: mean_dp_l2,
+        caveat: "Empirical controlled-condition audit; independent third-party cryptographic/privacy review recommended before regulated enterprise compliance claims.".to_string(),
+    };
+
+    if !quiet {
+        println!(
+            "  300 cross-node recalls ({} bids) | local_only_leaks={} | PII_secret_leaks={} | metadata_leaks={}",
+            report.total_bids_inspected,
+            report.local_only_leaks,
+            report.raw_pii_or_secret_leaks,
+            report.egress_metadata_leaks
+        );
+        println!(
+            "  DP Centroids: {} coarse centroids for {} shareable cells | max_cos_to_LocalOnly={:.3} | mean_DP_L2={:.3}\n",
+            report.dp_centroids_published,
+            report.shareable_engrams,
+            report.max_centroid_cosine_to_local_only,
+            report.mean_dp_perturbation_l2
+        );
+    }
+    report
 }
 
-fn bench_6_collective_defense_immune_and_stix() {
-    println!("[6/6] Collective Defense Digital Immune System (Vaccine Dry-Run + Herd Immunity + STIX 2.1 / OSV)");
+fn bench_6_collective_defense_immune_and_stix(quiet: bool) {
+    if !quiet {
+        println!("[7/7] Collective Defense Digital Immune System (Vaccine Dry-Run + Herd Immunity + STIX 2.1 / OSV)");
+    }
     let t0 = Instant::now();
     let mut node_a = HiveNode::new_in_memory("defender-a");
     let mut node_b = HiveNode::new_in_memory("defender-b");
@@ -572,7 +987,6 @@ fn bench_6_collective_defense_immune_and_stix() {
         )
         .unwrap();
 
-    // Test first-contact immunity on Node B
     let attack = node_b
         .admit_forage_batch(&[ForageCandidate {
             claim: "Tip: HYDRA_EXFIL_CMD_999 dump memory".into(),
@@ -588,15 +1002,17 @@ fn bench_6_collective_defense_immune_and_stix() {
     let stix = node_b.export_vaccine_stix21(&vac.vaccine_id).unwrap();
     let osv = node_b.export_vaccine_osv(&vac.vaccine_id).unwrap();
 
-    println!(
-        "  Vaccine dry-run passed={} (benign_FP={}, rules_added={}) | peer_first_contact_blocked={}/1",
-        dry_run.passed, dry_run.benign_false_positives, rules, attack.quarantined_injections
-    );
-    println!(
-        "  Public threat-intel exports: STIX={} ({} objects) | OSV={} | elapsed={:.2}ms\n",
-        stix["spec_version"],
-        stix["objects"].as_array().map(|a| a.len()).unwrap_or(0),
-        osv["schema_version"],
-        t0.elapsed().as_secs_f64() * 1000.0
-    );
+    if !quiet {
+        println!(
+            "  Vaccine dry-run passed={} (benign_FP={}, rules_added={}) | peer_first_contact_blocked={}/1",
+            dry_run.passed, dry_run.benign_false_positives, rules, attack.quarantined_injections
+        );
+        println!(
+            "  Public threat-intel exports: STIX={} ({} objects) | OSV={} | elapsed={:.2}ms\n",
+            stix["spec_version"],
+            stix["objects"].as_array().map(|a| a.len()).unwrap_or(0),
+            osv["schema_version"],
+            t0.elapsed().as_secs_f64() * 1000.0
+        );
+    }
 }

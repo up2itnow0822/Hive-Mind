@@ -20,8 +20,10 @@ use hive_core::federation::{
     FederatedLearningAggregator, FlRoundResult,
 };
 use hive_core::{
-    dry_run_verify_vaccine, now_unix_secs, validate_outbound_url, CoarseRoutingManifest,
-    DefensiveAntibody, EdgeType, FeedbackEvent, ForageAdmissionReport, ForageCandidate,
+    create_verified_backup_from_node, dry_run_verify_vaccine, list_backups, now_unix_secs,
+    validate_outbound_url, verify_backup, BackupCreateReport, BackupSummary,
+    BackupVerificationReport, CoarseRoutingManifest, DefensiveAntibody, EdgeType, EgressAuditEntry,
+    FederationMode, FederationPolicy, FeedbackEvent, ForageAdmissionReport, ForageCandidate,
     HardSwitchRequest, HiveEvent, HiveNode, IngestRequest, MispPushRequest, MitosisSplitResult,
     NodeStatus, PolicyUpdatePacket, ProvenanceSigner, QueryPacket, QuickFixAction, RecallBid,
     RecallCoalition, SleepCycleReport, TaxiiPushRequest, TlpMarking, TrustZone, VaccineAttestation,
@@ -49,6 +51,7 @@ pub struct AppState {
     pub allow_private_intel_push: bool,
     pub api_token: Option<String>,
     pub import_dir: Option<PathBuf>,
+    pub backup_dir: Option<PathBuf>,
     /// Per-peer fixed-window rate limiter: `peer_id -> (window_start, request_count)`
     pub rate_limits: Arc<RwLock<HashMap<String, (Instant, u32)>>>,
     /// Bounded replay-protection nonce cache: `"{peer_id}:{nonce}" -> seen_unix_secs`
@@ -92,6 +95,7 @@ impl AppState {
             allow_private_intel_push,
             api_token,
             import_dir,
+            backup_dir: None,
             rate_limits: Arc::new(RwLock::new(HashMap::new())),
             seen_nonces: Arc::new(RwLock::new(HashMap::new())),
         }
@@ -370,6 +374,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/mitosis/split", post(mitosis_split))
         .route("/v1/forage/admit", post(forage_admit))
         .route("/v1/federation/manifest", get(get_manifest))
+        .route(
+            "/v1/federation/consent",
+            get(get_federation_consent).post(update_federation_consent),
+        )
+        .route("/v1/audit/egress", get(get_egress_audit))
         .route("/v1/federation/peers", post(register_peer))
         .route("/v1/federation/trust-peer", post(trust_peer))
         .route("/v1/federation/auction", post(remote_auction))
@@ -389,6 +398,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/bridge/import-memory-db", post(import_memory_db))
         .route("/v1/bridge/import-memory-md", post(import_memory_md))
         .route("/v1/bridge/export-memory-md", get(export_memory_md))
+        .route("/v1/admin/backups", get(list_admin_backups))
+        .route("/v1/admin/backup", post(create_admin_backup))
+        .route("/v1/admin/backup/verify", post(verify_admin_backup))
         .route("/v1/events", get(ws_events))
         .layer(middleware::from_fn_with_state(state.clone(), api_auth_middleware))
         .layer(cors)
@@ -521,25 +533,50 @@ async fn recall(
     }
     let start = std::time::Instant::now();
 
-    let (local_res, peer_targets, sanitized_q, local_id) = {
+    let (local_res, peer_targets, sanitized_q, local_id, policy) = {
         let mut node = state.node.write().await;
-        let local_res = node.local_auction(&query);
-        let (sanitized_q, _) = node.sentry.scrub(&query.query_text);
-        let qvec = node.embed_text(&sanitized_q);
-        let manifests: Vec<CoarseRoutingManifest> = node.peer_manifests.values().cloned().collect();
-        let targets = if query.include_peers {
-            select_routing_peers(
-                &qvec,
-                &query.tags,
-                &manifests,
-                &node.peer_reputation,
-                &node.immune,
-                node.controller.profile.peer_fanout,
-            )
+        let mut local_res = node.local_auction(&query);
+        let pol = node.federation_policy.clone();
+        if query.include_peers && !pol.allow_peer_recall {
+            let reason = format!(
+                "Outbound peer recall blocked: node federation mode is '{}' (allow_peer_recall=false). Grant explicit consent via POST /v1/federation/consent or --federation-mode explicit-opt-in.",
+                pol.mode.as_str()
+            );
+            node.record_egress(EgressAuditEntry {
+                id: uuid::Uuid::new_v4().to_string(),
+                timestamp: now_unix_secs(),
+                direction: "outbound".into(),
+                kind: "peer_recall".into(),
+                target_peer: "all_peers".into(),
+                endpoint: "/v1/federation/auction".into(),
+                bytes_sent: 0,
+                fields_sent: Vec::new(),
+                payload_preview: query.query_text.clone(),
+                metadata_stripped: pol.strip_query_metadata,
+                allowed: false,
+                reason: Some(reason.clone()),
+            });
+            local_res.federation_blocked_reason = Some(reason);
+            (local_res, Vec::new(), String::new(), node.node_id.clone(), pol)
         } else {
-            Vec::new()
-        };
-        (local_res, targets, sanitized_q, node.node_id.clone())
+            let (sanitized_q, _) = node.sentry.scrub(&query.query_text);
+            let qvec = node.embed_text(&sanitized_q);
+            let manifests: Vec<CoarseRoutingManifest> =
+                node.peer_manifests.values().cloned().collect();
+            let targets = if query.include_peers {
+                select_routing_peers(
+                    &qvec,
+                    &query.tags,
+                    &manifests,
+                    &node.peer_reputation,
+                    &node.immune,
+                    node.controller.profile.peer_fanout,
+                )
+            } else {
+                Vec::new()
+            };
+            (local_res, targets, sanitized_q, node.node_id.clone(), pol)
+        }
     };
     state.flush_events().await;
 
@@ -548,22 +585,44 @@ async fn recall(
     }
 
     let endpoints = state.peer_endpoints.read().await.clone();
+    let strip_meta = policy.strip_query_metadata;
     let remote_query = QueryPacket {
         query_id: query.query_id.clone(),
-        query_text: sanitized_q,
-        desired_kind: query.desired_kind,
-        tags: query.tags.clone(),
-        session_id: query.session_id.clone(),
+        query_text: sanitized_q.clone(),
+        desired_kind: if strip_meta { None } else { query.desired_kind },
+        tags: if strip_meta { Vec::new() } else { query.tags.clone() },
+        session_id: if strip_meta {
+            "redacted-session".to_string()
+        } else {
+            query.session_id.clone()
+        },
         caller_zone: TrustZone::TrustedPeer(local_id.clone()),
         sla: query.sla,
         top_k: query.top_k,
         include_peers: false,
     };
+    let outbound_bytes = serde_json::to_vec(&remote_query).map(|v| v.len()).unwrap_or(0);
+    let mut fields_sent = vec![
+        "scrubbed_query_text".to_string(),
+        "sla".to_string(),
+        "top_k".to_string(),
+    ];
+    if !strip_meta {
+        if remote_query.desired_kind.is_some() {
+            fields_sent.push("desired_kind".to_string());
+        }
+        if !remote_query.tags.is_empty() {
+            fields_sent.push("tags".to_string());
+        }
+        fields_sent.push("session_id".to_string());
+    }
 
     // Fan-out parallel async Ed25519-signed HTTP auctions across selected sovereign peers
     let mut handles = Vec::new();
+    let mut audited_targets: Vec<(String, String)> = Vec::new();
     for pid in peer_targets {
         if let Some(url) = endpoints.get(&pid).cloned() {
+            audited_targets.push((pid.clone(), url.clone()));
             let st_clone = state.clone();
             let rq = remote_query.clone();
             let expected_pid = pid.clone();
@@ -576,6 +635,26 @@ async fn recall(
                 };
                 (expected_pid, coalition)
             }));
+        }
+    }
+
+    if !audited_targets.is_empty() {
+        let mut node = state.node.write().await;
+        for (pid, url) in audited_targets {
+            node.record_egress(EgressAuditEntry {
+                id: uuid::Uuid::new_v4().to_string(),
+                timestamp: now_unix_secs(),
+                direction: "outbound".into(),
+                kind: "peer_recall".into(),
+                target_peer: pid,
+                endpoint: format!("{}/v1/federation/auction", url.trim_end_matches('/')),
+                bytes_sent: outbound_bytes,
+                fields_sent: fields_sent.clone(),
+                payload_preview: sanitized_q.clone(),
+                metadata_stripped: strip_meta,
+                allowed: true,
+                reason: None,
+            });
         }
     }
 
@@ -626,6 +705,7 @@ async fn recall(
         peers_queried,
         latency_ms: start.elapsed().as_secs_f64() * 1000.0,
         index_strategy: local_res.index_strategy,
+        federation_blocked_reason: None,
     })
 }
 
@@ -695,6 +775,83 @@ async fn forage_admit(
 async fn get_manifest(State(state): State<AppState>) -> Json<CoarseRoutingManifest> {
     let mut node = state.node.write().await;
     Json(node.publish_routing_manifest_cached(Some(state.self_endpoint.clone()), 0.08))
+}
+
+async fn get_federation_consent(State(state): State<AppState>) -> Json<FederationPolicy> {
+    let node = state.node.read().await;
+    Json(node.federation_policy.clone())
+}
+
+#[derive(Deserialize)]
+struct UpdateConsentReq {
+    mode: Option<FederationMode>,
+    allow_peer_recall: Option<bool>,
+    allow_fl_updates: Option<bool>,
+    allow_gossip: Option<bool>,
+    strip_query_metadata: Option<bool>,
+    updated_by: Option<String>,
+}
+
+async fn update_federation_consent(
+    State(state): State<AppState>,
+    Json(req): Json<UpdateConsentReq>,
+) -> Result<Json<FederationPolicy>, (StatusCode, String)> {
+    let updated = {
+        let mut node = state.node.write().await;
+        let mut policy = match req.mode {
+            Some(m) => FederationPolicy::for_mode(
+                m,
+                req.updated_by.clone().unwrap_or_else(|| "operator-api".into()),
+            ),
+            None => node.federation_policy.clone(),
+        };
+        if let Some(v) = req.allow_peer_recall {
+            policy.allow_peer_recall = v;
+        }
+        if let Some(v) = req.allow_fl_updates {
+            policy.allow_fl_updates = v;
+        }
+        if let Some(v) = req.allow_gossip {
+            policy.allow_gossip = v;
+        }
+        if let Some(v) = req.strip_query_metadata {
+            policy.strip_query_metadata = v;
+        }
+        if let Some(by) = req.updated_by {
+            policy.updated_by = by;
+        }
+        node.set_federation_policy(policy)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    };
+    state.flush_events().await;
+    Ok(Json(updated))
+}
+
+#[derive(Deserialize)]
+struct EgressAuditQuery {
+    limit: Option<usize>,
+}
+
+async fn get_egress_audit(
+    State(state): State<AppState>,
+    Query(q): Query<EgressAuditQuery>,
+) -> Json<serde_json::Value> {
+    let limit = q.limit.unwrap_or(50).clamp(1, 500);
+    let node = state.node.read().await;
+    let entries = node.recent_egress_audit(limit);
+    let total_bytes_allowed: usize = entries
+        .iter()
+        .filter(|e| e.allowed)
+        .map(|e| e.bytes_sent)
+        .sum();
+    let blocked_count = entries.iter().filter(|e| !e.allowed).count();
+    Json(serde_json::json!({
+        "federation_policy": node.federation_policy,
+        "count": entries.len(),
+        "blocked_count": blocked_count,
+        "total_bytes_sent": total_bytes_allowed,
+        "entries": entries,
+    }))
 }
 
 #[derive(Deserialize)]
@@ -832,21 +989,62 @@ async fn run_fl_round(State(state): State<AppState>) -> Json<FlRoundResult> {
     let _fl_guard = state.fl_lock.lock().await;
     let next_round = { state.aggregator.read().await.round + 1 };
     let mut updates = Vec::new();
-    {
+    let allow_fl = {
         let mut node = state.node.write().await;
         updates.push(node.prepare_fl_update(next_round, 0.5, 0.05, 0));
-    }
+        node.federation_policy.allow_fl_updates
+    };
 
-    let endpoints: Vec<String> = state.peer_endpoints.read().await.values().cloned().collect();
+    let peer_eps: Vec<(String, String)> = state
+        .peer_endpoints
+        .read()
+        .await
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
     let fl_req = serde_json::json!({ "round": next_round, "clip_norm": 0.5, "dp_sigma": 0.05 });
-    for ep in &endpoints {
-        if let Ok(resp) = signed_post_json(&state, ep, "/v1/federation/fl-update", &fl_req).await {
-            if resp.status().is_success() {
-                if let Ok(pkt) = resp.json::<PolicyUpdatePacket>().await {
-                    updates.push(pkt);
+    let fl_req_bytes = serde_json::to_vec(&fl_req).map(|v| v.len()).unwrap_or(0);
+    if allow_fl {
+        for (pid, ep) in &peer_eps {
+            if let Ok(resp) = signed_post_json(&state, ep, "/v1/federation/fl-update", &fl_req).await {
+                if resp.status().is_success() {
+                    if let Ok(pkt) = resp.json::<PolicyUpdatePacket>().await {
+                        updates.push(pkt);
+                    }
                 }
             }
+            let mut node = state.node.write().await;
+            node.record_egress(EgressAuditEntry {
+                id: uuid::Uuid::new_v4().to_string(),
+                timestamp: now_unix_secs(),
+                direction: "outbound".into(),
+                kind: "fl_update".into(),
+                target_peer: pid.clone(),
+                endpoint: format!("{}/v1/federation/fl-update", ep.trim_end_matches('/')),
+                bytes_sent: fl_req_bytes,
+                fields_sent: vec!["round".into(), "clip_norm".into(), "dp_sigma".into()],
+                payload_preview: format!("FL round #{next_round} DP gradient request"),
+                metadata_stripped: true,
+                allowed: true,
+                reason: None,
+            });
         }
+    } else if !peer_eps.is_empty() {
+        let mut node = state.node.write().await;
+        node.record_egress(EgressAuditEntry {
+            id: uuid::Uuid::new_v4().to_string(),
+            timestamp: now_unix_secs(),
+            direction: "outbound".into(),
+            kind: "fl_update".into(),
+            target_peer: "all_peers".into(),
+            endpoint: "/v1/federation/fl-update".into(),
+            bytes_sent: 0,
+            fields_sent: Vec::new(),
+            payload_preview: format!("FL round #{next_round} blocked (local_only mode)"),
+            metadata_stripped: true,
+            allowed: false,
+            reason: Some("Federation policy disallows outbound FL updates".into()),
+        });
     }
 
     let res = {
@@ -865,13 +1063,32 @@ async fn run_fl_round(State(state): State<AppState>) -> Json<FlRoundResult> {
     }
     state.flush_events().await;
 
-    let apply_payload = serde_json::json!({
-        "round": res.round,
-        "theta_fed": res.new_theta,
-        "blend": 0.65
-    });
-    for ep in &endpoints {
-        let _ = signed_post_json(&state, ep, "/v1/federation/apply-policy", &apply_payload).await;
+    if allow_fl {
+        let apply_payload = serde_json::json!({
+            "round": res.round,
+            "theta_fed": res.new_theta,
+            "blend": 0.65
+        });
+        let apply_bytes = serde_json::to_vec(&apply_payload).map(|v| v.len()).unwrap_or(0);
+        for (pid, ep) in &peer_eps {
+            let _ = signed_post_json(&state, ep, "/v1/federation/apply-policy", &apply_payload).await;
+            let mut node = state.node.write().await;
+            node.record_egress(EgressAuditEntry {
+                id: uuid::Uuid::new_v4().to_string(),
+                timestamp: now_unix_secs(),
+                direction: "outbound".into(),
+                kind: "fl_policy_broadcast".into(),
+                target_peer: pid.clone(),
+                endpoint: format!("{}/v1/federation/apply-policy", ep.trim_end_matches('/')),
+                bytes_sent: apply_bytes,
+                fields_sent: vec!["round".into(), "theta_fed".into(), "blend".into()],
+                payload_preview: format!("FL round #{} global policy weights ({FEATURE_DIM} floats)", res.round),
+                metadata_stripped: true,
+                allowed: true,
+                reason: None,
+            });
+        }
+        state.flush_events().await;
     }
 
     Json(res)
@@ -1113,6 +1330,25 @@ async fn push_taxii(
         .map_err(|e| (StatusCode::BAD_GATEWAY, format!("TAXII push failed: {e}")))?;
     let status_code = resp.status().as_u16();
     let body = resp.text().await.unwrap_or_default();
+    let env_bytes = serde_json::to_vec(&envelope).map(|v| v.len()).unwrap_or(0);
+    {
+        let mut node = state.node.write().await;
+        node.record_egress(EgressAuditEntry {
+            id: uuid::Uuid::new_v4().to_string(),
+            timestamp: now_unix_secs(),
+            direction: "outbound".into(),
+            kind: "taxii_push".into(),
+            target_peer: "taxii-2.1".into(),
+            endpoint: req.collection_objects_url.clone(),
+            bytes_sent: env_bytes,
+            fields_sent: vec!["stix_2.1_bundle".into(), "tlp_marking".into()],
+            payload_preview: format!("TAXII 2.1 push for vaccine {id} (HTTP {status_code})"),
+            metadata_stripped: true,
+            allowed: true,
+            reason: None,
+        });
+    }
+    state.flush_events().await;
     Ok(Json(serde_json::json!({
         "pushed": (200..300).contains(&status_code),
         "protocol": "taxii-2.1",
@@ -1147,6 +1383,25 @@ async fn push_misp(
         .map_err(|e| (StatusCode::BAD_GATEWAY, format!("MISP push failed: {e}")))?;
     let status_code = resp.status().as_u16();
     let body = resp.text().await.unwrap_or_default();
+    let ev_bytes = serde_json::to_vec(&event).map(|v| v.len()).unwrap_or(0);
+    {
+        let mut node = state.node.write().await;
+        node.record_egress(EgressAuditEntry {
+            id: uuid::Uuid::new_v4().to_string(),
+            timestamp: now_unix_secs(),
+            direction: "outbound".into(),
+            kind: "misp_push".into(),
+            target_peer: "misp".into(),
+            endpoint: target_url,
+            bytes_sent: ev_bytes,
+            fields_sent: vec!["misp_event".into(), "tlp_marking".into()],
+            payload_preview: format!("MISP event push for vaccine {id} (HTTP {status_code})"),
+            metadata_stripped: true,
+            allowed: true,
+            reason: None,
+        });
+    }
+    state.flush_events().await;
     Ok(Json(serde_json::json!({
         "pushed": (200..300).contains(&status_code),
         "protocol": "misp",
@@ -1211,6 +1466,81 @@ async fn import_memory_md(
 async fn export_memory_md(State(state): State<AppState>) -> String {
     let node = state.node.read().await;
     node.export_memory_md()
+}
+
+#[derive(Deserialize)]
+struct CreateBackupReq {
+    #[serde(default)]
+    include_key: bool,
+}
+
+async fn create_admin_backup(
+    State(state): State<AppState>,
+    payload: Option<Json<CreateBackupReq>>,
+) -> Result<Json<BackupCreateReport>, (StatusCode, String)> {
+    let backup_root = state.backup_dir.as_ref().ok_or((
+        StatusCode::FORBIDDEN,
+        "backup directory not configured (start hived with --backup-dir)".to_string(),
+    ))?;
+    let include_key = payload.map(|Json(p)| p.include_key).unwrap_or(false);
+    let node = state.node.read().await;
+    let report = create_verified_backup_from_node(&node, backup_root, include_key)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(report))
+}
+
+async fn list_admin_backups(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<BackupSummary>>, (StatusCode, String)> {
+    let backup_root = state.backup_dir.as_ref().ok_or((
+        StatusCode::FORBIDDEN,
+        "backup directory not configured (start hived with --backup-dir)".to_string(),
+    ))?;
+    let items = list_backups(backup_root)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(items))
+}
+
+#[derive(Deserialize)]
+struct VerifyBackupReq {
+    snapshot_name: String,
+}
+
+async fn verify_admin_backup(
+    State(state): State<AppState>,
+    Json(req): Json<VerifyBackupReq>,
+) -> Result<Json<BackupVerificationReport>, (StatusCode, String)> {
+    let backup_root = state.backup_dir.as_ref().ok_or((
+        StatusCode::FORBIDDEN,
+        "backup directory not configured (start hived with --backup-dir)".to_string(),
+    ))?;
+    if req.snapshot_name.is_empty()
+        || req.snapshot_name.contains('/')
+        || req.snapshot_name.contains('\\')
+        || req.snapshot_name.contains("..")
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "snapshot_name must be a single directory name inside --backup-dir".to_string(),
+        ));
+    }
+    let canon_root = std::fs::canonicalize(backup_root).map_err(|_| {
+        (
+            StatusCode::NOT_FOUND,
+            "backup directory does not exist yet".to_string(),
+        )
+    })?;
+    let candidate = std::fs::canonicalize(canon_root.join(&req.snapshot_name))
+        .map_err(|_| (StatusCode::NOT_FOUND, "snapshot directory not found".to_string()))?;
+    if !candidate.is_dir() || !candidate.starts_with(&canon_root) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "snapshot path escapes configured --backup-dir".to_string(),
+        ));
+    }
+    let report = verify_backup(&candidate)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(report))
 }
 
 async fn get_swarm_graph(State(state): State<AppState>) -> Json<serde_json::Value> {
@@ -1669,5 +1999,136 @@ mod tests {
         assert_eq!(hs["transition"]["to"], "perm");
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn explicit_federation_consent_egress_audit_and_verified_online_backup_work() {
+        let dir = std::env::temp_dir().join(format!("hive_api_v11_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("node.db");
+        let backup_dir = dir.join("backups");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let node = HiveNode::open_persistent("v11-admin-node", &db_path).unwrap();
+        let mut st = AppState::new(node, format!("http://{addr}"));
+        st.backup_dir = Some(backup_dir.clone());
+        let srv = tokio::spawn(async move { axum::serve(listener, build_router(st)).await.unwrap(); });
+
+        let client = reqwest::Client::new();
+        let base = format!("http://{addr}");
+
+        // 1. Default consent is local_only; requesting include_peers=true is blocked & audited
+        let consent: serde_json::Value = client
+            .get(format!("{base}/v1/federation/consent"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(consent["mode"], "local_only");
+        assert_eq!(consent["allow_peer_recall"], false);
+        assert_eq!(consent["strip_query_metadata"], true);
+
+        client
+            .post(format!("{base}/v1/ingest"))
+            .json(&serde_json::json!({
+                "content": "Snapshot verification runbook for production failover",
+                "tier": "perm"
+            }))
+            .send()
+            .await
+            .unwrap();
+
+        let blocked_recall: serde_json::Value = client
+            .post(format!("{base}/v1/recall"))
+            .json(&serde_json::json!({
+                "query_text": "production failover snapshot",
+                "include_peers": true
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(blocked_recall["peers_queried"], 0);
+        assert!(blocked_recall["federation_blocked_reason"].as_str().unwrap().contains("local_only"));
+
+        let egress: serde_json::Value = client
+            .get(format!("{base}/v1/audit/egress?limit=10"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(egress["blocked_count"], 1);
+        assert_eq!(egress["total_bytes_sent"], 0);
+
+        // 2. Grant explicit_opt_in consent via API
+        let updated: serde_json::Value = client
+            .post(format!("{base}/v1/federation/consent"))
+            .json(&serde_json::json!({
+                "mode": "explicit_opt_in",
+                "updated_by": "api-test"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(updated["mode"], "explicit_opt_in");
+        assert_eq!(updated["allow_peer_recall"], true);
+        assert_eq!(updated["allow_gossip"], false);
+
+        // 3. Create & verify online SQLite backup via API
+        let bkp: serde_json::Value = client
+            .post(format!("{base}/v1/admin/backup"))
+            .json(&serde_json::json!({ "include_key": true }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(bkp["verification"]["passed"], true);
+        assert_eq!(bkp["verification"]["recall_probe_ok"], true);
+        let snap_name = bkp["snapshot_name"].as_str().unwrap();
+
+        // 4. List & re-verify backup + reject path traversal
+        let listed: serde_json::Value = client
+            .get(format!("{base}/v1/admin/backups"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(listed.as_array().unwrap().len(), 1);
+
+        let rev: serde_json::Value = client
+            .post(format!("{base}/v1/admin/backup/verify"))
+            .json(&serde_json::json!({ "snapshot_name": snap_name }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(rev["passed"], true);
+
+        let trav = client
+            .post(format!("{base}/v1/admin/backup/verify"))
+            .json(&serde_json::json!({ "snapshot_name": "../etc" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(trav.status(), StatusCode::BAD_REQUEST);
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

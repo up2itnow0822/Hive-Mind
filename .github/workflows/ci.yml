@@ -55,8 +55,10 @@ jobs:
       - name: Run TypeScript integration tests (against live hived)
         run: pnpm -r test
 
-      - name: Run native Rust scale & security benchmark
-        run: cargo run --release -p hive-bench
+      - name: Run native Rust scale (100k), blind 120-scenario & security benchmark
+        run: cargo run --release -p hive-bench -- --scale-max 100000 --queries 200
 
-      - name: Run live 2-node federation & forager CLI demo
-        run: pnpm hive demo
+      - name: Run live 2-node federation, backup & interactive tour CLI checks
+        run: |
+          pnpm hive demo
+          pnpm hive tour --auto

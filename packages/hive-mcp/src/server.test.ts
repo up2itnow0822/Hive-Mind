@@ -50,6 +50,7 @@ describe("HiveMcpServer live JSON-RPC integration against hived", () => {
     expect(toolNames).toContain("hive_recall");
     expect(toolNames).toContain("hive_forage");
     expect(toolNames).toContain("hive_immune_vaccine");
+    expect(toolNames).toContain("hive_federation_audit");
 
     // Ingest via MCP tool
     const ingResp = await mcp.handleRequest({
@@ -113,5 +114,30 @@ describe("HiveMcpServer live JSON-RPC integration against hived", () => {
     });
     const mdText = (mdResp?.result as { contents: Array<{ text: string }> }).contents[0].text;
     expect(mdText).toContain("MCP server connects agents directly");
+
+    // Verify local-only default & hive_federation_audit / hive://egress-audit resource
+    const auditResp = await mcp.handleRequest({
+      jsonrpc: "2.0",
+      id: 7,
+      method: "tools/call",
+      params: { name: "hive_federation_audit", arguments: { limit: 20 } },
+    });
+    const auditData = JSON.parse(
+      (auditResp?.result as { content: Array<{ text: string }> }).content[0].text
+    );
+    expect(auditData.federation_policy.mode).toBe("local_only");
+    expect(auditData.federation_policy.allow_peer_recall).toBe(false);
+    expect(auditData.total_bytes_sent).toBe(0);
+
+    const egressRes = await mcp.handleRequest({
+      jsonrpc: "2.0",
+      id: 8,
+      method: "resources/read",
+      params: { uri: "hive://egress-audit" },
+    });
+    const egressJson = JSON.parse(
+      (egressRes?.result as { contents: Array<{ text: string }> }).contents[0].text
+    );
+    expect(egressJson.federation_policy.strip_query_metadata).toBe(true);
   });
 });

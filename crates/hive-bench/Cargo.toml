@@ -9,6 +9,8 @@ description = "Empirical scale, multi-hop, FL, privacy, and immune benchmark sui
 
 [dependencies]
 hive-core.workspace = true
+clap.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 rand.workspace = true
 rand_chacha.workspace = true

@@ -77,7 +77,7 @@ pub struct HnswIndex {
 
 impl Default for HnswIndex {
     fn default() -> Self {
-        Self::new(12, 32, 40)
+        Self::new(16, 64, 128)
     }
 }
 
@@ -176,12 +176,12 @@ impl HnswIndex {
         for lc in (0..=top_connect).rev() {
             let candidates = self.search_layer_by_idx(new_idx, curr_obj, self.ef_construction, lc);
             let max_conn = if lc == 0 { self.m_max0 } else { self.m };
-            let selected: Vec<usize> = candidates
+            let cand_ids: Vec<usize> = candidates
                 .iter()
                 .filter(|c| c.idx != new_idx)
-                .take(max_conn)
                 .map(|c| c.idx)
                 .collect();
+            let selected = self.select_neighbors_heuristic(new_idx, cand_ids, max_conn);
 
             if let Some(best) = candidates.first() {
                 curr_obj = best.idx;
@@ -235,7 +235,12 @@ impl HnswIndex {
             }
         }
 
-        let ef = self.ef_search.max(k * 2);
+        let log_floor = if self.nodes.len() > 64 {
+            ((self.nodes.len() as f32).ln() * 20.0) as usize
+        } else {
+            0
+        };
+        let ef = self.ef_search.max(k * 4).max(log_floor);
         let candidates = self.search_layer_by_vec(query, curr_obj, ef, 0);
         let mut out = Vec::with_capacity(k);
         for c in candidates {
@@ -272,11 +277,10 @@ impl HnswIndex {
             if selected.len() >= max_conn {
                 break;
             }
-            // Keep candidate if it is closer to anchor than to any already-selected neighbor
-            // (or sufficiently orthogonal to every already-selected neighbor -> bridge edge!)
+            // Malkov & Yashunin Algorithm 4: keep candidate iff closer to anchor than to any selected neighbor
             let dominated = selected
                 .iter()
-                .any(|&sel| self.sim_pair(cand, sel) > sim_to_anchor + 0.05);
+                .any(|&sel| self.sim_pair(cand, sel) > sim_to_anchor);
             if !dominated {
                 selected.push(cand);
             } else {
@@ -345,6 +349,104 @@ impl HnswIndex {
         let mut out: Vec<ScoredIdx> = results.into_iter().map(|m| m.0).collect();
         out.sort_by(|a, b| b.score.total_cmp(&a.score));
         out
+    }
+}
+
+/// Bounded O(1) discriminative inverted-token index pairing with `HnswIndex` for hybrid ANN +
+/// rare-identifier candidate wakeup. Tokens exceeding `max_postings` are automatically marked
+/// saturated and freed so high-frequency domain boilerplate consumes zero memory and is handled
+/// solely by HNSW vector traversal.
+pub struct DiscriminativeTokenIndex {
+    postings: HashMap<String, Vec<String>>,
+    saturated: HashSet<String>,
+    max_postings: usize,
+}
+
+impl Default for DiscriminativeTokenIndex {
+    fn default() -> Self {
+        Self::new(256)
+    }
+}
+
+impl DiscriminativeTokenIndex {
+    pub fn new(max_postings: usize) -> Self {
+        Self {
+            postings: HashMap::new(),
+            saturated: HashSet::new(),
+            max_postings: max_postings.max(16),
+        }
+    }
+
+    /// Indexes an engram's normalized tokens and tags.
+    pub fn insert(&mut self, id: &str, content: &str, tags: &[String]) {
+        let mut seen: HashSet<String> = HashSet::new();
+        for tok in crate::embeddings::tokenize(content) {
+            if tok.len() >= 3 {
+                seen.insert(tok);
+            }
+        }
+        for tag in tags {
+            for tok in crate::embeddings::tokenize(tag) {
+                if tok.len() >= 3 {
+                    seen.insert(tok);
+                }
+            }
+        }
+        for tok in seen {
+            if self.saturated.contains(&tok) {
+                continue;
+            }
+            let entry = self.postings.entry(tok.clone()).or_default();
+            if entry.len() >= self.max_postings {
+                self.postings.remove(&tok);
+                self.saturated.insert(tok);
+            } else {
+                entry.push(id.to_string());
+            }
+        }
+    }
+
+    /// Returns up to `k` candidate `(idf_score, engram_id)` pairs matching rare query tokens.
+    pub fn search<F>(&self, query_text: &str, query_tags: &[String], k: usize, mut predicate: F) -> Vec<(f32, String)>
+    where
+        F: FnMut(&str) -> bool,
+    {
+        if k == 0 || self.postings.is_empty() {
+            return Vec::new();
+        }
+        let mut q_tokens: HashSet<String> = HashSet::new();
+        for tok in crate::embeddings::tokenize(query_text) {
+            if tok.len() >= 3 {
+                q_tokens.insert(tok);
+            }
+        }
+        for tag in query_tags {
+            for tok in crate::embeddings::tokenize(tag) {
+                if tok.len() >= 3 {
+                    q_tokens.insert(tok);
+                }
+            }
+        }
+
+        let mut scores: HashMap<&str, f32> = HashMap::new();
+        for tok in &q_tokens {
+            if let Some(list) = self.postings.get(tok) {
+                let idf = 1.0 / (1.0 + (list.len() as f32).ln());
+                for id in list {
+                    if predicate(id.as_str()) {
+                        *scores.entry(id.as_str()).or_insert(0.0) += idf;
+                    }
+                }
+            }
+        }
+
+        let mut ranked: Vec<(f32, String)> = scores
+            .into_iter()
+            .map(|(id, s)| (s, id.to_string()))
+            .collect();
+        ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+        ranked.truncate(k);
+        ranked
     }
 }
 

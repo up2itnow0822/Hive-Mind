@@ -1,5 +1,16 @@
 import {
+  BackupCreateReport,
+  BackupCreateReportSchema,
+  BackupSummary,
+  BackupSummarySchema,
+  BackupVerificationReport,
+  BackupVerificationReportSchema,
   CreateVaccineInput,
+  EgressAuditReport,
+  EgressAuditReportSchema,
+  FederationMode,
+  FederationPolicy,
+  FederationPolicySchema,
   FeedbackInput,
   ForageAdmissionReport,
   ForageAdmissionReportSchema,
@@ -114,7 +125,7 @@ export class HiveClient {
       caller_zone: "local",
       sla: opts.sla ?? "standard",
       top_k: opts.topK ?? 8,
-      include_peers: opts.includePeers ?? true,
+      include_peers: opts.includePeers ?? false,
     };
     const raw = await this.requestJson<unknown>("/v1/recall", {
       method: "POST",
@@ -166,6 +177,31 @@ export class HiveClient {
       method: "POST",
       body: JSON.stringify({ endpoint }),
     });
+  }
+
+  async getFederationConsent(): Promise<FederationPolicy> {
+    const raw = await this.requestJson<unknown>("/v1/federation/consent");
+    return FederationPolicySchema.parse(raw);
+  }
+
+  async setFederationConsent(opts: {
+    mode?: FederationMode;
+    allow_peer_recall?: boolean;
+    allow_fl_updates?: boolean;
+    allow_gossip?: boolean;
+    strip_query_metadata?: boolean;
+    updated_by?: string;
+  }): Promise<FederationPolicy> {
+    const raw = await this.requestJson<unknown>("/v1/federation/consent", {
+      method: "POST",
+      body: JSON.stringify(opts),
+    });
+    return FederationPolicySchema.parse(raw);
+  }
+
+  async getEgressAudit(limit = 50): Promise<EgressAuditReport> {
+    const raw = await this.requestJson<unknown>(`/v1/audit/egress?limit=${Math.max(1, Math.min(500, limit))}`);
+    return EgressAuditReportSchema.parse(raw);
   }
 
   async runFlRound(): Promise<{
@@ -271,5 +307,26 @@ export class HiveClient {
       throw new Error(`export-memory-md failed (${resp.status})`);
     }
     return await resp.text();
+  }
+
+  async createBackup(includeKey = false): Promise<BackupCreateReport> {
+    const raw = await this.requestJson<unknown>("/v1/admin/backup", {
+      method: "POST",
+      body: JSON.stringify({ include_key: includeKey }),
+    });
+    return BackupCreateReportSchema.parse(raw);
+  }
+
+  async listBackups(): Promise<BackupSummary[]> {
+    const raw = await this.requestJson<unknown>("/v1/admin/backups");
+    return BackupSummarySchema.array().parse(raw);
+  }
+
+  async verifyBackup(snapshotName: string): Promise<BackupVerificationReport> {
+    const raw = await this.requestJson<unknown>("/v1/admin/backup/verify", {
+      method: "POST",
+      body: JSON.stringify({ snapshot_name: snapshotName }),
+    });
+    return BackupVerificationReportSchema.parse(raw);
   }
 }

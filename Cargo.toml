@@ -7,11 +7,11 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/up2itnow0822/Hive-Mind"
-homepage = "https://github.com/up2itnow0822/Hive-Mind"
+homepage = "https://github.com/up2itnow0822/Hive-Mind#readme"
 description = "HIVE MIND: Federated agent memory where every memory is a self-evolving micro-actor"
 
 [workspace.dependencies]
@@ -27,7 +27,7 @@ rand = "0.8"
 rand_chacha = "0.3"
 regex = "1"
 url = "2"
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.32", features = ["bundled", "backup"] }
 thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
