@@ -96,7 +96,7 @@ const HIVE_UI_HTML: &str = r#"<!doctype html>
     }
     table { width: 100%; border-collapse: collapse; font-size: 0.78rem; }
     th, td { text-align: left; padding: 6px 5px; border-bottom: 1px solid #1a2436; vertical-align: top; }
-    th { color: var(--muted); font-size: 0.68rem; text-transform: uppercase; }
+    th { color: var(--muted); font-size: 0.68rem; text-transform: uppercase; position: sticky; top: 0; background: var(--card); z-index: 1; }
     .feed {
       max-height: 290px; overflow-y: auto; font-family: ui-monospace, monospace;
       font-size: 0.74rem; display: flex; flex-direction: column; gap: 6px;
@@ -105,7 +105,7 @@ const HIVE_UI_HTML: &str = r#"<!doctype html>
     .event-item.threat { border-left-color: var(--red); }
     .event-item.reconfig { border-left-color: var(--accent); }
     .qbar { width: 48px; height: 6px; background: #1e293b; border-radius: 99px; overflow: hidden; display: inline-block; vertical-align: middle; margin-right: 4px; }
-    .qfill { height: 100%; background: var(--teal); }
+    .qfill { display: block; height: 100%; background: var(--teal); }
   </style>
 </head>
 <body>

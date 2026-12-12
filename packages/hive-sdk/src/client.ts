@@ -69,6 +69,8 @@ export class HiveClient {
     privacy_tier: string;
     q_value: number;
     edge_count: number;
+    privacy_capped?: boolean;
+    warning?: string;
   }> {
     const parsed = IngestRequestSchema.parse(input);
     return this.requestJson("/v1/ingest", {

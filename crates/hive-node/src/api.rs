@@ -462,19 +462,36 @@ async fn ingest(
     State(state): State<AppState>,
     Json(req): Json<IngestRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let requested_privacy = req.privacy_tier;
     let actor = {
         let mut node = state.node.write().await;
         node.ingest(req)
             .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
     };
     state.flush_events().await;
-    Ok(Json(serde_json::json!({
+    let privacy_capped = actor.privacy_tier != requested_privacy;
+    let warning = if privacy_capped {
+        Some(format!(
+            "Requested privacy_tier '{}' was capped to '{}' because tier '{}' is restricted to local-only storage; ingest or promote to tier 'medium', 'long', or 'perm' to enable federated sharing.",
+            requested_privacy.as_str(),
+            actor.privacy_tier.as_str(),
+            actor.tier.as_str(),
+        ))
+    } else {
+        None
+    };
+    let mut payload = serde_json::json!({
         "id": actor.id,
         "tier": actor.tier,
         "privacy_tier": actor.privacy_tier,
         "q_value": actor.q_value,
         "edge_count": actor.edges.len(),
-    })))
+        "privacy_capped": privacy_capped,
+    });
+    if let Some(w) = warning {
+        payload["warning"] = serde_json::Value::String(w);
+    }
+    Ok(Json(payload))
 }
 
 #[derive(Deserialize)]
@@ -614,10 +631,13 @@ async fn recall(
 
 async fn feedback(
     State(state): State<AppState>,
-    Json(ev): Json<FeedbackEvent>,
+    Json(mut ev): Json<FeedbackEvent>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let trans = {
         let mut node = state.node.write().await;
+        if ev.origin_node.trim().is_empty() {
+            ev.origin_node = node.node_id.clone();
+        }
         node.apply_feedback(&ev)
             .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?
     };
@@ -1567,5 +1587,87 @@ mod tests {
 
         h1.abort();
         h2.abort();
+    }
+
+    #[tokio::test]
+    async fn minimal_rest_payloads_and_privacy_cap_warning_work() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let st = AppState::new(HiveNode::new_in_memory("ergo-node"), format!("http://{addr}"));
+        let srv = tokio::spawn(async move { axum::serve(listener, build_router(st)).await.unwrap(); });
+
+        let client = reqwest::Client::new();
+        let base = format!("http://{addr}");
+
+        // 1. Minimal ingest with ONLY `content` succeeds with safe local_only default
+        let ing: serde_json::Value = client
+            .post(format!("{base}/v1/ingest"))
+            .json(&serde_json::json!({ "content": "Minimal REST payload stores cleanly" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let id = ing["id"].as_str().unwrap();
+        assert_eq!(ing["tier"], "short");
+        assert_eq!(ing["privacy_tier"], "local_only");
+        assert_eq!(ing["privacy_capped"], false);
+
+        // 2. Requesting abstract_only on short tier keeps safe local_only cap AND returns warning
+        let capped: serde_json::Value = client
+            .post(format!("{base}/v1/ingest"))
+            .json(&serde_json::json!({
+                "content": "Short memory requesting abstract_only sharing",
+                "tier": "short",
+                "privacy_tier": "abstract_only"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(capped["privacy_tier"], "local_only");
+        assert_eq!(capped["privacy_capped"], true);
+        assert!(capped["warning"].as_str().unwrap().contains("medium"));
+
+        // 3. Minimal recall with ONLY `query_text` succeeds
+        let rec: serde_json::Value = client
+            .post(format!("{base}/v1/recall"))
+            .json(&serde_json::json!({ "query_text": "minimal REST payload" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(!rec["winners"].as_array().unwrap().is_empty());
+
+        // 4. Minimal feedback with ONLY `engram_id` & `reward` succeeds
+        let fb: serde_json::Value = client
+            .post(format!("{base}/v1/feedback"))
+            .json(&serde_json::json!({ "engram_id": id, "reward": 1.0 }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(fb["applied"], true);
+
+        // 5. Minimal hard-switch with ONLY `target` succeeds
+        let hs: serde_json::Value = client
+            .post(format!("{base}/v1/engrams/{id}/hard-switch"))
+            .json(&serde_json::json!({ "target": "perm" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(hs["transition"]["to"], "perm");
+
+        srv.abort();
     }
 }

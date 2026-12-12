@@ -219,16 +219,44 @@ impl TlpMarking {
     }
 }
 
+fn default_session_id() -> String {
+    "default-session".to_string()
+}
+
+fn default_caller_zone() -> TrustZone {
+    TrustZone::Local
+}
+
+fn default_sla() -> SlaBudget {
+    SlaBudget::Standard
+}
+
+fn default_top_k() -> usize {
+    8
+}
+
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QueryPacket {
+    #[serde(default)]
     pub query_id: String,
     pub query_text: String,
+    #[serde(default)]
     pub desired_kind: Option<MemoryKind>,
+    #[serde(default)]
     pub tags: Vec<String>,
+    #[serde(default = "default_session_id")]
     pub session_id: String,
+    #[serde(default = "default_caller_zone")]
     pub caller_zone: TrustZone,
+    #[serde(default = "default_sla")]
     pub sla: SlaBudget,
+    #[serde(default = "default_top_k")]
     pub top_k: usize,
+    #[serde(default = "default_true")]
     pub include_peers: bool,
 }
 
@@ -290,14 +318,20 @@ pub struct RecallCoalition {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FeedbackEvent {
+    #[serde(default)]
     pub query_id: String,
     pub engram_id: String,
+    #[serde(default)]
     pub origin_node: String,
     /// Task outcome reward in [-1.0, 1.0].
     pub reward: f32,
+    #[serde(default = "default_session_id")]
     pub session_id: String,
+    #[serde(default)]
     pub co_recalled_ids: Vec<String>,
+    #[serde(default)]
     pub features: Option<[f32; FEATURE_DIM]>,
+    #[serde(default)]
     pub bid_score: Option<f32>,
 }
 

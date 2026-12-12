@@ -8,10 +8,39 @@ import { ForagerCoordinator, LiveHttpFetcher, MockWebNetwork } from "@hive-mind/
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "../../..");
 
-function getFlag(args: string[], flag: string, fallback?: string): string | undefined {
-  const idx = args.indexOf(flag);
-  if (idx >= 0 && idx + 1 < args.length) return args[idx + 1];
-  return fallback;
+const VALUE_FLAGS = new Set(["--url", "--tier", "--privacy", "--sla", "--urls", "--max-foragers", "--kind"]);
+const BOOL_FLAGS = new Set(["--quarantine", "--mock", "--help", "-h"]);
+const VALID_TIERS = new Set(["archived", "temp", "short", "medium", "long", "perm"]);
+
+interface ParsedCliArgs {
+  positional: string[];
+  flags: Map<string, string>;
+  bools: Set<string>;
+}
+
+function parseCliArgs(args: string[]): ParsedCliArgs {
+  const positional: string[] = [];
+  const flags = new Map<string, string>();
+  const bools = new Set<string>();
+
+  for (let i = 0; i < args.length; i++) {
+    const tok = args[i];
+    if (VALUE_FLAGS.has(tok)) {
+      const next = args[i + 1];
+      if (!next || next.startsWith("--")) {
+        throw new Error(`Flag '${tok}' requires a value.`);
+      }
+      flags.set(tok, next);
+      i++;
+    } else if (BOOL_FLAGS.has(tok)) {
+      bools.add(tok);
+    } else if (tok.startsWith("-")) {
+      throw new Error(`Unknown flag '${tok}'. Run 'hive help' for usage.`);
+    } else {
+      positional.push(tok);
+    }
+  }
+  return { positional, flags, bools };
 }
 
 async function waitForHealth(client: HiveClient, timeoutMs = 8000): Promise<void> {
@@ -150,9 +179,10 @@ async function runDemo(): Promise<void> {
 }
 
 async function main(): Promise<void> {
-  const args = process.argv.slice(2);
-  const cmd = args[0] ?? "help";
-  const url = getFlag(args, "--url", "http://127.0.0.1:7701")!;
+  const rawArgs = process.argv.slice(2);
+  const cmd = rawArgs[0] && !rawArgs[0].startsWith("-") ? rawArgs[0] : "help";
+  const parsed = parseCliArgs(cmd === "help" && rawArgs[0]?.startsWith("-") ? rawArgs : rawArgs.slice(1));
+  const url = parsed.flags.get("--url") ?? "http://127.0.0.1:7701";
   const client = new HiveClient(url);
 
   switch (cmd) {
@@ -165,35 +195,52 @@ async function main(): Promise<void> {
       break;
     }
     case "ingest": {
-      const content = args[1];
-      if (!content) throw new Error("Usage: hive ingest \"<content>\" [--tier short] [--privacy local_only]");
-      const tier = (getFlag(args, "--tier", "short") as MemoryTier) ?? "short";
-      const privacy = (getFlag(args, "--privacy", "local_only") as PrivacyTier) ?? "local_only";
-      console.log(
-        JSON.stringify(
-          await client.ingest({ content, tier, privacy_tier: privacy }),
-          null,
-          2
-        )
-      );
+      const content = parsed.positional[0];
+      if (!content) {
+        throw new Error(
+          'Missing required <content>. Usage: hive ingest "<content>" [--tier short] [--privacy local_only] [--url URL]'
+        );
+      }
+      const tierRaw = parsed.flags.get("--tier") ?? "short";
+      if (!VALID_TIERS.has(tierRaw)) {
+        throw new Error(`Invalid --tier '${tierRaw}'. Expected one of: temp, short, medium, long, perm.`);
+      }
+      const tier = tierRaw as MemoryTier;
+      const privacy = (parsed.flags.get("--privacy") as PrivacyTier | undefined) ?? "local_only";
+      const res = await client.ingest({ content, tier, privacy_tier: privacy });
+      if (res.warning) {
+        console.error(`Warning: ${res.warning}`);
+      }
+      console.log(JSON.stringify(res, null, 2));
       break;
     }
     case "recall": {
-      const queryText = args[1];
-      if (!queryText) throw new Error("Usage: hive recall \"<query>\" [--sla standard]");
-      const sla = (getFlag(args, "--sla", "standard") as "reflex" | "standard" | "deep") ?? "standard";
+      const queryText = parsed.positional[0];
+      if (!queryText) {
+        throw new Error('Missing required <query>. Usage: hive recall "<query>" [--sla standard] [--url URL]');
+      }
+      const sla = (parsed.flags.get("--sla") as "reflex" | "standard" | "deep" | undefined) ?? "standard";
       console.log(JSON.stringify(await client.recall({ queryText, sla }), null, 2));
       break;
     }
     case "hard-switch": {
-      const id = args[1];
-      const target = args[2] as MemoryTier | undefined;
-      if (!id || !target) throw new Error("Usage: hive hard-switch <id> <perm|temp> [--quarantine]");
-      const quarantine = args.includes("--quarantine");
+      const id = parsed.positional[0];
+      const target = parsed.positional[1];
+      if (!id || !target) {
+        throw new Error(
+          "Missing required <engram_id> and <target>. Usage: hive hard-switch <engram_id> <perm|temp|short|medium|long|archived> [--quarantine] [--url URL]"
+        );
+      }
+      if (!VALID_TIERS.has(target)) {
+        throw new Error(
+          `Invalid target tier '${target}'. Expected one of: archived, temp, short, medium, long, perm.`
+        );
+      }
+      const quarantine = parsed.bools.has("--quarantine");
       console.log(
         JSON.stringify(
           await client.hardSwitchTier(id, {
-            target,
+            target: target as MemoryTier,
             lock: target === "perm",
             quarantine,
             reason: "cli_hard_switch",
@@ -205,10 +252,16 @@ async function main(): Promise<void> {
       break;
     }
     case "forage": {
-      const query = args[1];
-      if (!query) throw new Error("Usage: hive forage \"<query>\" [--mock | --urls u1,u2]");
-      const useMock = args.includes("--mock") || !getFlag(args, "--urls");
-      const maxForagers = Number(getFlag(args, "--max-foragers", "24"));
+      const query = parsed.positional[0];
+      if (!query) {
+        throw new Error('Missing required <query>. Usage: hive forage "<query>" [--mock | --urls u1,u2] [--url URL]');
+      }
+      const urlsFlag = parsed.flags.get("--urls");
+      const useMock = parsed.bools.has("--mock") || !urlsFlag;
+      const maxForagers = Number(parsed.flags.get("--max-foragers") ?? "24");
+      if (!Number.isFinite(maxForagers) || maxForagers < 1 || maxForagers > 50) {
+        throw new Error("--max-foragers must be an integer between 1 and 50.");
+      }
       if (useMock) {
         const mock = new MockWebNetwork();
         const coord = new ForagerCoordinator({
@@ -219,7 +272,7 @@ async function main(): Promise<void> {
         const res = await coord.runSwarm({ query, hiveClient: client });
         console.log(JSON.stringify(res, null, 2));
       } else {
-        const urls = getFlag(args, "--urls", "")!
+        const urls = urlsFlag!
           .split(",")
           .map((s) => s.trim())
           .filter(Boolean);
@@ -239,7 +292,7 @@ async function main(): Promise<void> {
           "Commands:",
           "  demo                                Run live 2-node Rust federation + 30-forager swarm + immune demo",
           "  status [--url URL]                  Inspect node status, tiers, telemetry & antibodies",
-          "  ingest \"<text>\" [--tier] [--privacy] Ingest a micro-actor engram",
+          "  ingest \"<text>\" [--tier] [--privacy] Ingest a micro-actor engram (note: temp/short cap privacy to local_only)",
           "  recall \"<query>\" [--sla]            Execute federated recall auction",
           "  hard-switch <id> <perm|temp>        Explicitly pin to Perm or quarantine to Temp",
           "  forage \"<query>\" [--mock|--urls]    Dispatch Research Forager Bee swarm through Guard-Bee gate",
@@ -250,6 +303,10 @@ async function main(): Promise<void> {
 }
 
 main().catch((err) => {
-  console.error(err);
+  const msg = err instanceof Error ? err.message : String(err);
+  console.error(`Error: ${msg}`);
+  if (process.env.DEBUG) {
+    console.error(err);
+  }
   process.exit(1);
 });
