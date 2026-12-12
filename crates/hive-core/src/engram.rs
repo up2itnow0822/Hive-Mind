@@ -216,8 +216,13 @@ impl EngramActor {
             (hits / (q.query_tags.len() as f32)).clamp(0.0, 1.0)
         };
         let sim_lex = (content_lex * 0.7 + tag_lex * 0.3).clamp(0.0, 1.0);
-        let topic_pheromone = stigmergy.topic_boost(&self.tags);
-        let activation_feat = (incoming_activation + 0.35 * topic_pheromone).clamp(0.0, 2.0);
+        // Gate topic pheromone by query relevance so hot tags from unrelated prior tasks never hijack fresh queries
+        let topic_pheromone = if tag_lex > 0.0 || sim_vec >= 0.22 || content_lex >= 0.15 {
+            stigmergy.topic_boost(&self.tags)
+        } else {
+            0.0
+        };
+        let activation_feat = (incoming_activation + 0.25 * topic_pheromone).clamp(0.0, 1.35);
         let privacy_friction = if q.caller_zone.is_local() {
             0.0
         } else {
@@ -279,9 +284,11 @@ impl EngramActor {
                 let pher = stigmergy.edge_strength(&self.id, &e.target_id);
                 let causal_mult = match e.edge_type {
                     EdgeType::Causes | EdgeType::Refines | EdgeType::Shortcut => 1.35,
-                    _ => 1.0,
+                    EdgeType::CoUseful | EdgeType::DerivedFrom => 0.75,
+                    EdgeType::Associates => 0.25,
+                    EdgeType::Contradicts => 0.0,
                 };
-                let eff = ((e.weight * causal_mult) + pheromone_weight * pher).clamp(0.0, 2.2);
+                let eff = ((e.weight * causal_mult) + pheromone_weight * pher).clamp(0.0, 1.8);
                 (eff, e)
             })
             .collect();
@@ -292,7 +299,7 @@ impl EngramActor {
             .map(|(eff, edge)| ActivationMessage {
                 from_id: self.id.clone(),
                 target_id: edge.target_id.clone(),
-                energy: (damping * bid_score * eff).clamp(0.0, 1.8),
+                energy: (damping * bid_score * eff).clamp(0.0, 1.25),
                 edge_type: edge.edge_type,
             })
             .collect()

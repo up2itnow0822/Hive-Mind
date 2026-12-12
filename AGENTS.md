@@ -4,7 +4,7 @@
 
 HIVE MIND is a **Rust + TypeScript** federated agent-memory and swarm architecture where every memory is a lightweight virtual micro-actor (`EngramActor`):
 
-- **`crates/hive-core`** — Virtual micro-actor engine (`engram.rs`), hysteresis-guarded self-evolving memory tiers (`Temp` ↔ `Short` ↔ `Medium` ↔ `Long` ↔ `Perm` + `HardSwitch`, `tiers.rs`), homeostatic performance self-reconfigurator (`reconfig.rs`), stigmergy/pheromones/Waggle Dance/quorum sensing (`stigmergy.rs`), SIMD-friendly `f32`/`int8` embeddings + optional OpenAI/Ollama adapters (`embeddings.rs`), Guard-Cell security & Ed25519 peer cryptography (`security.rs`), quorum-signed Vaccine/Quick-Fix packages + STIX 2.1 / OSV / TAXII 2.1 / MISP collective defense (`vaccine.rs`, `taxii.rs`), hybrid RAM arena + SQLite WAL + `memory-system` bridge (`store.rs`), and 3-stage Federated Recall + Byzantine-robust FL (`federation.rs`, `node.rs`).
+- **`crates/hive-core`** — Virtual micro-actor engine (`engram.rs`), hysteresis-guarded self-evolving memory tiers (`Temp` ↔ `Short` ↔ `Medium` ↔ `Long` ↔ `Perm` + `HardSwitch`, `tiers.rs`), homeostatic performance self-reconfigurator (`reconfig.rs`), hybrid incremental HNSW + rare-token index (`hnsw.rs`), stigmergy/pheromones/Waggle Dance/quorum sensing (`stigmergy.rs`), SIMD-friendly `f32`/`int8` embeddings + optional OpenAI/Ollama adapters (`embeddings.rs`), Guard-Cell security & Ed25519 peer cryptography (`security.rs`), quorum-signed Vaccine/Quick-Fix packages + STIX 2.1 / OSV / TAXII 2.1 / MISP collective defense (`vaccine.rs`, `taxii.rs`), hybrid RAM arena + SQLite WAL + `memory-system` bridge (`store.rs`), verified online backup & restore (`backup.rs`), and explicit-consent Federated Recall + Byzantine-robust FL + egress audit (`federation.rs`, `node.rs`).
 - **`crates/hive-node` (`hived`)** — Async Tokio + Axum sovereign peer daemon with HTTP/JSON-RPC API, `/v1/events` WebSocket stream, peer-to-peer auctions, FL rounds, Guard-Bee forage quarantine gate, and live web visualizer UI (`/ui`).
 - **`crates/hive-bench`** — Native release benchmark validating scaling, self-reconfiguration, multi-hop associative lift, FL cold-start lift, Byzantine resilience, zero privacy leakage, and immune inoculation.
 - **`packages/hive-sdk`** — Typed Zod-validated TypeScript SDK for `hived`.
@@ -22,8 +22,9 @@ HIVE MIND is a **Rust + TypeScript** federated agent-memory and swarm architectu
 2. **Defensive-Only Security Boundary:**
    - All security features are **strictly defensive** (Guard Cells, prompt-injection quarantine, Byzantine peer shunning, quorum-signed Vaccine/Quick-Fix packages with local sandbox dry-run, and privacy-scrubbed TLP-tagged STIX 2.1 / TAXII 2.1 / OSV / MISP reporting).
    - Never add offensive cyber, intrusion, or hack-back ("return fire") capabilities.
-3. **Privacy-by-Default:**
-   - Newly ingested episodic/personal memories default to `PrivacyTier::LocalOnly`.
+3. **Privacy-by-Default & Explicit Federation Consent:**
+   - Newly ingested episodic/personal memories default to `PrivacyTier::LocalOnly`, `QueryPacket.include_peers` defaults to `false`, `hived` starts in `FederationMode::LocalOnly`, and `strip_query_metadata` defaults to `true`.
+   - Every allowed or blocked outbound payload must be recorded in the persistent `egress_audit` log.
    - Raw per-memory embeddings must never be transmitted across federated nodes (publish only DP-noised coarse routing centroids in `CoarseRoutingManifest`).
    - External/foraged content must pass through the Rust Guard-Bee Quarantine Gate and land only in `Temp` or corroborated `Short` — never directly into `Medium`, `Long`, or `Perm`.
 

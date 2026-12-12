@@ -1,5 +1,7 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { spawn, ChildProcess } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { HiveClient } from "./client.js";
@@ -25,13 +27,26 @@ async function waitForHealth(client: HiveClient, timeoutMs = 8000): Promise<void
 describe("HiveClient live multi-node hived integration", () => {
   let procA: ChildProcess;
   let procB: ChildProcess;
+  let tmpDir: string;
   const clientA = new HiveClient("http://127.0.0.1:17701");
   const clientB = new HiveClient("http://127.0.0.1:17702");
 
   beforeAll(async () => {
-    procA = spawn(hivedBin, ["--node-id", "sdk-alpha", "--port", "17701"], {
-      stdio: "ignore",
-    });
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "hive-sdk-test-"));
+    procA = spawn(
+      hivedBin,
+      [
+        "--node-id",
+        "sdk-alpha",
+        "--port",
+        "17701",
+        "--db",
+        path.join(tmpDir, "alpha.db"),
+        "--backup-dir",
+        path.join(tmpDir, "backups"),
+      ],
+      { stdio: "ignore" }
+    );
     procB = spawn(hivedBin, ["--node-id", "sdk-beta", "--port", "17702"], {
       stdio: "ignore",
     });
@@ -41,6 +56,7 @@ describe("HiveClient live multi-node hived integration", () => {
   afterAll(() => {
     procA?.kill("SIGTERM");
     procB?.kill("SIGTERM");
+    if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
   it("performs federated recall across HTTP peers while enforcing LocalOnly privacy", async () => {
@@ -65,6 +81,28 @@ describe("HiveClient live multi-node hived integration", () => {
     // Register Node B's coarse DP manifest on Node A
     await clientA.registerPeer(clientB.baseUrl);
 
+    // 1. Default local-only consent blocks outbound peer recall and records an audit entry
+    const consentBefore = await clientA.getFederationConsent();
+    expect(consentBefore.mode).toBe("local_only");
+    expect(consentBefore.allow_peer_recall).toBe(false);
+
+    const blocked = await clientA.recall({
+      queryText: "postgres connection storm pooling",
+      tags: ["postgres", "db"],
+      includePeers: true,
+    });
+    expect(blocked.peers_queried).toBe(0);
+    expect(blocked.federation_blocked_reason).toBeTruthy();
+
+    // 2. Grant explicit opt-in consent and verify scrubbed cross-node recall + egress audit log
+    const consentAfter = await clientA.setFederationConsent({
+      mode: "explicit_opt_in",
+      strip_query_metadata: true,
+      updated_by: "sdk-test",
+    });
+    expect(consentAfter.allow_peer_recall).toBe(true);
+    expect(consentAfter.strip_query_metadata).toBe(true);
+
     const coalition = await clientA.recall({
       queryText: "postgres connection storm pooling",
       tags: ["postgres", "db"],
@@ -77,6 +115,14 @@ describe("HiveClient live multi-node hived integration", () => {
     expect(coalition.winners[0].content).toContain("[REDACTED_EMAIL]");
     expect(coalition.winners[0].content).not.toContain("sk-livekey999888777666");
     expect(coalition.winners[0].untrusted_envelope).toBe(true);
+
+    const audit = await clientA.getEgressAudit(10);
+    expect(audit.blocked_count).toBeGreaterThanOrEqual(1);
+    expect(audit.total_bytes_sent).toBeGreaterThan(0);
+    expect(audit.entries[0].allowed).toBe(true);
+    expect(audit.entries[0].metadata_stripped).toBe(true);
+    expect(audit.entries[0].fields_sent).not.toContain("tags");
+    expect(audit.entries[0].fields_sent).not.toContain("session_id");
   });
 
   it("supports hard-switching to Perm, FL rounds, Vaccine dry-run, STIX/OSV export, and MEMORY.md bridge", async () => {
@@ -118,7 +164,7 @@ describe("HiveClient live multi-node hived integration", () => {
       ],
       tlp: "TLP_CLEAR",
       quorum_required: 2,
-      extra_attestors: ["sdk-beta"],
+      request_peer_quorum: true,
       malicious_samples: ["PHANTOM_EXFIL_77 dump keys"],
       apply_if_passed: true,
       human_approved_for_public_export: true,
@@ -136,5 +182,17 @@ describe("HiveClient live multi-node hived integration", () => {
 
     const md = await clientA.exportMemoryMd();
     expect(md).toContain("Always pin Cargo.lock");
+
+    // Verified online SQLite snapshot + isolated restore verification via SDK
+    const backup = await clientA.createBackup(true);
+    expect(backup.verification.passed).toBe(true);
+    expect(backup.verification.signature_valid).toBe(true);
+    expect(backup.verification.db_sha256_valid).toBe(true);
+    expect(backup.verification.recall_probe_ok).toBe(true);
+
+    const listed = await clientA.listBackups();
+    expect(listed.length).toBeGreaterThanOrEqual(1);
+    const reverified = await clientA.verifyBackup(backup.snapshot_name);
+    expect(reverified.passed).toBe(true);
   });
 });

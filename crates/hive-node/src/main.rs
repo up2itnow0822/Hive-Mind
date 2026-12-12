@@ -4,8 +4,11 @@ mod embedders;
 mod gossip;
 mod ui;
 
-use clap::Parser;
-use hive_core::{HiveNode, ProvenanceSigner};
+use clap::{Parser, Subcommand};
+use hive_core::{
+    create_verified_backup_from_path, restore_backup, verify_backup, FederationMode,
+    FederationPolicy, HiveNode, ProvenanceSigner,
+};
 use tracing_subscriber::EnvFilter;
 
 use crate::api::{build_router, AppState};
@@ -13,9 +16,64 @@ use crate::consolidator::build_consolidator;
 use crate::embedders::build_embedder;
 use crate::gossip::spawn_gossip_loop;
 
+#[derive(Subcommand, Debug)]
+enum Command {
+    /// Create, verify, or restore cryptographically signed SQLite snapshots
+    Backup {
+        #[command(subcommand)]
+        action: BackupCommand,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum BackupCommand {
+    /// Create an online WAL-safe snapshot with Ed25519 manifest + immediate isolated verification
+    Create {
+        /// Node identifier stored in manifest
+        #[arg(long, default_value = "hive-alpha")]
+        node_id: String,
+        /// Source SQLite database path
+        #[arg(long)]
+        db: String,
+        /// Optional explicit Ed25519 keyfile path
+        #[arg(long)]
+        key_file: Option<String>,
+        /// Output directory where the timestamped snapshot folder is created (e.g. ~/.hive-mind/backups or NAS mount)
+        #[arg(long)]
+        out: String,
+        /// Include the 0600 Ed25519 identity keyfile in the snapshot bundle
+        #[arg(long, default_value_t = false)]
+        include_key: bool,
+    },
+    /// Verify Ed25519 signature, SHA-256 digests, SQLite integrity, counts, and live recall in isolation
+    Verify {
+        /// Path to the snapshot directory containing manifest.json and state.db
+        #[arg(long)]
+        snapshot: String,
+    },
+    /// Verify and atomically restore a snapshot to a target SQLite database path
+    Restore {
+        /// Path to the verified snapshot directory
+        #[arg(long)]
+        snapshot: String,
+        /// Target SQLite database path to restore into
+        #[arg(long)]
+        db: String,
+        /// Optional target Ed25519 keyfile path (defaults to <db>.ed25519.key when bundled)
+        #[arg(long)]
+        key_file: Option<String>,
+        /// Overwrite an existing target database file
+        #[arg(long, default_value_t = false)]
+        force: bool,
+    },
+}
+
 #[derive(Parser, Debug)]
 #[command(name = "hived", version, about = "HIVE MIND sovereign federated agent-memory daemon")]
 struct Args {
+    #[command(subcommand)]
+    command: Option<Command>,
+
     /// Unique sovereign node identifier
     #[arg(long, default_value = "hive-alpha")]
     node_id: String,
@@ -83,19 +141,78 @@ struct Args {
     /// Optional directory allowlist confining `/v1/bridge/import-memory-db` (defaults to ~/.hive-mind)
     #[arg(long)]
     import_dir: Option<String>,
+
+    /// Directory where verified online backups are stored for `/v1/admin/backup*` (defaults to ~/.hive-mind/backups)
+    #[arg(long)]
+    backup_dir: Option<String>,
+
+    /// Explicit federation consent mode: `local-only` (default), `explicit-opt-in`, or `mesh`
+    #[arg(long)]
+    federation_mode: Option<String>,
+
+    /// Forward query tags/kind/session_id to peers when federation is enabled (defaults to false: metadata stripped)
+    #[arg(long, default_value_t = false)]
+    forward_query_metadata: bool,
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args = Args::parse();
+
+    if let Some(Command::Backup { action }) = args.command {
+        match action {
+            BackupCommand::Create {
+                node_id,
+                db,
+                key_file,
+                out,
+                include_key,
+            } => {
+                let rep = create_verified_backup_from_path(
+                    &node_id,
+                    &db,
+                    key_file.as_deref().map(std::path::Path::new),
+                    &out,
+                    include_key,
+                )?;
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+                if !rep.verification.passed {
+                    std::process::exit(2);
+                }
+            }
+            BackupCommand::Verify { snapshot } => {
+                let rep = verify_backup(&snapshot)?;
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+                if !rep.passed {
+                    std::process::exit(2);
+                }
+            }
+            BackupCommand::Restore {
+                snapshot,
+                db,
+                key_file,
+                force,
+            } => {
+                let rep = restore_backup(
+                    &snapshot,
+                    &db,
+                    key_file.as_deref().map(std::path::Path::new),
+                    force,
+                )?;
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            }
+        }
+        return Ok(());
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::from_default_env().add_directive("info".parse()?))
         .init();
 
-    let args = Args::parse();
     let embedder = build_embedder(&args.embedder, &args.openai_base_url, &args.ollama_url);
     let consolidator = build_consolidator(&args.consolidator, &args.ollama_url);
 
-    let node = match (&args.db, &args.key_file) {
+    let mut node = match (&args.db, &args.key_file) {
         (Some(db_path), kf) => {
             HiveNode::open_persistent_full(&args.node_id, db_path, kf.as_deref(), embedder, consolidator)?
         }
@@ -109,6 +226,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             n
         }
     };
+
+    // Apply explicit CLI federation consent policy if specified; otherwise preserve persisted policy or safe local_only default
+    if let Some(raw_mode) = &args.federation_mode {
+        let mode = FederationMode::from_str_strict(raw_mode).ok_or_else(|| {
+            format!(
+                "invalid --federation-mode '{raw_mode}' (expected: local-only, explicit-opt-in, or mesh)"
+            )
+        })?;
+        let mut pol = FederationPolicy::for_mode(mode, "cli-flag");
+        pol.strip_query_metadata = !args.forward_query_metadata;
+        node.set_federation_policy(pol)?;
+    } else if args.forward_query_metadata {
+        let mut pol = node.federation_policy.clone();
+        pol.strip_query_metadata = false;
+        pol.updated_by = "cli-flag".to_string();
+        node.set_federation_policy(pol)?;
+    }
+    let active_fed_mode = node.federation_policy.mode.as_str().to_string();
 
     let pub_key = node.signer.public_key_hex().to_string();
     let self_endpoint = args
@@ -131,7 +266,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .ok()
             .map(|h| std::path::PathBuf::from(h).join(".hive-mind"))
     });
-    let state = AppState::new_with_config(
+    let backup_dir = args.backup_dir.map(std::path::PathBuf::from).or_else(|| {
+        std::env::var("HOME")
+            .ok()
+            .map(|h| std::path::PathBuf::from(h).join(".hive-mind").join("backups"))
+    });
+    let mut state = AppState::new_with_config(
         node,
         self_endpoint.clone(),
         args.require_peer_auth,
@@ -140,6 +280,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         api_token,
         import_dir,
     );
+    state.backup_dir = backup_dir;
 
     // Best-effort initial peer discovery + key pinning if --peers provided
     let peer_list: Vec<String> = args
@@ -198,6 +339,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ed25519_pub = %&pub_key[..16],
         endpoint = %self_endpoint,
         ui = %format!("{self_endpoint}/ui"),
+        federation_mode = %active_fed_mode,
         require_peer_auth = args.require_peer_auth,
         "hived listening"
     );

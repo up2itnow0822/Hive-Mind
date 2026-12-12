@@ -45,7 +45,7 @@ export const MCP_TOOLS = [
   {
     name: "hive_recall",
     description:
-      "Execute a 3-stage privacy-safe federated recall auction across local and peer micro-actor memories.",
+      "Execute a micro-actor recall auction. Strictly local-only by default (include_peers=false); pass include_peers=true only when the operator has enabled explicit federation consent.",
     inputSchema: {
       type: "object",
       properties: {
@@ -54,7 +54,10 @@ export const MCP_TOOLS = [
         tags: { type: "array", items: { type: "string" } },
         sla: { type: "string", enum: ["reflex", "standard", "deep"] },
         top_k: { type: "integer", minimum: 1, maximum: 50 },
-        include_peers: { type: "boolean" },
+        include_peers: {
+          type: "boolean",
+          description: "Defaults to false (local-only). Requires explicit operator federation consent on hived.",
+        },
       },
       required: ["query_text"],
     },
@@ -160,6 +163,17 @@ export const MCP_TOOLS = [
       "Execute Live Mitosis to partition active engrams into two orthogonal specialized child domain clusters.",
     inputSchema: { type: "object", properties: {} },
   },
+  {
+    name: "hive_federation_audit",
+    description:
+      "Inspect the node's explicit federation consent policy and operator-visible outbound egress audit log (every allowed or blocked payload crossing the node boundary).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        limit: { type: "integer", minimum: 1, maximum: 500 },
+      },
+    },
+  },
 ] as const;
 
 export const MCP_RESOURCES = [
@@ -174,6 +188,12 @@ export const MCP_RESOURCES = [
     name: "Curated Persistent Memory (MEMORY.md)",
     description: "Curated Perm and Long engrams rendered in memory-system MEMORY.md format.",
     mimeType: "text/markdown",
+  },
+  {
+    uri: "hive://egress-audit",
+    name: "Outbound Federation Egress Audit Log",
+    description: "Operator-visible record of federation consent settings and every allowed or blocked outbound transmission.",
+    mimeType: "application/json",
   },
 ] as const;
 
@@ -205,7 +225,7 @@ export class HiveMcpServer {
               },
               serverInfo: {
                 name: "hive-mind-mcp",
-                version: "1.0.0",
+                version: "1.1.0",
               },
             },
           };
@@ -255,6 +275,16 @@ export class HiveMcpServer {
               },
             };
           }
+          if (uri === "hive://egress-audit") {
+            const audit = await this.client.getEgressAudit(50);
+            return {
+              jsonrpc: "2.0",
+              id,
+              result: {
+                contents: [{ uri, mimeType: "application/json", text: JSON.stringify(audit, null, 2) }],
+              },
+            };
+          }
           return {
             jsonrpc: "2.0",
             id,
@@ -301,7 +331,7 @@ export class HiveMcpServer {
           tags: Array.isArray(args.tags) ? args.tags.map(String) : [],
           sla: (args.sla as SlaBudget | undefined) ?? "standard",
           topK: Math.min(50, Math.max(1, Math.round(rawTopK))),
-          includePeers: typeof args.include_peers === "boolean" ? args.include_peers : true,
+          includePeers: typeof args.include_peers === "boolean" ? args.include_peers : false,
         });
       }
 
@@ -407,6 +437,11 @@ export class HiveMcpServer {
 
       case "hive_mitosis_split":
         return this.client.mitosisSplit();
+
+      case "hive_federation_audit": {
+        const rawLimit = typeof args.limit === "number" && Number.isFinite(args.limit) ? args.limit : 50;
+        return this.client.getEgressAudit(Math.min(500, Math.max(1, Math.round(rawLimit))));
+      }
 
       default:
         throw new Error(`Unknown MCP tool: ${name}`);

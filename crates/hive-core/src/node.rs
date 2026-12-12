@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use crate::embeddings::{cosine_f32, normalize_l2, Embedder, LocalHashEmbedder, QuantizedVec};
 use crate::engram::{default_federated_policy, EngramActor, QueryContext};
 use crate::federation::{looks_contradictory, select_routing_peers, synthesize_federated_bids};
-use crate::hnsw::HnswIndex;
+use crate::hnsw::{DiscriminativeTokenIndex, HnswIndex};
 use crate::reconfig::{HomeostaticController, IndexStrategy, MitosisProposal, TelemetrySample, TelemetrySummary};
 use crate::security::{
     is_overly_broad_regex, DefensiveAntibody, DifferentialPrivacy, ImmuneRegistry, PrivacySentry,
@@ -23,10 +23,10 @@ use crate::store::{
 use crate::taxii::{build_taxii21_envelope, export_misp_event};
 use crate::tiers::{plan_autophagy, HardSwitchRequest, TierEvolutionPolicy, TierTransition};
 use crate::types::{
-    now_unix_secs, CoarseRoutingManifest, EdgeType, FeedbackEvent, ForageAdmissionItem,
-    ForageAdmissionReport, ForageCandidate, HiveError, HiveEvent, HiveResult, MemoryKind,
-    MemoryTier, PolicyUpdatePacket, PrivacyTier, QueryPacket, RecallBid, RecallCoalition,
-    TlpMarking, TrustZone, FEATURE_DIM,
+    now_unix_secs, CoarseRoutingManifest, EdgeType, EgressAuditEntry, FederationMode,
+    FederationPolicy, FeedbackEvent, ForageAdmissionItem, ForageAdmissionReport, ForageCandidate,
+    HiveError, HiveEvent, HiveResult, MemoryKind, MemoryTier, PolicyUpdatePacket, PrivacyTier,
+    QueryPacket, RecallBid, RecallCoalition, TlpMarking, TrustZone, FEATURE_DIM,
 };
 use crate::vaccine::{
     apply_verified_vaccine, dry_run_verify_vaccine, export_osv_advisory, export_stix21_bundle,
@@ -154,6 +154,8 @@ pub struct NodeStatus {
     pub shunned_peers: Vec<String>,
     pub peer_reputation: HashMap<String, f32>,
     pub pending_fl_samples: u64,
+    pub federation_policy: FederationPolicy,
+    pub egress_event_count: usize,
 }
 
 /// Sovereign Hive Node owning local micro-actor engrams, adaptive runtime controller,
@@ -163,9 +165,13 @@ pub struct HiveNode {
     embedder: Arc<dyn Embedder>,
     consolidator: Arc<dyn SleepConsolidator>,
     store: Option<HiveStore>,
+    pub db_path: Option<PathBuf>,
+    pub key_path: Option<PathBuf>,
     pub engrams: HashMap<String, EngramActor>,
     /// Incremental HNSW small-world ANN index for sub-millisecond O(log N) recall.
     hnsw: HnswIndex,
+    /// Bounded O(1) rare-token inverted index pairing with HNSW for hybrid semantic + exact wakeup.
+    token_index: DiscriminativeTokenIndex,
 
     pub tier_policy: TierEvolutionPolicy,
     pub stigmergy: StigmergyField,
@@ -186,12 +192,15 @@ pub struct HiveNode {
     pub restored_peer_endpoints: HashMap<String, String>,
     pub vaccines: HashMap<String, VaccinePackage>,
     pub revocations: HashMap<String, VaccineRevocation>,
+    pub federation_policy: FederationPolicy,
+    pub egress_audit: Vec<EgressAuditEntry>,
     pub events: Vec<HiveEvent>,
     mutation_epoch: u64,
     cached_manifest: Option<(u64, Option<String>, CoarseRoutingManifest)>,
 }
 
 const MAX_BUFFERED_EVENTS: usize = 512;
+const MAX_INMEM_EGRESS_AUDIT: usize = 512;
 
 impl HiveNode {
     pub fn new_in_memory(node_id: impl Into<String>) -> Self {
@@ -217,8 +226,11 @@ impl HiveNode {
             embedder,
             consolidator,
             store: None,
+            db_path: None,
+            key_path: None,
             engrams: HashMap::new(),
             hnsw: HnswIndex::default(),
+            token_index: DiscriminativeTokenIndex::default(),
             tier_policy: TierEvolutionPolicy::default(),
             stigmergy: StigmergyField::default(),
             controller: HomeostaticController::default(),
@@ -236,10 +248,74 @@ impl HiveNode {
             restored_peer_endpoints: HashMap::new(),
             vaccines: HashMap::new(),
             revocations: HashMap::new(),
+            federation_policy: FederationPolicy::local_only(),
+            egress_audit: Vec::new(),
             events: Vec::new(),
             mutation_epoch: 0,
             cached_manifest: None,
         }
+    }
+
+    pub(crate) fn store_ref(&self) -> Option<&HiveStore> {
+        self.store.as_ref()
+    }
+
+    pub fn set_federation_policy(&mut self, mut policy: FederationPolicy) -> HiveResult<FederationPolicy> {
+        policy.updated_at = now_unix_secs();
+        // Keep boolean gates coherent with LocalOnly hard stop
+        if policy.mode == FederationMode::LocalOnly {
+            policy.allow_peer_recall = false;
+            policy.allow_fl_updates = false;
+            policy.allow_gossip = false;
+        }
+        if let Some(store) = &self.store {
+            store.save_federation_policy(&policy)?;
+        }
+        self.push_event(HiveEvent::FederationConsentChanged {
+            mode: policy.mode,
+            allow_peer_recall: policy.allow_peer_recall,
+            allow_fl_updates: policy.allow_fl_updates,
+            allow_gossip: policy.allow_gossip,
+            strip_query_metadata: policy.strip_query_metadata,
+        });
+        self.federation_policy = policy.clone();
+        Ok(policy)
+    }
+
+    pub fn record_egress(&mut self, mut entry: EgressAuditEntry) {
+        if entry.id.is_empty() {
+            entry.id = uuid::Uuid::new_v4().to_string();
+        }
+        if entry.timestamp == 0 {
+            entry.timestamp = now_unix_secs();
+        }
+        // Guarantee payload preview never retains raw secrets/PII
+        let (scrubbed_preview, _) = self.sentry.scrub(&entry.payload_preview);
+        entry.payload_preview = scrubbed_preview.chars().take(160).collect();
+
+        if let Some(store) = &self.store {
+            let _ = store.append_egress_audit(&entry);
+        }
+        self.push_event(HiveEvent::EgressRecorded {
+            kind: entry.kind.clone(),
+            target_peer: entry.target_peer.clone(),
+            bytes_sent: entry.bytes_sent,
+            allowed: entry.allowed,
+        });
+        self.egress_audit.insert(0, entry);
+        if self.egress_audit.len() > MAX_INMEM_EGRESS_AUDIT {
+            self.egress_audit.truncate(MAX_INMEM_EGRESS_AUDIT);
+        }
+    }
+
+    pub fn recent_egress_audit(&self, limit: usize) -> Vec<EgressAuditEntry> {
+        let cap = limit.clamp(1, 1000);
+        if let Some(store) = &self.store {
+            if let Ok(rows) = store.load_recent_egress_audit(cap) {
+                return rows;
+            }
+        }
+        self.egress_audit.iter().take(cap).cloned().collect()
     }
 
     fn push_event(&mut self, ev: HiveEvent) {
@@ -287,21 +363,22 @@ impl HiveNode {
         consolidator: Arc<dyn SleepConsolidator>,
     ) -> HiveResult<Self> {
         let id = node_id.into();
-        let signer = match key_path {
-            Some(kp) => ProvenanceSigner::load_or_generate(id.clone(), kp)?,
-            None => {
-                // Default sibling `.key` file beside the SQLite database for automatic key persistence
-                let derived_kp = db_path.as_ref().with_extension("ed25519.key");
-                ProvenanceSigner::load_or_generate(id.clone(), derived_kp)?
-            }
+        let db_path_buf = db_path.as_ref().to_path_buf();
+        let resolved_key_path = match key_path {
+            Some(kp) => kp.as_ref().to_path_buf(),
+            None => db_path_buf.with_extension("ed25519.key"),
         };
+        let signer = ProvenanceSigner::load_or_generate(id.clone(), &resolved_key_path)?;
         let mut node = Self::from_parts(id, embedder, consolidator, signer);
-        let store = HiveStore::open(db_path)?;
+        node.db_path = Some(db_path_buf.clone());
+        node.key_path = Some(resolved_key_path);
+        let store = HiveStore::open(&db_path_buf)?;
 
         for actor in store.load_all_engrams()? {
             if actor.is_active && !actor.quarantined {
                 node.hnsw.insert(actor.id.clone(), actor.quantized.clone());
             }
+            node.token_index.insert(&actor.id, &actor.content, &actor.tags);
             node.engrams.insert(actor.id.clone(), actor);
         }
         if let Some((round, theta)) = store.load_fl_state()? {
@@ -349,6 +426,12 @@ impl HiveNode {
         }
         if let Some(stig) = store.load_stigmergy()? {
             node.stigmergy = stig;
+        }
+        if let Some(pol) = store.load_federation_policy()? {
+            node.federation_policy = pol;
+        }
+        if let Ok(audit) = store.load_recent_egress_audit(MAX_INMEM_EGRESS_AUDIT) {
+            node.egress_audit = audit;
         }
         node.store = Some(store);
         Ok(node)
@@ -440,6 +523,7 @@ impl HiveNode {
         if actor.is_active && !actor.quarantined {
             self.hnsw.insert(actor.id.clone(), actor.quantized.clone());
         }
+        self.token_index.insert(&actor.id, &actor.content, &actor.tags);
         self.engrams.insert(actor.id.clone(), actor.clone());
         self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
         Ok(actor)
@@ -471,6 +555,7 @@ impl HiveNode {
         if actor.is_active && !actor.quarantined {
             self.hnsw.insert(id.clone(), actor.quantized.clone());
         }
+        self.token_index.insert(&id, &actor.content, &actor.tags);
         self.engrams.insert(id.clone(), actor);
         self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
         id
@@ -516,8 +601,10 @@ impl HiveNode {
         let query_qvec = QuantizedVec::from_f32(&query_vec);
         let use_quantized = profile.index_strategy != IndexStrategy::ExactF32;
 
-        // Stage 1: Adaptive candidate pre-filter
+        // Stage 1: Adaptive hybrid candidate pre-filter (HNSW/Quantized/Exact + rare-token wakeup)
         let initial_candidates = self.prefilter_candidates(
+            &query.query_text,
+            &query.tags,
             &query_vec,
             &query_qvec,
             profile.index_strategy,
@@ -570,7 +657,8 @@ impl HiveNode {
                         use_quantized,
                     );
                     let bid = actor.compute_bid(&feats, &self.theta_fed);
-                    if bid >= profile.wake_threshold {
+                    let source_relevant = feats[0] >= 0.18 || feats[1] >= 0.15 || inc_act >= 0.20;
+                    if bid >= profile.wake_threshold && source_relevant {
                         let msgs = actor.spread_activation(
                             bid,
                             0.85,
@@ -588,7 +676,9 @@ impl HiveNode {
                                     hop_map.insert(msg.target_id.clone(), hop + 1);
                                     next_frontier.push(msg.target_id.clone());
                                 }
-                                activation_map.insert(msg.target_id, (prev + msg.energy).min(2.0));
+                                // Sub-linear fan-in damping (ACT-R fan effect) prevents hub-node explosion
+                                let combined = (prev.max(msg.energy) + 0.15 * prev.min(msg.energy)).min(1.25);
+                                activation_map.insert(msg.target_id, combined);
                             }
                         }
                     }
@@ -724,11 +814,15 @@ impl HiveNode {
             peers_queried: 0,
             latency_ms,
             index_strategy: profile.index_strategy.as_str().to_string(),
+            federation_blocked_reason: None,
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn prefilter_candidates(
         &self,
+        query_text: &str,
+        query_tags: &[String],
         query_vec: &[f32],
         query_qvec: &QuantizedVec,
         strategy: IndexStrategy,
@@ -752,11 +846,34 @@ impl HiveNode {
                         })
                         .unwrap_or(false)
                 });
-                let mut seen = HashSet::with_capacity(hits.len());
+                let mut seen = HashSet::with_capacity(hits.len() + k_wake);
                 for (sim, id) in hits {
                     let q = self.engrams.get(&id).map(|e| e.q_value).unwrap_or(0.0);
                     seen.insert(id.clone());
                     scored.push((sim + 0.12 * q, id));
+                }
+                // Hybrid O(1) rare-token wakeup guarantees exact identifier/ticket/sigil recall at 100k–1M+ scale
+                let lex_hits =
+                    self.token_index
+                        .search(query_text, query_tags, (k_wake / 2).max(8), |id| {
+                            engrams_ref
+                                .get(id)
+                                .map(|e| {
+                                    e.is_active
+                                        && !e.quarantined
+                                        && (!external || e.privacy_tier != PrivacyTier::LocalOnly)
+                                })
+                                .unwrap_or(false)
+                        });
+                for (idf, id) in lex_hits {
+                    if seen.insert(id.clone()) {
+                        let sim = self
+                            .engrams
+                            .get(&id)
+                            .map(|e| e.quantized.dot(query_qvec) + 0.12 * e.q_value)
+                            .unwrap_or(0.0);
+                        scored.push((sim + 0.35 * idf, id));
+                    }
                 }
                 // Backfill if strict post-filtering (e.g. sparse shareable cells on external query) underfilled k_wake
                 if external && scored.len() < k_wake {
@@ -774,6 +891,7 @@ impl HiveNode {
                 }
             }
             IndexStrategy::QuantizedInt8 | IndexStrategy::ClusteredPartition => {
+                let mut seen = HashSet::new();
                 for e in self.engrams.values() {
                     if !e.is_active || e.quarantined {
                         continue;
@@ -784,8 +902,37 @@ impl HiveNode {
                     let s = e.quantized.dot(query_qvec) + 0.12 * e.q_value;
                     scored.push((s, e.id.clone()));
                 }
+                scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+                let mut out: Vec<String> = scored
+                    .into_iter()
+                    .take(k_wake)
+                    .map(|(_, id)| {
+                        seen.insert(id.clone());
+                        id
+                    })
+                    .collect();
+                let engrams_ref = &self.engrams;
+                for (_, id) in
+                    self.token_index
+                        .search(query_text, query_tags, (k_wake / 3).max(6), |id| {
+                            engrams_ref
+                                .get(id)
+                                .map(|e| {
+                                    e.is_active
+                                        && !e.quarantined
+                                        && (!external || e.privacy_tier != PrivacyTier::LocalOnly)
+                                })
+                                .unwrap_or(false)
+                        })
+                {
+                    if seen.insert(id.clone()) {
+                        out.push(id);
+                    }
+                }
+                return out;
             }
             IndexStrategy::ExactF32 => {
+                let mut seen = HashSet::new();
                 for e in self.engrams.values() {
                     if !e.is_active || e.quarantined {
                         continue;
@@ -796,6 +943,34 @@ impl HiveNode {
                     let s = cosine_f32(&e.embedding, query_vec) + 0.12 * e.q_value;
                     scored.push((s, e.id.clone()));
                 }
+                scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+                let mut out: Vec<String> = scored
+                    .into_iter()
+                    .take(k_wake)
+                    .map(|(_, id)| {
+                        seen.insert(id.clone());
+                        id
+                    })
+                    .collect();
+                let engrams_ref = &self.engrams;
+                for (_, id) in
+                    self.token_index
+                        .search(query_text, query_tags, (k_wake / 3).max(6), |id| {
+                            engrams_ref
+                                .get(id)
+                                .map(|e| {
+                                    e.is_active
+                                        && !e.quarantined
+                                        && (!external || e.privacy_tier != PrivacyTier::LocalOnly)
+                                })
+                                .unwrap_or(false)
+                        })
+                {
+                    if seen.insert(id.clone()) {
+                        out.push(id);
+                    }
+                }
+                return out;
             }
         }
 
@@ -804,14 +979,38 @@ impl HiveNode {
     }
 
     /// 3-Stage In-Process Federated Recall across sovereign peer nodes (also mirrors HTTP flow).
+    /// Enforces explicit operator `federation_policy`, optional metadata stripping, and egress auditing.
     pub fn federated_recall_in_process(
         &mut self,
         query: &QueryPacket,
         peers: &mut [&mut HiveNode],
     ) -> RecallCoalition {
         let start = Instant::now();
-        let local_res = self.local_auction(query);
+        let mut local_res = self.local_auction(query);
         if !query.include_peers || peers.is_empty() {
+            return local_res;
+        }
+
+        if !self.federation_policy.allow_peer_recall {
+            let reason = format!(
+                "Outbound peer recall blocked: federation mode is '{}' (allow_peer_recall=false). Enable explicit opt-in consent first.",
+                self.federation_policy.mode.as_str()
+            );
+            self.record_egress(EgressAuditEntry {
+                id: uuid::Uuid::new_v4().to_string(),
+                timestamp: now_unix_secs(),
+                direction: "outbound".into(),
+                kind: "peer_recall".into(),
+                target_peer: "all_peers".into(),
+                endpoint: "in-process://federation/auction".into(),
+                bytes_sent: 0,
+                fields_sent: Vec::new(),
+                payload_preview: query.query_text.clone(),
+                metadata_stripped: self.federation_policy.strip_query_metadata,
+                allowed: false,
+                reason: Some(reason.clone()),
+            });
+            local_res.federation_blocked_reason = Some(reason);
             return local_res;
         }
 
@@ -829,17 +1028,33 @@ impl HiveNode {
             self.controller.profile.peer_fanout,
         );
 
+        let strip_meta = self.federation_policy.strip_query_metadata;
         let remote_query = QueryPacket {
             query_id: query.query_id.clone(),
-            query_text: sanitized_q,
-            desired_kind: query.desired_kind,
-            tags: query.tags.clone(),
-            session_id: query.session_id.clone(),
+            query_text: sanitized_q.clone(),
+            desired_kind: if strip_meta { None } else { query.desired_kind },
+            tags: if strip_meta { Vec::new() } else { query.tags.clone() },
+            session_id: if strip_meta {
+                "redacted-session".to_string()
+            } else {
+                query.session_id.clone()
+            },
             caller_zone: TrustZone::TrustedPeer(self.node_id.clone()),
             sla: query.sla,
             top_k: query.top_k,
             include_peers: false,
         };
+        let outbound_bytes = serde_json::to_vec(&remote_query).map(|v| v.len()).unwrap_or(0);
+        let mut fields_sent = vec!["scrubbed_query_text".to_string(), "sla".to_string(), "top_k".to_string()];
+        if !strip_meta {
+            if remote_query.desired_kind.is_some() {
+                fields_sent.push("desired_kind".to_string());
+            }
+            if !remote_query.tags.is_empty() {
+                fields_sent.push("tags".to_string());
+            }
+            fields_sent.push("session_id".to_string());
+        }
 
         let mut remote_bids = Vec::new();
         let mut queried = 0usize;
@@ -852,6 +1067,20 @@ impl HiveNode {
             }
             queried += 1;
             let expected_peer_id = peer.node_id.clone();
+            self.record_egress(EgressAuditEntry {
+                id: uuid::Uuid::new_v4().to_string(),
+                timestamp: now_unix_secs(),
+                direction: "outbound".into(),
+                kind: "peer_recall".into(),
+                target_peer: expected_peer_id.clone(),
+                endpoint: format!("in-process://{expected_peer_id}/v1/federation/auction"),
+                bytes_sent: outbound_bytes,
+                fields_sent: fields_sent.clone(),
+                payload_preview: sanitized_q.clone(),
+                metadata_stripped: strip_meta,
+                allowed: true,
+                reason: None,
+            });
             let res = peer.local_auction(&remote_query);
             for mut bid in res.winners {
                 // Enforce origin_node matches queried peer to prevent cross-peer framing
@@ -886,6 +1115,7 @@ impl HiveNode {
             peers_queried: queried,
             latency_ms: start.elapsed().as_secs_f64() * 1000.0,
             index_strategy: local_res.index_strategy,
+            federation_blocked_reason: None,
         }
     }
 
@@ -2092,6 +2322,8 @@ impl HiveNode {
             shunned_peers: self.immune.shunned_peers.iter().cloned().collect(),
             peer_reputation: self.peer_reputation.clone(),
             pending_fl_samples: self.accumulated_samples,
+            federation_policy: self.federation_policy.clone(),
+            egress_event_count: self.egress_audit.len(),
         }
     }
 }
@@ -2146,10 +2378,26 @@ mod tests {
         let manifest_b = node_b.publish_routing_manifest(None, 0.05, 42);
         node_a.register_peer_manifest(manifest_b).unwrap();
 
+        // 1. Default local_only mode must block outbound peer recall even when include_peers=true
         let mut q = QueryPacket::local("postgres deadlock retry backoff", "sess-1");
+        assert!(!q.include_peers, "QueryPacket::local must default to local-only");
         q.tags = vec!["postgres".into(), "retry".into()];
+        q.include_peers = true;
+        let blocked = node_a.federated_recall_in_process(&q, &mut [&mut node_b]);
+        assert_eq!(blocked.peers_queried, 0);
+        assert!(blocked.federation_blocked_reason.is_some());
+        assert_eq!(node_a.recent_egress_audit(10).len(), 1);
+        assert!(!node_a.recent_egress_audit(10)[0].allowed);
+        assert_eq!(node_a.recent_egress_audit(10)[0].bytes_sent, 0);
+
+        // 2. Grant explicit opt-in consent and verify scrubbed recall + egress audit log
+        node_a
+            .set_federation_policy(FederationPolicy::explicit_opt_in())
+            .unwrap();
         let res = node_a.federated_recall_in_process(&q, &mut [&mut node_b]);
 
+        assert_eq!(res.peers_queried, 1);
+        assert!(res.federation_blocked_reason.is_none());
         assert_eq!(res.winners.len(), 1);
         let content = &res.winners[0].content;
         assert!(content.contains("exponential backoff"));
@@ -2157,6 +2405,14 @@ mod tests {
         assert!(!content.contains("alice@corp.io"));
         assert!(content.contains("[REDACTED_EMAIL]"));
         assert!(res.winners[0].untrusted_envelope);
+
+        let audit = node_a.recent_egress_audit(10);
+        assert_eq!(audit.len(), 2);
+        assert!(audit[0].allowed);
+        assert!(audit[0].metadata_stripped);
+        assert!(audit[0].bytes_sent > 0);
+        assert!(!audit[0].fields_sent.contains(&"tags".to_string()));
+        assert!(!audit[0].fields_sent.contains(&"session_id".to_string()));
     }
 
     #[test]

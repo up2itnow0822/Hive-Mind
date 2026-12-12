@@ -127,7 +127,7 @@ export class LiveHttpFetcher implements WebFetcher {
 
   constructor(opts?: { maxBytes?: number; userAgent?: string; allowPrivateNet?: boolean }) {
     this.maxBytes = opts?.maxBytes ?? 250_000;
-    this.userAgent = opts?.userAgent ?? "HiveMindForager/1.0 (+defensive-research-bot)";
+    this.userAgent = opts?.userAgent ?? "HiveMindForager/1.1 (+defensive-research-bot)";
     this.allowPrivateNet = opts?.allowPrivateNet ?? false;
   }
 

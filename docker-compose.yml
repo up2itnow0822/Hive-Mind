@@ -10,6 +10,7 @@ services:
       - --db=/data/alpha.db
       - --peers=http://hive-beta:7701,http://hive-gamma:7701
       - --gossip-interval-secs=5
+      - --federation-mode=mesh
       - --require-peer-auth
     ports:
       - "127.0.0.1:7711:7701"
@@ -29,6 +30,7 @@ services:
       - --db=/data/beta.db
       - --peers=http://hive-alpha:7701,http://hive-gamma:7701
       - --gossip-interval-secs=5
+      - --federation-mode=mesh
       - --require-peer-auth
     ports:
       - "127.0.0.1:7712:7701"
@@ -48,6 +50,7 @@ services:
       - --db=/data/gamma.db
       - --peers=http://hive-alpha:7701,http://hive-beta:7701
       - --gossip-interval-secs=5
+      - --federation-mode=mesh
       - --require-peer-auth
     ports:
       - "127.0.0.1:7713:7701"

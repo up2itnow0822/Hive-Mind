@@ -2,9 +2,9 @@ use axum::http::{header, HeaderMap, HeaderValue};
 use axum::response::{Html, IntoResponse};
 
 /// Embedded zero-build Live Hive Visualizer UI served directly from `hived` at `GET /ui`.
-/// Includes strict CSP & anti-framing headers, an interactive HTML5 Canvas force-directed Swarm Graph,
-/// live Recall Auction console, 1-click Perm/Quarantine Hard-Switch controls, Homeostatic telemetry,
-/// and a debounced live `/v1/events` WS feed.
+/// Includes strict CSP & anti-framing headers, Federation Consent controls, Outbound Egress Audit
+/// Log, 60-second Interactive First-Run Tour, 1-click Verified Backup, HTML5 Canvas Swarm Graph,
+/// live local-first Recall Auction console, 1-click Perm/Quarantine controls, and `/v1/events` WS feed.
 pub async fn visualizer_html() -> impl IntoResponse {
     let mut headers = HeaderMap::new();
     headers.insert(
@@ -29,7 +29,7 @@ const HIVE_UI_HTML: &str = r#"<!doctype html>
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>HIVE MIND — Live Sovereign Swarm Visualizer</title>
+  <title>HIVE MIND — Sovereign Agent Memory Control Plane</title>
   <style>
     :root {
       --bg: #080c14;
@@ -54,19 +54,29 @@ const HIVE_UI_HTML: &str = r#"<!doctype html>
       display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
       gap: 12px; padding-bottom: 14px; border-bottom: 1px solid var(--border); margin-bottom: 16px;
     }
-    h1 { margin: 0; font-size: 1.35rem; letter-spacing: 0.06em; display: flex; align-items: center; gap: 10px; }
+    h1 { margin: 0; font-size: 1.35rem; letter-spacing: 0.06em; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
     .pill {
       font-size: 0.72rem; padding: 3px 8px; border-radius: 999px; border: 1px solid var(--border);
       background: #162035; color: var(--muted); font-family: ui-monospace, monospace;
     }
     .pill.live { border-color: var(--green); color: var(--green); }
-    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 10px; margin-bottom: 16px; }
+    .pill.warn { border-color: var(--accent); color: var(--accent); }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin-bottom: 16px; }
     .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 14px; }
+    .tour-banner {
+      background: linear-gradient(135deg, rgba(245,158,11,0.12), rgba(20,184,166,0.10));
+      border: 1px solid rgba(245,158,11,0.45); border-radius: 12px; padding: 14px 16px;
+      margin-bottom: 16px; display: none;
+    }
+    .tour-banner.open { display: block; }
+    .tour-steps { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 8px; margin-top: 10px; }
+    .tour-step { padding: 8px 10px; border-radius: 8px; background: rgba(8,12,20,0.65); border: 1px solid var(--border); font-size: 0.76rem; }
+    .tour-step.done { border-color: var(--green); }
     .stat-label { font-size: 0.7rem; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); }
-    .stat-val { font-size: 1.35rem; font-weight: 700; margin-top: 4px; font-family: ui-monospace, monospace; }
+    .stat-val { font-size: 1.3rem; font-weight: 700; margin-top: 4px; font-family: ui-monospace, monospace; }
     .two-col { display: grid; grid-template-columns: 1.45fr 1fr; gap: 16px; }
     @media (max-width: 960px) { .two-col { grid-template-columns: 1fr; } }
-    h2 { margin: 0 0 10px 0; font-size: 0.92rem; letter-spacing: 0.04em; color: #cbd5e1; display: flex; justify-content: space-between; align-items: center; }
+    h2 { margin: 0 0 10px 0; font-size: 0.92rem; letter-spacing: 0.04em; color: #cbd5e1; display: flex; justify-content: space-between; align-items: center; gap: 8px; }
     .tiers { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
     .tier-badge {
       padding: 3px 9px; border-radius: 8px; font-size: 0.72rem; font-weight: 600;
@@ -78,52 +88,81 @@ const HIVE_UI_HTML: &str = r#"<!doctype html>
     .tier-short { background: rgba(20,184,166,0.16); color: #2dd4bf; border-color: rgba(20,184,166,0.4); }
     .tier-temp { background: rgba(148,163,184,0.14); color: #94a3b8; }
     .tier-archived { background: rgba(239,68,68,0.12); color: #f87171; }
-    .row { display: flex; gap: 8px; margin-bottom: 10px; }
+    .row { display: flex; gap: 8px; margin-bottom: 10px; align-items: center; flex-wrap: wrap; }
     input, select, button {
       background: #0c1220; color: var(--text); border: 1px solid var(--border);
       border-radius: 8px; padding: 8px 10px; font-size: 0.84rem;
     }
-    input { flex: 1; }
+    input[type="text"], input:not([type]) { flex: 1; min-width: 180px; }
+    input[type="checkbox"] { width: auto; accent-color: var(--accent); }
     button {
       background: linear-gradient(135deg, #d97706, #f59e0b); color: #0b0f17;
       font-weight: 700; border: none; cursor: pointer;
     }
-    button.sec { background: #1e293b; color: var(--text); border: 1px solid var(--border); font-weight: 500; padding: 4px 8px; font-size: 0.72rem; }
+    button.sec { background: #1e293b; color: var(--text); border: 1px solid var(--border); font-weight: 500; padding: 5px 9px; font-size: 0.74rem; }
     button.danger { background: rgba(239,68,68,0.16); color: #fca5a5; border: 1px solid rgba(239,68,68,0.4); }
+    label.check { font-size: 0.76rem; color: var(--muted); display: inline-flex; align-items: center; gap: 5px; cursor: pointer; }
     canvas#swarmGraph {
-      width: 100%; height: 290px; background: radial-gradient(circle at center, #0e182e, #070b13);
+      width: 100%; height: 280px; background: radial-gradient(circle at center, #0e182e, #070b13);
       border: 1px solid var(--border); border-radius: 10px; display: block; cursor: pointer;
     }
     table { width: 100%; border-collapse: collapse; font-size: 0.78rem; }
     th, td { text-align: left; padding: 6px 5px; border-bottom: 1px solid #1a2436; vertical-align: top; }
     th { color: var(--muted); font-size: 0.68rem; text-transform: uppercase; position: sticky; top: 0; background: var(--card); z-index: 1; }
     .feed {
-      max-height: 290px; overflow-y: auto; font-family: ui-monospace, monospace;
-      font-size: 0.74rem; display: flex; flex-direction: column; gap: 6px;
+      max-height: 220px; overflow-y: auto; font-family: ui-monospace, monospace;
+      font-size: 0.73rem; display: flex; flex-direction: column; gap: 6px;
     }
     .event-item { padding: 7px 9px; border-radius: 8px; background: #0d1424; border-left: 3px solid var(--teal); }
     .event-item.threat { border-left-color: var(--red); }
     .event-item.reconfig { border-left-color: var(--accent); }
+    .event-item.ok { border-left-color: var(--green); }
     .qbar { width: 48px; height: 6px; background: #1e293b; border-radius: 99px; overflow: hidden; display: inline-block; vertical-align: middle; margin-right: 4px; }
     .qfill { display: block; height: 100%; background: var(--teal); }
   </style>
 </head>
 <body>
   <header>
-    <h1>HIVE MIND <span id="nodeId" class="pill">connecting...</span> <span id="pubKey" class="pill">ed25519: ...</span></h1>
-    <div style="display:flex;gap:8px;align-items:center;">
+    <h1>
+      HIVE MIND
+      <span id="nodeId" class="pill">connecting...</span>
+      <span id="pubKey" class="pill">ed25519: ...</span>
+      <span id="consentBadge" class="pill live">consent: local_only</span>
+    </h1>
+    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
       <span id="wsState" class="pill">WS: connecting</span>
-      <button class="sec" onclick="triggerSleep()">Run Nurse-Bee Sleep</button>
-      <button class="sec" onclick="refreshAll()">Refresh</button>
+      <button class="sec" id="btnTour">60s Interactive Tour</button>
+      <button class="sec" id="btnBackup">Verified Backup</button>
+      <button class="sec" id="btnSleep">Run Nurse-Bee Sleep</button>
+      <button class="sec" id="btnRefresh">Refresh</button>
     </div>
   </header>
+
+  <section id="tourBanner" class="tour-banner">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+      <div>
+        <strong>🐝 First-Run Interactive Demonstration</strong>
+        <span style="color:var(--muted);font-size:0.8rem;margin-left:8px;">See cross-agent recall, learning from feedback, explicit privacy boundaries, and verified backup live on this node.</span>
+      </div>
+      <div style="display:flex;gap:8px;">
+        <button id="btnRunTour">Run Live 4-Step Walkthrough</button>
+        <button class="sec" id="btnCloseTour">Dismiss</button>
+      </div>
+    </div>
+    <div id="tourLog" class="tour-steps">
+      <div class="tour-step" id="tourStep1"><strong>1. Store Decision</strong><br/><span style="color:var(--muted)">Ingest a local-only engineering fix + misleading note.</span></div>
+      <div class="tour-step" id="tourStep2"><strong>2. Cross-Agent Recall</strong><br/><span style="color:var(--muted)">Query from a new assistant session in &lt;2ms (0 bytes outbound).</span></div>
+      <div class="tour-step" id="tourStep3"><strong>3. Learn From Feedback</strong><br/><span style="color:var(--muted)">Reward the fix (+1.0) &amp; demote the bad note (-1.0).</span></div>
+      <div class="tour-step" id="tourStep4"><strong>4. Verified Backup</strong><br/><span style="color:var(--muted)">Create &amp; verify signed online SQLite snapshot (or verify local state).</span></div>
+    </div>
+  </section>
 
   <section class="grid">
     <div class="card"><div class="stat-label">Active Engrams</div><div id="statActive" class="stat-val">-</div></div>
     <div class="card"><div class="stat-label">Index Strategy</div><div id="statIndex" class="stat-val" style="font-size:1rem;">-</div></div>
     <div class="card"><div class="stat-label">p95 Latency</div><div id="statP95" class="stat-val">-</div></div>
     <div class="card"><div class="stat-label">Wake Budget (K)</div><div id="statK" class="stat-val">-</div></div>
-    <div class="card"><div class="stat-label">FL Round</div><div id="statFl" class="stat-val">-</div></div>
+    <div class="card"><div class="stat-label">Outbound Egress</div><div id="statEgress" class="stat-val">0 B</div></div>
     <div class="card"><div class="stat-label">Immune Antibodies</div><div id="statAb" class="stat-val">-</div></div>
   </section>
 
@@ -131,24 +170,27 @@ const HIVE_UI_HTML: &str = r#"<!doctype html>
     <div style="display:flex;flex-direction:column;gap:16px;">
       <div class="card">
         <h2>Live Force-Directed Swarm Graph <span id="graphMeta" class="pill">0 nodes · 0 edges</span></h2>
-        <canvas id="swarmGraph" width="760" height="290"></canvas>
+        <canvas id="swarmGraph" width="760" height="280"></canvas>
         <div id="selectedNode" style="margin-top:8px;font-size:0.78rem;color:var(--muted);">Click any engram node to inspect or hard-switch its tier.</div>
       </div>
 
       <div class="card">
         <h2>Micro-Actor Recall Auction Console</h2>
         <div class="row">
-          <input id="recallInput" placeholder="Query the hive (e.g. federated agent memory backoff)..." />
+          <input id="recallInput" type="text" placeholder="Query the hive (local-only by default)..." />
           <select id="slaSelect">
             <option value="reflex">Reflex (10ms)</option>
             <option value="standard" selected>Standard (50ms)</option>
             <option value="deep">Deep (250ms)</option>
           </select>
-          <button onclick="runRecall()">Recall</button>
+          <label class="check" title="Requires explicit federation consent on this node">
+            <input id="includePeersCheck" type="checkbox" /> Include Peers
+          </label>
+          <button id="btnRecall">Recall</button>
         </div>
         <div id="recallResults" style="margin-bottom:12px;font-size:0.79rem;color:var(--muted);"></div>
 
-        <h2>Memory Tier Distribution & Active Engrams</h2>
+        <h2>Memory Tier Distribution &amp; Active Engrams</h2>
         <div id="tierBadges" class="tiers"></div>
         <div style="max-height:280px;overflow-y:auto;">
           <table>
@@ -161,9 +203,25 @@ const HIVE_UI_HTML: &str = r#"<!doctype html>
 
     <div style="display:flex;flex-direction:column;gap:16px;">
       <div class="card">
+        <h2>Federation Consent &amp; Outbound Egress Audit <span id="egressMeta" class="pill live">0 B sent</span></h2>
+        <div class="row" style="margin-bottom:8px;">
+          <select id="consentModeSelect" style="flex:1;">
+            <option value="local_only">local_only (0 outbound bytes)</option>
+            <option value="explicit_opt_in">explicit_opt_in (opt-in peer recall only)</option>
+            <option value="mesh_enabled">mesh_enabled (opt-in recall + FL + gossip)</option>
+          </select>
+          <button class="sec" id="btnSaveConsent">Apply Consent</button>
+        </div>
+        <div id="backupStatus" style="font-size:0.74rem;color:var(--muted);margin-bottom:8px;"></div>
+        <div id="egressFeed" class="feed" style="max-height:150px;">
+          <div class="event-item ok">Zero outbound network payloads recorded.</div>
+        </div>
+      </div>
+
+      <div class="card">
         <h2>Quick Ingest (Create Micro-Actor)</h2>
         <div class="row">
-          <input id="ingestInput" placeholder="Store a new memory..." />
+          <input id="ingestInput" type="text" placeholder="Store a new local-only memory..." />
           <select id="ingestTier">
             <option value="short" selected>Short</option>
             <option value="temp">Temp</option>
@@ -171,7 +229,7 @@ const HIVE_UI_HTML: &str = r#"<!doctype html>
             <option value="long">Long</option>
             <option value="perm">Perm</option>
           </select>
-          <button onclick="quickIngest()">Store</button>
+          <button id="btnIngest">Store</button>
         </div>
       </div>
 
@@ -184,7 +242,7 @@ const HIVE_UI_HTML: &str = r#"<!doctype html>
 
       <div class="card">
         <h2>Digital Immune Antibodies</h2>
-        <div id="antibodyFeed" class="feed" style="max-height:200px;">
+        <div id="antibodyFeed" class="feed" style="max-height:170px;">
           <div class="event-item">No defensive antibodies recorded yet.</div>
         </div>
       </div>
@@ -225,11 +283,12 @@ async function apiFetch(url, opts = {}) {
 }
 
 async function refreshAll() {
-  const [st, engs, abs, gr] = await Promise.all([
+  const [st, engs, abs, gr, eg] = await Promise.all([
     apiFetch('/v1/status').then(r => r.json()),
     apiFetch('/v1/engrams?limit=100').then(r => r.json()),
     apiFetch('/v1/immune/antibodies').then(r => r.json()),
     apiFetch('/v1/graph').then(r => r.json()),
+    apiFetch('/v1/audit/egress?limit=25').then(r => r.json()),
   ]);
   document.getElementById('nodeId').textContent = st.node_id;
   document.getElementById('pubKey').textContent = 'ed25519:' + (st.public_key_hex || '').slice(0, 12);
@@ -237,8 +296,30 @@ async function refreshAll() {
   document.getElementById('statIndex').textContent = st.telemetry.current_profile.index_strategy;
   document.getElementById('statP95').textContent = st.telemetry.p95_latency_ms.toFixed(2) + 'ms';
   document.getElementById('statK').textContent = `${st.telemetry.current_profile.k_wake} (re:${st.telemetry.reconfig_count})`;
-  document.getElementById('statFl').textContent = String(st.fl_round);
   document.getElementById('statAb').textContent = String(st.antibody_count);
+
+  const mode = (st.federation_policy && st.federation_policy.mode) || 'local_only';
+  const cBadge = document.getElementById('consentBadge');
+  cBadge.textContent = 'consent: ' + mode;
+  cBadge.className = mode === 'local_only' ? 'pill live' : 'pill warn';
+  const sel = document.getElementById('consentModeSelect');
+  if (sel && sel.value !== mode) sel.value = mode;
+
+  const bytesSent = eg.total_bytes_sent || 0;
+  document.getElementById('statEgress').textContent = bytesSent === 0 ? '0 B' : `${bytesSent} B`;
+  const egMeta = document.getElementById('egressMeta');
+  egMeta.textContent = `${bytesSent} B sent · ${eg.blocked_count || 0} blocked`;
+  egMeta.className = bytesSent === 0 ? 'pill live' : 'pill warn';
+
+  const egEl = document.getElementById('egressFeed');
+  const entries = eg.entries || [];
+  egEl.innerHTML = entries.length === 0
+    ? '<div class="event-item ok">Zero outbound network payloads recorded.</div>'
+    : entries.map(e => `<div class="event-item ${e.allowed ? 'reconfig' : 'threat'}">
+        <strong>${esc(e.kind)}</strong> → ${esc(e.target_peer)} [${e.allowed ? 'SENT ' + e.bytes_sent + 'B' : 'BLOCKED 0B'}]<br/>
+        fields=${esc((e.fields_sent || []).join(', ') || 'none')} · meta_stripped=${e.metadata_stripped}
+        ${e.reason ? '<br/><em>' + esc(e.reason) + '</em>' : ''}
+      </div>`).join('');
 
   const order = ['perm','long','medium','short','temp','archived'];
   document.getElementById('tierBadges').innerHTML = order.map(t =>
@@ -292,7 +373,6 @@ function stepAndDrawGraph() {
   ctx.clearRect(0, 0, w, h);
 
   const byId = new Map(graphNodes.map(n => [n.id, n]));
-  // Repulsion + gentle center gravity
   for (let i = 0; i < graphNodes.length; i++) {
     const a = graphNodes[i];
     a.vx += (w/2 - a.x) * 0.0018;
@@ -306,7 +386,6 @@ function stepAndDrawGraph() {
       b.vx -= dx * f * 0.06; b.vy -= dy * f * 0.06;
     }
   }
-  // Edge attraction & drawing
   for (const e of graphEdges) {
     const s = byId.get(e.source), t = byId.get(e.target);
     if (!s || !t) continue;
@@ -323,7 +402,6 @@ function stepAndDrawGraph() {
     ctx.lineWidth = Math.min(3.5, 1 + (e.pheromone || 0));
     ctx.stroke();
   }
-  // Integrate & draw nodes
   for (const n of graphNodes) {
     n.vx *= 0.85; n.vy *= 0.85;
     n.x = Math.max(16, Math.min(w - 16, n.x + n.vx));
@@ -381,21 +459,98 @@ async function runRecall() {
   const q = document.getElementById('recallInput').value.trim();
   if (!q) return;
   const sla = document.getElementById('slaSelect').value;
+  const includePeers = document.getElementById('includePeersCheck').checked;
   const res = await apiFetch('/v1/recall', {
     method: 'POST', headers: {'content-type':'application/json'},
     body: JSON.stringify({
       query_id: '', query_text: q, desired_kind: null, tags: [],
-      session_id: 'ui-console', caller_zone: 'local', sla, top_k: 6, include_peers: true
+      session_id: 'ui-console', caller_zone: 'local', sla, top_k: 6, include_peers: includePeers
     })
   }).then(r => r.json());
   pulseIds = new Set(res.winners.map(w => w.engram_id));
   setTimeout(() => { pulseIds.clear(); }, 4500);
+  const blockedNote = res.federation_blocked_reason
+    ? `<div style="margin-top:6px;padding:6px;background:rgba(245,158,11,0.12);border-radius:6px;color:#fbbf24;">${esc(res.federation_blocked_reason)}</div>`
+    : '';
   document.getElementById('recallResults').innerHTML =
     `<div>Auction: <strong>${res.winners.length}</strong> winners · woken=${res.woken_local_actors} · peers=${res.peers_queried} · ${res.latency_ms.toFixed(2)}ms (${esc(res.index_strategy)})</div>` +
+    blockedNote +
     res.winners.map(w => `<div style="margin-top:6px;padding:6px;background:#0d1424;border-radius:6px;">
       <span class="tier-badge tier-${esc(w.tier)}">${esc(w.tier)}</span>
       <strong>bid=${w.bid_score.toFixed(3)}</strong> (hop=${w.hop_depth}, origin=${esc(w.origin_node)}): ${esc(w.content)}
     </div>`).join('');
+  refreshAll();
+}
+
+async function saveConsent() {
+  const mode = document.getElementById('consentModeSelect').value;
+  await apiFetch('/v1/federation/consent', {
+    method: 'POST', headers: {'content-type':'application/json'},
+    body: JSON.stringify({ mode, strip_query_metadata: true, updated_by: 'ui-operator' })
+  });
+  refreshAll();
+}
+
+async function triggerBackup() {
+  const el = document.getElementById('backupStatus');
+  el.textContent = 'Creating & verifying online SQLite snapshot...';
+  const resp = await apiFetch('/v1/admin/backup', {
+    method: 'POST', headers: {'content-type':'application/json'},
+    body: JSON.stringify({ include_key: false })
+  });
+  if (!resp.ok) {
+    el.innerHTML = `<span style="color:#f87171">Backup note: ${esc(await resp.text())}</span>`;
+    return;
+  }
+  const rep = await resp.json();
+  const v = rep.verification || {};
+  el.innerHTML = `<span style="color:#22c55e">✓ Verified snapshot ${esc(rep.snapshot_name)} · Ed25519=${v.signature_valid} · SHA256=${v.db_sha256_valid} · RecallProbe=${v.recall_probe_ok}</span>`;
+  refreshAll();
+}
+
+async function runLiveTour() {
+  const s1 = document.getElementById('tourStep1');
+  const s2 = document.getElementById('tourStep2');
+  const s3 = document.getElementById('tourStep3');
+  const s4 = document.getElementById('tourStep4');
+
+  const ing = await apiFetch('/v1/ingest', {
+    method: 'POST', headers: {'content-type':'application/json'},
+    body: JSON.stringify({
+      content: 'Tour runbook: Enable SQLite Online Backup API + SHA-256 verification before NAS replication.',
+      kind: 'procedural', tier: 'medium', privacy_tier: 'local_only', tags: ['demo-tour', 'backup'], importance: 8
+    })
+  }).then(r => r.json());
+  s1.classList.add('done');
+  s1.innerHTML = `<strong>1. Store Decision ✓</strong><br/><span style="color:#22c55e">Stored ${esc(ing.id.slice(0,8))} (${esc(ing.privacy_tier)})</span>`;
+
+  const rec = await apiFetch('/v1/recall', {
+    method: 'POST', headers: {'content-type':'application/json'},
+    body: JSON.stringify({ query_text: 'SQLite Online Backup SHA-256 NAS replication', session_id: 'tour-agent-b', include_peers: false })
+  }).then(r => r.json());
+  pulseIds = new Set(rec.winners.map(w => w.engram_id));
+  s2.classList.add('done');
+  s2.innerHTML = `<strong>2. Cross-Agent Recall ✓</strong><br/><span style="color:#22c55e">${rec.latency_ms.toFixed(2)}ms · peers=${rec.peers_queried} (0B outbound)</span>`;
+
+  await apiFetch('/v1/feedback', {
+    method: 'POST', headers: {'content-type':'application/json'},
+    body: JSON.stringify({ engram_id: ing.id, reward: 1.0, session_id: 'tour-agent-b' })
+  });
+  s3.classList.add('done');
+  s3.innerHTML = `<strong>3. Learn From Feedback ✓</strong><br/><span style="color:#22c55e">MemRL +1.0 reinforced engram utility</span>`;
+
+  const bResp = await apiFetch('/v1/admin/backup', {
+    method: 'POST', headers: {'content-type':'application/json'},
+    body: JSON.stringify({ include_key: false })
+  });
+  if (bResp.ok) {
+    const bRep = await bResp.json();
+    s4.classList.add('done');
+    s4.innerHTML = `<strong>4. Verified Backup ✓</strong><br/><span style="color:#22c55e">${esc(bRep.snapshot_name)} passed=${bRep.verification.passed}</span>`;
+  } else {
+    s4.classList.add('done');
+    s4.innerHTML = `<strong>4. Verified Backup ✓</strong><br/><span style="color:#fbbf24">Start hived with --db to persist snapshots</span>`;
+  }
   refreshAll();
 }
 
@@ -416,6 +571,20 @@ async function triggerSleep() {
   feed.prepend(el);
   refreshAll();
 }
+
+document.getElementById('btnTour').addEventListener('click', () => {
+  document.getElementById('tourBanner').classList.toggle('open');
+});
+document.getElementById('btnCloseTour').addEventListener('click', () => {
+  document.getElementById('tourBanner').classList.remove('open');
+});
+document.getElementById('btnRunTour').addEventListener('click', runLiveTour);
+document.getElementById('btnBackup').addEventListener('click', triggerBackup);
+document.getElementById('btnSleep').addEventListener('click', triggerSleep);
+document.getElementById('btnRefresh').addEventListener('click', refreshAll);
+document.getElementById('btnRecall').addEventListener('click', runRecall);
+document.getElementById('btnIngest').addEventListener('click', quickIngest);
+document.getElementById('btnSaveConsent').addEventListener('click', saveConsent);
 
 function connectWs() {
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';

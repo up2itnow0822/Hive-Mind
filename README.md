@@ -2,7 +2,7 @@
 
 # 🐝 HIVE MIND
 
-**A sovereign, federated agent-memory platform in Rust & TypeScript where every memory is a self-evolving micro-actor.**
+### Give your AI agents a shared memory that learns from experience while keeping your data under your control.
 
 [![CI Build](https://github.com/up2itnow0822/Hive-Mind/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/up2itnow0822/Hive-Mind/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/up2itnow0822/Hive-Mind?include_prereleases&sort=semver&color=f59e0b)](https://github.com/up2itnow0822/Hive-Mind/releases)
@@ -10,45 +10,174 @@
 [![Rust](https://img.shields.io/badge/Rust-1.89%2B-orange?logo=rust)](https://www.rust-lang.org/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.7%2B-3178C6?logo=typescript)](https://www.typescriptlang.org/)
 [![MCP](https://img.shields.io/badge/MCP-2024--11--05-14b8a6)](./packages/hive-mcp)
-[![STIX 2.1 / OSV 1.6](https://img.shields.io/badge/Defense-STIX%202.1%20%7C%20OSV%201.6%20%7C%20MISP-22c55e)](./SECURITY.md)
+[![Privacy: Local-Only Default](https://img.shields.io/badge/Privacy-Local--Only%20Default-22c55e)](./PRIVACY.md)
 
 </div>
 
 ---
 
-**HIVE MIND** reimagines AI agent memory as a living, decentralized swarm:
+## Why HIVE MIND?
 
-- **Every memory is a lightweight virtual micro-actor (`EngramActor`)** that wakes on demand, bids for recall using a learned 12-feature utility policy, spreads activation along associative and pheromone edges, enforces its own privacy boundary, and evolves across memory tiers (`Temp` ↔ `Short` ↔ `Medium` ↔ `Long` ↔ `Perm`) with instant explicit hard-switching.
-- **Federated Learning & Federated Recall** keep private data strictly sovereign on-device while sharing differentially private policy improvements (`< 2 KB/round`) and scrubbed high-level insights across trusted peers over mutual Ed25519 authentication.
-- **Research Forager Bee Swarms** fan out concurrently with **Waggle Dance** recruitment and pipe every external fragment through a **Rust Guard-Bee Quarantine Gate**.
-- **Collective Cyber Defense ("Digital Immune System")** turns detected prompt-injection traps and threats into quorum-signed, dry-run-verified **Vaccine / Quick-Fix Packages** shareable as **STIX 2.1**, **OSV 1.6**, **TAXII 2.1**, and **MISP** defensive advisories.
+Every time you switch between **Claude Code**, **Cursor**, **Grok**, **Claude Desktop**, or a local **Ollama** workflow—or start a new session—your AI assistants forget architecture decisions, repeat debugging mistakes, and waste time reconstructing context.
 
-> **Strictly Defensive Security Guarantee:** HIVE MIND's Digital Immune System is strictly defensive (detection, quarantine, Byzantine peer shunning, quorum-signed patches/quick-fixes, and public threat-intel reporting). It contains zero offensive or hack-back capabilities. See [SECURITY.md](./SECURITY.md).
+**HIVE MIND** runs a fast, private memory node on your own machine (or across your team's sovereign machines) that:
+
+- **Follows you across every AI assistant** via native MCP (`11` tools, `3` resources), REST, CLI, and TypeScript SDK.
+- **Learns from real outcomes** — fixes that worked automatically rise in ranking and memory tier; failed workarounds and superseded decisions drop out of the way.
+- **Stays strictly local-only by default** — zero bytes leave your machine unless you grant explicit federation consent, backed by an operator-visible **Outbound Egress Audit Log** ([PRIVACY.md](./PRIVACY.md)).
+- **Protects your operational history** with **verified online SQLite backups** (Ed25519-signed manifests, SHA-256 checksums, and automatic isolated restore + recall verification).
+- **Scales cleanly from 1,000 to 100,000+ memories** in ~2 ms using a native Rust core with hybrid HNSW + rare-token wakeup, optional peer federation, and strictly defensive prompt-injection protection ([SECURITY.md](./SECURITY.md)).
 
 ---
 
-## Architecture
+## 5-Minute Quick Start
+
+### Option A: One-Command Install (macOS & Linux)
+
+Installs `hived` (verified prebuilt release binary when available, or automatic source build), starts a persistent **local-only** node on `http://127.0.0.1:7701`, configures your backup folder, and prints the live dashboard URL:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/up2itnow0822/Hive-Mind/main/scripts/install.sh | bash
+```
+
+Then open **`http://127.0.0.1:7701/ui`** and click **"60s Interactive Tour"** to see cross-agent recall, outcome learning, local-only privacy enforcement, and verified backup live on your node.
+
+### Option B: Developer Checkout + Interactive 60-Second Tour
+
+> **SHA-256 Git Note:** This repository uses Git's SHA-256 object format (supported natively by Git `2.42+`). Standard `git clone` works out of the box.
+
+```bash
+git clone https://github.com/up2itnow0822/Hive-Mind.git
+cd Hive-Mind
+
+cargo build --release -p hive-node
+pnpm install --frozen-lockfile && pnpm -r build
+
+# 1. Experience the 60-second interactive walkthrough (no configuration needed)
+pnpm hive tour
+
+# 2. Start your persistent local-only node & auto-wire Claude Code / Grok / Cursor / Claude Desktop
+pnpm hive init
+```
+
+### Connect Your AI Assistants (MCP)
+
+`./scripts/connect-apps.sh http://127.0.0.1:7701` automatically wires **Claude Code**, **Grok CLI**, **Cursor** (`~/.cursor/mcp.json`), and **Claude Desktop** (saving `.hive-mind.bak` backups before editing any config).
+
+- **11 MCP Tools:** `hive_ingest`, `hive_recall` *(local-only default)*, `hive_feedback`, `hive_hard_switch`, `hive_forage`, `hive_status`, `hive_sleep`, `hive_immune_vaccine`, `hive_revoke_vaccine`, `hive_mitosis_split`, `hive_federation_audit`.
+- **3 MCP Resources:** `hive://status`, `hive://memory.md`, `hive://egress-audit`.
+
+---
+
+## Verified Operational Workflows
+
+### 1. Explicit Federation Consent & Outbound Egress Audit
+
+Federation is **disabled (`local_only`) by default**. Nothing crosses your node boundary until you opt in:
+
+```bash
+# Inspect current consent policy (defaults to mode="local_only", strip_query_metadata=true)
+pnpm hive consent status
+
+# Opt into explicit per-query peer recall (metadata tags & session_id still stripped by default)
+pnpm hive consent explicit-opt-in
+
+# Recall strictly locally (default) vs explicitly including peers
+pnpm hive recall "Postgres connection pool exhaustion fix"
+pnpm hive recall "staging deploy WAL checkpointing" --include-peers
+
+# Inspect every allowed or blocked byte that crossed your node boundary
+pnpm hive egress --limit 25
+```
+
+### 2. Verified Backup & Restore (Local Disk or NAS)
+
+Snapshots use SQLite's native **Online Backup API** (WAL-safe while `hived` is running), sign `manifest.json` with your node's Ed25519 key, compute SHA-256 digests, and immediately verify the backup by booting an isolated temp `HiveNode` and executing a live HNSW recall probe:
+
+```bash
+# Trigger a verified online backup via the running daemon (writes to ~/.hive-mind/backups)
+pnpm hive backup create --include-key
+
+# Or create an offline/WAL-safe backup directly to a mounted NAS volume
+./target/release/hived backup create \
+  --node-id my-workstation \
+  --db ~/.hive-mind/my-workstation.db \
+  --out /Volumes/NAS/hive-backups \
+  --include-key
+
+# Independently verify any snapshot (Ed25519 sig + SHA-256 + SQLite integrity + counts + live recall)
+./target/release/hived backup verify --snapshot /Volumes/NAS/hive-backups/<SNAPSHOT_DIR>
+
+# Atomically restore (refuses unverified or tampered snapshots)
+./target/release/hived backup restore \
+  --snapshot /Volumes/NAS/hive-backups/<SNAPSHOT_DIR> \
+  --db ~/.hive-mind/recovered.db --force
+```
+
+---
+
+## Independent Benchmarks & Hardware Qualification (`v1.1.0`)
+
+Reproduce every number locally with `cargo run --release -p hive-bench -- --scale-max 100000 --queries 200` (pass `--json` for machine-readable output or `--scale-max 1000000` for 1M-memory scale testing).
+
+### 1. Scale & Latency (`24` domains · `200` measured queries/scale after `25` warmup)
+
+| Scale (`N`) | Strategy | Apple Silicon (`macos/aarch64`, 18 CPUs) | Needle Recall@5 | Ingest Rate |
+|---|---|---|---|---|
+| `1,000` | `exact_f32` | `p50 = 1.25ms` · `p95 = 1.36ms` · `p99 = 1.40ms` (`793 QPS`) | **100%** | `8,551/s` |
+| `10,000` | `quantized_int8` | `p50 = 1.94ms` · `p95 = 2.09ms` · `p99 = 2.22ms` (`514 QPS`) | **100%** | `9,009/s` |
+| `50,000` | `hnsw_ann` | `p50 = 1.75ms` · `p95 = 1.91ms` · `p99 = 2.03ms` (`566 QPS`) | **100%** | `9,113/s` |
+| `100,000` | `hnsw_ann` | `p50 = 1.96ms` · `p95 = 2.15ms` · `p99 = 2.22ms` (`505 QPS`) | **100%** | `8,534/s` |
+
+> **Hardware Qualification:** Shared virtualized CI runners (`ubuntu-latest`, 4 vCPUs) typically measure **~3–4× higher latency** than local Apple Silicon hardware (e.g., `~6 ms` p95 at 15k on `ubuntu-latest` vs `~1.7–2.2 ms` locally). Always evaluate `hive-bench` on your target deployment hardware.
+
+### 2. Untouched 120-Scenario Blind Retrieval Corpus (`+ 500` shared distractors)
+
+Freshly authored in [`crates/hive-bench/src/blind_corpus.rs`](./crates/hive-bench/src/blind_corpus.rs) with **zero scoring-weight tuning against the corpus**, using the zero-dependency 64-dim local embedder head-to-head against a Flat Cosine RAG baseline on the exact same corpus:
+
+| Category (`20` scenarios each) | Flat Cosine R@1 | HIVE MIND R@1 | Flat MRR | HIVE MRR |
+|---|---:|---:|---:|---:|
+| `project_histories` | `60.0%` | `55.0%` | `0.6750` | `0.6625` |
+| `contradictions_and_outdated` | `40.0%` | **`100.0%`** | `0.6083` | **`1.0000`** |
+| `long_documents` | `45.0%` | **`55.0%`** | `0.4725` | **`0.6658`** |
+| `multihop_causal` | `0.0%` | **`25.0%`** | `0.0000` | **`0.4058`** |
+| `failure_learning` | `30.0%` | **`80.0%`** | `0.5167` | **`0.8917`** |
+| `cross_agent_handoff` | `45.0%` | **`50.0%`** | `0.4750` | **`0.6792`** |
+| **OVERALL (`120` blind scenarios)** | **`36.7%`** | **`60.8%`** *(+24.1 pts)* | **`0.4579`** | **`0.7175`** *(+56.7%)* |
+
+- **Overall Recall@5:** Flat Cosine RAG `56.7%` vs. **HIVE MIND `91.7%`** (`+35.0 pts`)
+- **Overall NDCG@5:** Flat Cosine RAG `0.4859` vs. **HIVE MIND `0.7672`** (`+57.9%`)
+
+### 3. Controlled Privacy, FL & Immune Audit
+
+- **Cross-Node Privacy Audit (`300` recalls / `2,400` bids):** `0` `LocalOnly` leaks · `0` raw PII/secret leaks · `0` query metadata leaks (`strip_query_metadata=true`) · `4` coarse DP centroids for `50` shareable cells (`max_cos_to_LocalOnly = 0.436`, `mean_DP_L2 = 0.501`). See [PRIVACY.md](./PRIVACY.md) for exact scope and caveats.
+- **Byzantine FL Poisoning Defense (`Multi-Krum` / `TrimmedMean`):** `3/3` attacker rounds rejected (`100%`).
+- **Digital Immune System:** Canary dry-run `0` benign false positives · `1/1` first-contact peer injection blocked · scrubbed `STIX 2.1` + `OSV 1.6.0` verified.
+
+---
+
+## How It Works Under the Hood
 
 ```mermaid
 flowchart LR
-  subgraph Clients["AI Agents & Operator UI"]
-    MCP["Claude Code · Grok CLI · Cursor · Claude Desktop (MCP stdio)"]
+  subgraph Clients["AI Agents & Operator Control Plane"]
+    MCP["Claude Code · Cursor · Grok · Claude Desktop (MCP stdio)"]
     CLI["Hive CLI & TypeScript SDK"]
-    UI["Live Force-Directed Swarm Visualizer (/ui)"]
+    UI["Control Plane UI & 60s Tour (/ui)"]
   end
 
   subgraph Node["Sovereign HiveNode (hived — Rust + Tokio + Axum)"]
-    API["REST + WebSocket + CSP + Optional Bearer Auth"]
-    CORE["Virtual Micro-Actor Engine (MemRL + Stigmergy + HNSW ANN)"]
+    API["REST + WebSocket + Consent Gate + Egress Audit"]
+    CORE["Micro-Actor Engine (MemRL + Hybrid HNSW/Rare-Token + Stigmergy)"]
     TIERS["Self-Evolving Tiers + Hard Switch + Nurse-Bee Consolidation"]
     IMMUNE["Guard-Bee Quarantine & Digital Immune Registry"]
-    STORE["SQLite WAL + Atomic 0600 Ed25519 Keystore"]
+    STORE["SQLite WAL + Online Verified Backups + 0600 Ed25519 Key"]
   end
 
-  subgraph Swarm["External & Peer Ecosystem"]
-    FORAGE["Research Forager Bee Swarm (Waggle Dance)"]
+  subgraph Optional["Optional Opt-In Ecosystem (Off by Default)"]
     OLLAMA["Local Ollama SLM (e.g. llama3.2:3b)"]
-    PEERS["Peer HiveNodes (Mutual Ed25519 + Replay Nonce + DP Gossip)"]
+    FORAGE["Research Forager Swarm (Guard-Bee Gated)"]
+    PEERS["Trusted Peer Nodes (Mutual Ed25519 + Replay Nonce + DP Gossip)"]
     INTEL["STIX 2.1 / OSV 1.6 / TAXII 2.1 / MISP"]
   end
 
@@ -56,138 +185,35 @@ flowchart LR
   API --> CORE
   CORE --> TIERS
   CORE --> STORE
-  TIERS --> OLLAMA
-  FORAGE -->|"Untrusted Temp/Short Candidates"| IMMUNE
+  TIERS -.-> OLLAMA
+  FORAGE -.->|"Untrusted Temp/Short"| IMMUNE
   IMMUNE --> CORE
-  CORE <-->|"DP Centroids & TrimmedMean/Multi-Krum FL"| PEERS
-  IMMUNE -->|"Human-Approved, Privacy-Scrubbed"| INTEL
+  API -.->|"Explicit Consent Only (Audited)"| PEERS
+  IMMUNE -.->|"Human-Approved & Scrubbed"| INTEL
 ```
 
----
-
-## Key Capabilities
-
-| Pillar | Implementation | Highlights |
+| Core Subsystem | Location | Role |
 |---|---|---|
-| **Virtual Micro-Actor Memories** | `crates/hive-core/src/engram.rs` | 12-feature contextual bidding `(theta_fed + delta_i) · x`, sub-tokenized & stemmed local embeddings (`embeddings.rs`), spreading activation, and MemRL Q-value learning |
-| **Self-Evolving Tiers & Hard Switch** | `crates/hive-core/src/tiers.rs` | Hysteresis-guarded autonomous evolution (`Temp` ↔ `Short` ↔ `Medium` ↔ `Long` ↔ `Archived` with autophagy tag recycling) + 1-click explicit `HardSwitch(Perm \| Temp)` |
-| **Homeostatic Self-Reconfiguration** | `crates/hive-core/src/reconfig.rs`, `hnsw.rs` | Live SLA-normalized morphing (`ExactF32` → `QuantizedInt8` → native incremental Rust **HNSW ANN** with Malkov & Yashunin Algorithm 4 diversity heuristic) + automatic canary rollback |
-| **Privacy-Safe Federated Recall & FL** | `crates/hive-core/src/federation.rs`, `gossip.rs` | `LocalOnly` default, zero raw per-memory embeddings shared, `OsRng` DP-noised coarse centroids cached per epoch, `TrimmedMean` / `Multi-Krum` / serverless `Gossip` Byzantine defense |
-| **Nurse-Bee Sleep & Live Mitosis** | `crates/hive-core/src/node.rs`, `consolidator.rs` | Pluggable `SleepConsolidator` (deterministic heuristic or live local **Ollama** SLM) distilling episodic clusters into `Long` `Procedural` cells while inheriting strictest `PrivacyTier` + live domain mitosis split |
-| **Research Forager Bee Swarm** | `packages/hive-forager` | Bounded concurrent foragers (`LiveHttpFetcher` with DNS/IP SSRF blocking, redirect denial & streaming byte cap; `Brave`, `Tavily`, `Exa`, `FeedSitemap` search providers) + **Waggle Dance** citation recruitment |
-| **Digital Immune System** | `crates/hive-core/src/security.rs`, `vaccine.rs`, `taxii.rs` | Mutual Ed25519 HTTP auth + single-use replay nonces, Web-of-Trust peer co-signing (`/v1/immune/vaccines/attest`), canary dry-run verification, signed emergency revocation, STIX 2.1 / OSV 1.6 / TAXII 2.1 / MISP exports |
-| **Native MCP Server & Live UI** | `packages/hive-mcp`, `crates/hive-node/src/ui.rs` | 10 MCP tools + 2 resources (`hive://status`, `hive://memory.md`) for Claude, Grok, Cursor & Codex; zero-build HTML5 Canvas Force-Directed Swarm Graph & live `/v1/events` WebSocket feed at `/ui` |
-| **`memory-system` Bridge** | `crates/hive-core/src/store.rs` | Non-destructive read-only import from `memory_entries` SQLite DBs (confined to `--import-dir`) and bidirectional `MEMORY.md` sync |
+| **Virtual Micro-Actor Memories** | `crates/hive-core/src/engram.rs` | 12-feature utility policy `(theta_fed + delta_i) · x`, MemRL Q-values, relevance-gated spreading activation with ACT-R fan-in damping |
+| **Hybrid HNSW + Rare-Token Index** | `crates/hive-core/src/hnsw.rs` | Incremental Rust `int8` HNSW ANN (Malkov & Yashunin Alg. 4) paired with a bounded O(1) discriminative token index for 100% exact-ID wakeup at 100k+ scale |
+| **Self-Evolving Tiers & Consolidation** | `crates/hive-core/src/tiers.rs`, `consolidator.rs` | Autonomous hysteresis evolution (`Temp` ↔ `Short` ↔ `Medium` ↔ `Long` ↔ `Archived` with autophagy) + 1-click `HardSwitch(Perm \| Temp)` + optional local Ollama Nurse-Bee distillation |
+| **Consent, Egress Audit & Backups** | `crates/hive-core/src/backup.rs`, `store.rs`, `api.rs` | Persistent `FederationPolicy`, `egress_audit` SQLite log, and SQLite Online Backup API + Ed25519 manifest + isolated restore-and-recall verification |
+| **Strictly Defensive Immune System** | `crates/hive-core/src/security.rs`, `vaccine.rs`, `taxii.rs` | Mutual Ed25519 HTTP auth + replay nonces, Guard-Bee prompt-injection quarantine, Web-of-Trust peer co-signing, signed revocation, STIX 2.1 / OSV / TAXII / MISP |
+| **Forager Swarm, SDK, MCP & CLI** | `packages/hive-{sdk,forager,mcp,cli}` | Zod-validated TS SDK, SSRF-hardened concurrent web foragers, native stdio MCP server, and `hive init / tour / consent / egress / backup` CLI |
 
 ---
 
-## Verified Benchmarks (`v1.0.0`)
+## Additional Deployment Modes
 
-Measured on Apple Silicon (`cargo run --release -p hive-bench`, 31/31 Rust tests, 6/6 TypeScript tests, and frozen 27-scenario retrieval harness in [`.autoimprove/report.md`](./.autoimprove/report.md)):
-
-| Metric | Result |
-|---|---|
-| **15,000-engram HNSW ANN Recall Latency** | **`p50 = 0.80ms` · `p95 = 1.73ms`** |
-| **Multi-Hop 2-Hop Causal Recall@5** | **100% (3/3)** vs. Flat Cosine RAG 33% (1/3) |
-| **Held-Out Retrieval Quality (27-Scenario Suite)** | **NDCG@5/MRR composite `0.9982`** · **MRR `1.0000`** |
-| **Byzantine FL Poisoning Defense (Multi-Krum / TrimmedMean)** | **100% (3/3 rounds rejected)** · Cold-start FL bid gap `+59%` |
-| **Cross-Node Privacy Audit (300 Federated Recalls / 2,400 Bids)** | **0 `LocalOnly` leaks · 0 PII/secret leaks · 0 raw embeddings shared** |
-| **Adversarial Security Audit & Supervised UAT** | **25/25 security findings resolved** · **8/8 UAT PASS (0 open bugs)** |
-
----
-
-## Quick Start
-
-### Prerequisites
-- **Rust** `1.89+` (`rustc`, `cargo`)
-- **Node.js** `22+` and **pnpm** `10+`
-- *(Optional)* **Docker** for the 3-node mesh, **Ollama** (`ollama pull llama3.2:3b`) for local LLM sleep consolidation
-
-> **SHA-256 Repository Note:** This repository uses Git's modern SHA-256 object format (supported natively by Git `2.42+`). Standard `git clone https://github.com/up2itnow0822/Hive-Mind.git` works out of the box on Git `2.42+`.
-
-### 1. Build, Test & Run the Live 2-Node + 30-Forager Demo
+### Minimal REST API Examples
 
 ```bash
-git clone https://github.com/up2itnow0822/Hive-Mind.git
-cd Hive-Mind
-
-# Build & test Rust workspace
-cargo test --workspace
-cargo build --release -p hive-node
-cargo run --release -p hive-bench
-
-# Install, build & test TypeScript packages (SDK, Forager, MCP, CLI)
-pnpm install --frozen-lockfile
-pnpm -r build
-pnpm -r test
-
-# Run the live 2-node Rust federation + 30-forager swarm + Ed25519 quorum immune demo
-pnpm hive demo
-```
-
-### 2. Run Your Persistent Sovereign Node (`hived`)
-
-```bash
-mkdir -p ~/.hive-mind
-./target/release/hived \
-  --node-id my-workstation \
-  --host 127.0.0.1 \
-  --port 7701 \
-  --db ~/.hive-mind/workstation.db \
-  --consolidator ollama:llama3.2:3b \
-  --require-peer-auth \
-  --import-dir ~/.hive-mind
-```
-
-Open the embedded **Live Sovereign Swarm Visualizer** at **`http://127.0.0.1:7701/ui`**.
-
-> When binding a non-loopback interface (e.g., Tailscale / LAN), set `--api-token` or `HIVE_API_TOKEN` to protect operator routes and the `/v1/events` WebSocket stream.
-
-### 3. Launch a 3-Node Authenticated Docker Compose Mesh
-
-```bash
-docker compose up -d --build
-```
-
-This launches three isolated containers (`hive-alpha` on `127.0.0.1:7711`, `hive-beta` on `127.0.0.1:7712`, `hive-gamma` on `127.0.0.1:7713`) with persistent SQLite volumes, automatic Ed25519 key pinning, mutual peer authentication (`--require-peer-auth`), and 5-second serverless P2P gossip.
-
-### 4. Connect Claude Code, Grok CLI, Cursor & Claude Desktop (MCP)
-
-Run the turnkey wiring script (connects Claude Code & Grok CLI automatically):
-
-```bash
-./scripts/connect-apps.sh http://127.0.0.1:7701
-```
-
-Or add the stdio MCP entry directly to Cursor (`~/.cursor/mcp.json`) or Claude Desktop (`claude_desktop_config.json`):
-
-```json
-{
-  "mcpServers": {
-    "hive-mind": {
-      "command": "node",
-      "args": [
-        "/ABSOLUTE/PATH/TO/Hive-Mind/packages/hive-mcp/dist/index.js",
-        "--url",
-        "http://127.0.0.1:7701"
-      ]
-    }
-  }
-}
-```
-
-**Exposed MCP Tools (10):** `hive_ingest`, `hive_recall`, `hive_feedback`, `hive_hard_switch`, `hive_forage`, `hive_status`, `hive_sleep`, `hive_immune_vaccine`, `hive_revoke_vaccine`, `hive_mitosis_split`.  
-**Exposed MCP Resources (2):** `hive://status`, `hive://memory.md`.
-
-### 5. Minimal REST API Examples
-
-```bash
-# Store a memory (defaults safely to tier="short", privacy_tier="local_only")
+# Store a memory (defaults to tier="short", privacy_tier="local_only")
 curl -s http://127.0.0.1:7701/v1/ingest \
   -H 'content-type: application/json' \
   -d '{"content":"Enable SQLite WAL mode for concurrent daemon readers"}'
 
-# Recall via micro-actor auction
+# Local-only recall (default: include_peers=false)
 curl -s http://127.0.0.1:7701/v1/recall \
   -H 'content-type: application/json' \
   -d '{"query_text":"SQLite concurrent readers WAL mode"}'
@@ -197,18 +223,21 @@ curl -s http://127.0.0.1:7701/v1/feedback \
   -H 'content-type: application/json' \
   -d '{"engram_id":"<ID>","reward":1.0}'
 
-# Hard-switch to permanent pinned memory (or quarantine to temp)
-curl -s http://127.0.0.1:7701/v1/engrams/<ID>/hard-switch \
+# Trigger verified online backup
+curl -s -X POST http://127.0.0.1:7701/v1/admin/backup \
   -H 'content-type: application/json' \
-  -d '{"target":"perm"}'
-
-# Run Nurse-Bee sleep maintenance & consolidation
-curl -s -X POST http://127.0.0.1:7701/v1/sleep
+  -d '{"include_key":false}'
 ```
 
-### 6. Multi-Host Tailscale / LAN Deployment
+### 3-Node Authenticated Docker Compose Mesh (Explicit `--federation-mode=mesh`)
 
-On any macOS or Linux host in your Tailscale tailnet:
+```bash
+docker compose up -d --build
+```
+
+Launches `hive-alpha` (`:7711`), `hive-beta` (`:7712`), and `hive-gamma` (`:7713`) with persistent SQLite volumes, mutual Ed25519 auth (`--require-peer-auth`), explicit `--federation-mode=mesh`, and 5-second P2P gossip.
+
+### Multi-Host Tailscale / LAN Peer Node
 
 ```bash
 ./scripts/install-node.sh \
@@ -217,35 +246,15 @@ On any macOS or Linux host in your Tailscale tailnet:
   --peers http://<PRIMARY_TAILSCALE_IP>:7701
 ```
 
----
-
-## Repository Layout
-
-```text
-Hive-Mind/
-├── crates/
-│   ├── hive-core/       # Virtual EngramActors, HNSW, tiers, FL, Ed25519, Guard Cells, SQLite WAL
-│   ├── hive-node/       # hived daemon (Axum API, WS, Ollama consolidator, gossip, live /ui)
-│   └── hive-bench/      # Empirical scale, multi-hop, FL, privacy & immune benchmark suite
-├── packages/
-│   ├── hive-sdk/        # Zod-validated TypeScript client SDK (@hive-mind/sdk)
-│   ├── hive-forager/    # Concurrent Research Forager Bee swarm & search providers
-│   ├── hive-mcp/        # Native stdio MCP server (10 tools, 2 resources)
-│   └── hive-cli/        # Operator CLI & live multi-node demo
-├── scripts/
-│   ├── connect-apps.sh  # Auto-wires Claude Code & Grok CLI MCP
-│   └── install-node.sh  # Turnkey Tailscale / LAN peer node installer
-├── Dockerfile           # Multi-stage Rust 1.x -> Debian bookworm-slim image
-├── docker-compose.yml   # 3-node mutual-Ed25519 authenticated mesh
-└── .autoimprove/        # Frozen-harness optimization scorecard & audit trail
-```
+> When binding a non-loopback interface, always set `--api-token` or `HIVE_API_TOKEN`.
 
 ---
 
 ## Documentation & Community
 
-- [CHANGELOG.md](./CHANGELOG.md) — Release history (`v1.0.0`)
-- [SECURITY.md](./SECURITY.md) — Threat model, security invariants, and vulnerability disclosure
+- [PRIVACY.md](./PRIVACY.md) — Explicit federation consent, egress matrix, and formal privacy boundaries
+- [SECURITY.md](./SECURITY.md) — Strictly defensive security model and vulnerability disclosure
+- [CHANGELOG.md](./CHANGELOG.md) — Release history (`v1.0.0` → `v1.1.0`)
 - [CONTRIBUTING.md](./CONTRIBUTING.md) — Development setup, testing requirements, and PR guidelines
 - [CODE_OF_CONDUCT.md](./CODE_OF_CONDUCT.md) — Community standards
 - [AGENTS.md](./AGENTS.md) — Engineering contract for AI coding agents & contributors

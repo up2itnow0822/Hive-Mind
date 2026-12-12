@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use hive_core::{
     now_unix_secs, validate_outbound_url, CoarseRoutingManifest, DefensiveAntibody,
-    FederatedLearningAggregator,
+    EgressAuditEntry, FederatedLearningAggregator,
 };
 
 use crate::api::AppState;
@@ -62,6 +62,14 @@ pub fn spawn_gossip_loop(state: AppState, interval_secs: u64) {
 }
 
 pub async fn gossip_once(state: &AppState) {
+    let allow_gossip = {
+        let node = state.node.read().await;
+        node.federation_policy.allow_gossip
+    };
+    if !allow_gossip {
+        return;
+    }
+
     let peers: Vec<(String, String)> = state
         .peer_endpoints
         .read()
@@ -137,12 +145,60 @@ pub async fn gossip_once(state: &AppState) {
             }
         }
 
-        // 3. Gossip verified antibodies & signed revocations
+        // 3. Gossip verified antibodies & signed revocations (with egress audit)
         for ab in &local_antibodies {
-            let _ = signed_post_json(state, &ep, "/v1/immune/antibodies", ab).await;
+            let bytes_sent = serde_json::to_vec(ab).map(|v| v.len()).unwrap_or(0);
+            let ok = signed_post_json(state, &ep, "/v1/immune/antibodies", ab)
+                .await
+                .map(|r| r.status().is_success())
+                .unwrap_or(false);
+            if ok {
+                let mut node = state.node.write().await;
+                node.record_egress(EgressAuditEntry {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    timestamp: now_unix_secs(),
+                    direction: "outbound".into(),
+                    kind: "gossip_antibody".into(),
+                    target_peer: expected_peer_id.clone(),
+                    endpoint: format!("{}/v1/immune/antibodies", ep.trim_end_matches('/')),
+                    bytes_sent,
+                    fields_sent: vec![
+                        "antibody_id".into(),
+                        "threat_category".into(),
+                        "fingerprint".into(),
+                        "tlp".into(),
+                    ],
+                    payload_preview: format!("antibody {} ({})", ab.antibody_id, ab.threat_category),
+                    metadata_stripped: true,
+                    allowed: true,
+                    reason: None,
+                });
+            }
         }
         for rev in &local_revocations {
-            let _ = signed_post_json(state, &ep, "/v1/immune/revocations", rev).await;
+            let bytes_sent = serde_json::to_vec(rev).map(|v| v.len()).unwrap_or(0);
+            let ok = signed_post_json(state, &ep, "/v1/immune/revocations", rev)
+                .await
+                .map(|r| r.status().is_success())
+                .unwrap_or(false);
+            if ok {
+                let mut node = state.node.write().await;
+                node.record_egress(EgressAuditEntry {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    timestamp: now_unix_secs(),
+                    direction: "outbound".into(),
+                    kind: "gossip_revocation".into(),
+                    target_peer: expected_peer_id.clone(),
+                    endpoint: format!("{}/v1/immune/revocations", ep.trim_end_matches('/')),
+                    bytes_sent,
+                    fields_sent: vec!["vaccine_id".into(), "reason".into(), "signature".into()],
+                    payload_preview: format!("revocation {} ({})", rev.vaccine_id, rev.reason),
+                    metadata_stripped: true,
+                    allowed: true,
+                    reason: None,
+                });
+            }
         }
+        state.flush_events().await;
     }
 }

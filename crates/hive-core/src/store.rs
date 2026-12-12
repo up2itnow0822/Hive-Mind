@@ -6,7 +6,10 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use crate::engram::EngramActor;
 use crate::security::DefensiveAntibody;
 use crate::stigmergy::StigmergyField;
-use crate::types::{HiveError, HiveResult, MemoryKind, MemoryTier, PrivacyTier, FEATURE_DIM};
+use crate::types::{
+    EgressAuditEntry, FederationPolicy, HiveError, HiveResult, MemoryKind, MemoryTier,
+    PrivacyTier, FEATURE_DIM,
+};
 use crate::vaccine::{VaccinePackage, VaccineRevocation};
 
 /// Persistent SQLite storage (WAL mode) backing a sovereign `HiveNode`'s hot RAM arena.
@@ -83,7 +86,19 @@ impl HiveStore {
                  CREATE TABLE IF NOT EXISTS stigmergy_state (
                      id INTEGER PRIMARY KEY CHECK (id = 1),
                      payload_json TEXT NOT NULL
-                 );",
+                 );
+
+                 CREATE TABLE IF NOT EXISTS federation_consent (
+                     id INTEGER PRIMARY KEY CHECK (id = 1),
+                     payload_json TEXT NOT NULL
+                 );
+
+                 CREATE TABLE IF NOT EXISTS egress_audit (
+                     id TEXT PRIMARY KEY,
+                     timestamp INTEGER NOT NULL,
+                     payload_json TEXT NOT NULL
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_egress_audit_ts ON egress_audit(timestamp DESC);",
         )
         .map_err(|e| HiveError::Storage(e.to_string()))
     }
@@ -418,6 +433,107 @@ impl HiveStore {
             }
         }
         Ok(Some(field))
+    }
+
+    pub fn save_federation_policy(&self, policy: &FederationPolicy) -> HiveResult<()> {
+        let json = serde_json::to_string(policy)?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        conn.execute(
+            "INSERT INTO federation_consent (id, payload_json) VALUES (1, ?1)
+             ON CONFLICT(id) DO UPDATE SET payload_json = excluded.payload_json",
+            params![json],
+        )
+        .map_err(|e| HiveError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn load_federation_policy(&self) -> HiveResult<Option<FederationPolicy>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT payload_json FROM federation_consent WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        match raw {
+            Some(json) => Ok(Some(serde_json::from_str(&json)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn append_egress_audit(&self, entry: &EgressAuditEntry) -> HiveResult<()> {
+        let json = serde_json::to_string(entry)?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        conn.execute(
+            "INSERT INTO egress_audit (id, timestamp, payload_json) VALUES (?1, ?2, ?3)
+             ON CONFLICT(id) DO UPDATE SET timestamp = excluded.timestamp, payload_json = excluded.payload_json",
+            params![entry.id, entry.timestamp, json],
+        )
+        .map_err(|e| HiveError::Storage(e.to_string()))?;
+        // Retain latest 5,000 audit entries so the log stays bounded on disk
+        conn.execute(
+            "DELETE FROM egress_audit WHERE id NOT IN (
+                 SELECT id FROM egress_audit ORDER BY timestamp DESC, rowid DESC LIMIT 5000
+             )",
+            [],
+        )
+        .map_err(|e| HiveError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn load_recent_egress_audit(&self, limit: usize) -> HiveResult<Vec<EgressAuditEntry>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        let mut stmt = conn
+            .prepare("SELECT payload_json FROM egress_audit ORDER BY timestamp DESC, rowid DESC LIMIT ?1")
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![limit.clamp(1, 5000) as i64], |r| r.get::<_, String>(0))
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(serde_json::from_str(&r.map_err(|e| HiveError::Storage(e.to_string()))?)?);
+        }
+        Ok(out)
+    }
+
+    /// Executes SQLite's native Online Backup API into `dest_path`, yielding a transactionally
+    /// consistent, WAL-safe snapshot even while readers and writers are active.
+    pub fn online_backup_to(&self, dest_path: impl AsRef<Path>) -> HiveResult<()> {
+        let src = self
+            .conn
+            .lock()
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        let mut dst = Connection::open(dest_path).map_err(|e| HiveError::Storage(e.to_string()))?;
+        {
+            let backup = rusqlite::backup::Backup::new(&src, &mut dst)
+                .map_err(|e| HiveError::Storage(e.to_string()))?;
+            backup
+                .run_to_completion(128, std::time::Duration::from_millis(5), None)
+                .map_err(|e| HiveError::Storage(e.to_string()))?;
+        }
+        let integrity: String = dst
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        if integrity.trim().to_ascii_lowercase() != "ok" {
+            return Err(HiveError::Storage(format!(
+                "backup integrity_check failed: {integrity}"
+            )));
+        }
+        Ok(())
     }
 }
 

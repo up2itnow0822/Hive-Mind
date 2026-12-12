@@ -1,0 +1,104 @@
+name: Release Binaries
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to attach prebuilt binaries to (e.g. v1.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-binary:
+    name: Build hived (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive_target: linux-x86_64
+          - os: macos-14
+            target: aarch64-apple-darwin
+            archive_target: darwin-arm64
+          - os: macos-14
+            target: x86_64-apple-darwin
+            archive_target: darwin-x86_64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository (SHA-256)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          REF="${{ github.event.inputs.tag != '' && format('refs/tags/{0}', github.event.inputs.tag) || github.ref }}"
+          git init --object-format=sha256 .
+          git remote add origin "https://github.com/${{ github.repository }}.git"
+          AUTH_B64=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')
+          git -c "http.https://github.com/.extraHeader=AUTHORIZATION: basic ${AUTH_B64}" \
+            fetch --no-tags --depth=1 origin "$REF"
+          git checkout --detach FETCH_HEAD
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Build release hived binary
+        run: cargo build --release -p hive-node --target ${{ matrix.target }}
+
+      - name: Package tarball & SHA-256 digest
+        shell: bash
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          OUT_DIR="dist-release"
+          mkdir -p "$OUT_DIR"
+          BIN_PATH="target/${{ matrix.target }}/release/hived"
+          ARCHIVE="hived-${TAG}-${{ matrix.archive_target }}.tar.gz"
+          tar -czf "${OUT_DIR}/${ARCHIVE}" -C "$(dirname "$BIN_PATH")" hived
+          if command -v sha256sum >/dev/null 2>&1; then
+            (cd "$OUT_DIR" && sha256sum "$ARCHIVE" > "${ARCHIVE}.sha256")
+          else
+            (cd "$OUT_DIR" && shasum -a 256 "$ARCHIVE" > "${ARCHIVE}.sha256")
+          fi
+          ls -lh "$OUT_DIR"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hived-${{ matrix.archive_target }}
+          path: dist-release/*
+
+  publish-assets:
+    name: Publish release archives & SHA256SUMS.txt
+    needs: build-binary
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all built archives
+        uses: actions/download-artifact@v4
+        with:
+          path: all-dist
+          merge-multiple: true
+
+      - name: Combine SHA256SUMS.txt and attach to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          cd all-dist
+          cat *.sha256 | sort > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          if ! gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release create "$TAG" --repo "${{ github.repository }}" --title "HIVE MIND ${TAG}" --generate-notes
+          fi
+          gh release upload "$TAG" --repo "${{ github.repository }}" --clobber *.tar.gz SHA256SUMS.txt

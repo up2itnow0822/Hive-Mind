@@ -235,8 +235,127 @@ fn default_top_k() -> usize {
     8
 }
 
-fn default_true() -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FederationMode {
+    /// Zero outbound peer recall, gossip, or FL traffic (strictly sovereign local operation).
+    LocalOnly,
+    /// Outbound peer recall permitted ONLY when the caller explicitly sets `include_peers: true`.
+    ExplicitOptIn,
+    /// Full peer mesh enabled for opted-in peer recall, FL rounds, and background gossip with pinned peers.
+    MeshEnabled,
+}
+
+impl FederationMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::LocalOnly => "local_only",
+            Self::ExplicitOptIn => "explicit_opt_in",
+            Self::MeshEnabled => "mesh_enabled",
+        }
+    }
+
+    pub fn from_str_strict(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "local-only" | "local_only" | "local" => Some(Self::LocalOnly),
+            "explicit-opt-in" | "explicit_opt_in" | "opt-in" | "opt_in" => {
+                Some(Self::ExplicitOptIn)
+            }
+            "mesh" | "mesh-enabled" | "mesh_enabled" => Some(Self::MeshEnabled),
+            _ => None,
+        }
+    }
+}
+
+/// Operator-controlled federation consent policy governing every outbound network boundary.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FederationPolicy {
+    pub mode: FederationMode,
+    pub allow_peer_recall: bool,
+    pub allow_fl_updates: bool,
+    pub allow_gossip: bool,
+    /// When true (default), tags, desired_kind, and session_id are stripped before any outbound peer query.
+    #[serde(default = "default_strip_metadata")]
+    pub strip_query_metadata: bool,
+    pub updated_at: i64,
+    pub updated_by: String,
+}
+
+fn default_strip_metadata() -> bool {
     true
+}
+
+impl FederationPolicy {
+    pub fn local_only() -> Self {
+        Self {
+            mode: FederationMode::LocalOnly,
+            allow_peer_recall: false,
+            allow_fl_updates: false,
+            allow_gossip: false,
+            strip_query_metadata: true,
+            updated_at: now_unix_secs(),
+            updated_by: "default".to_string(),
+        }
+    }
+
+    pub fn explicit_opt_in() -> Self {
+        Self {
+            mode: FederationMode::ExplicitOptIn,
+            allow_peer_recall: true,
+            allow_fl_updates: true,
+            allow_gossip: false,
+            strip_query_metadata: true,
+            updated_at: now_unix_secs(),
+            updated_by: "operator".to_string(),
+        }
+    }
+
+    pub fn mesh_enabled() -> Self {
+        Self {
+            mode: FederationMode::MeshEnabled,
+            allow_peer_recall: true,
+            allow_fl_updates: true,
+            allow_gossip: true,
+            strip_query_metadata: true,
+            updated_at: now_unix_secs(),
+            updated_by: "operator".to_string(),
+        }
+    }
+
+    pub fn for_mode(mode: FederationMode, updated_by: impl Into<String>) -> Self {
+        let mut pol = match mode {
+            FederationMode::LocalOnly => Self::local_only(),
+            FederationMode::ExplicitOptIn => Self::explicit_opt_in(),
+            FederationMode::MeshEnabled => Self::mesh_enabled(),
+        };
+        pol.updated_by = updated_by.into();
+        pol.updated_at = now_unix_secs();
+        pol
+    }
+}
+
+impl Default for FederationPolicy {
+    fn default() -> Self {
+        Self::local_only()
+    }
+}
+
+/// Operator-visible record of every allowed or blocked outbound payload crossing the node boundary.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EgressAuditEntry {
+    pub id: String,
+    pub timestamp: i64,
+    pub direction: String,
+    pub kind: String,
+    pub target_peer: String,
+    pub endpoint: String,
+    pub bytes_sent: usize,
+    pub fields_sent: Vec<String>,
+    pub payload_preview: String,
+    pub metadata_stripped: bool,
+    pub allowed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -256,7 +375,8 @@ pub struct QueryPacket {
     pub sla: SlaBudget,
     #[serde(default = "default_top_k")]
     pub top_k: usize,
-    #[serde(default = "default_true")]
+    /// Strictly local-only by default; callers must explicitly opt into peer recall.
+    #[serde(default)]
     pub include_peers: bool,
 }
 
@@ -271,7 +391,7 @@ impl QueryPacket {
             caller_zone: TrustZone::Local,
             sla: SlaBudget::Standard,
             top_k: 8,
-            include_peers: true,
+            include_peers: false,
         }
     }
 }
@@ -314,6 +434,8 @@ pub struct RecallCoalition {
     pub peers_queried: usize,
     pub latency_ms: f64,
     pub index_strategy: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub federation_blocked_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -426,6 +548,19 @@ pub enum HiveEvent {
     VaccineApplied {
         vaccine_id: String,
         rules_added: usize,
+    },
+    FederationConsentChanged {
+        mode: FederationMode,
+        allow_peer_recall: bool,
+        allow_fl_updates: bool,
+        allow_gossip: bool,
+        strip_query_metadata: bool,
+    },
+    EgressRecorded {
+        kind: String,
+        target_peer: String,
+        bytes_sent: usize,
+        allowed: bool,
     },
 }
 
