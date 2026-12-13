@@ -31,7 +31,7 @@ jobs:
           AUTH_B64=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')
           git -C repo-check -c "http.https://github.com/.extraHeader=AUTHORIZATION: basic ${AUTH_B64}" \
             fetch --no-tags --depth=1 origin "refs/tags/${TAG}"
-          TAG_COMMIT=$(git -C repo-check rev-parse FETCH_HEAD)
+          TAG_COMMIT=$(git -C repo-check rev-parse 'FETCH_HEAD^{commit}')
           echo "Verifying CI/build status for exact tagged commit ${TAG} -> ${TAG_COMMIT}"
           for attempt in $(seq 1 40); do
             STATUS=$(gh api "repos/${{ github.repository }}/commits/${TAG_COMMIT}/check-runs" \
