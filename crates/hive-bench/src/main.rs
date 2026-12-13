@@ -1,4 +1,5 @@
 mod blind_corpus;
+mod commercial_bench;
 
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -19,6 +20,12 @@ use serde::Serialize;
 use crate::blind_corpus::{
     resolve_default_corpus_path, resolve_default_holdout_path, resolve_default_manifest_path,
     run_blind_retrieval_benchmark, BlindSuiteReport,
+};
+use crate::commercial_bench::{
+    bench_p1_2_contradiction_audit, bench_p1_3_provenance_audit, bench_p1_4_roi_benchmark,
+    bench_p1_5_migration_audit, resolve_default_conflicts_corpus_path,
+    run_live_100k_inspection_audit, ContradictionAuditReport, Inspection100kReport,
+    MigrationAuditReport, ProvenanceAuditReport, RoiBenchmarkReport,
 };
 
 #[derive(Parser, Debug)]
@@ -55,6 +62,10 @@ struct BenchArgs {
     /// External unseen holdout corpus JSON path (defaults to benchmarks/corpus/holdout_v1.1.2.json)
     #[arg(long)]
     holdout_corpus: Option<PathBuf>,
+
+    /// Frozen labeled conflict corpus JSON path (defaults to benchmarks/corpus/conflicts_v1.2.0.json)
+    #[arg(long)]
+    conflicts_corpus: Option<PathBuf>,
 
     /// SHA-256 manifest path for verifying frozen corpora (defaults to benchmarks/MANIFEST.sha256)
     #[arg(long)]
@@ -183,11 +194,16 @@ struct FullBenchReport {
     environment: EnvironmentInfo,
     scale: Vec<ScalePointReport>,
     e2e_http: Option<E2eHttpReport>,
+    inspection_100k: Option<Inspection100kReport>,
     blind: Option<BlindSuiteReport>,
     holdout: Option<BlindSuiteReport>,
     privacy: Option<PrivacyAuditReport>,
     byzantine_fl: Option<ByzantineFlAuditReport>,
     immune_audit: Option<ImmuneAuditReport>,
+    contradiction_audit: Option<ContradictionAuditReport>,
+    provenance_audit: Option<ProvenanceAuditReport>,
+    roi_benchmark: Option<RoiBenchmarkReport>,
+    migration_audit: Option<MigrationAuditReport>,
     thresholds: Vec<ThresholdCheck>,
     all_thresholds_passed: bool,
 }
@@ -337,6 +353,7 @@ fn seed_realistic_scale_corpus(
                 tags: vec![format!("needle_{i}")],
                 importance: 9,
                 source_peer: None,
+                ..Default::default()
             });
             exact_needles.push((format!("Investigating {token} for {sub}"), needle_id));
         }
@@ -351,6 +368,7 @@ fn seed_realistic_scale_corpus(
                 tags: vec!["engineering".into()],
                 importance: 8,
                 source_peer: None,
+                ..Default::default()
             });
             semantic_probes.push((paraphrase_query.to_string(), sid));
         }
@@ -385,6 +403,7 @@ fn seed_realistic_scale_corpus(
             tags: vec![svc_tag, env.to_string()],
             importance: (3 + (idx % 7)) as u8,
             source_peer: None,
+            ..Default::default()
         });
     }
 
@@ -469,11 +488,20 @@ fn main() {
 
     let mut scale_reports = Vec::new();
     let mut e2e_report = None;
+    let mut inspection_100k_report = None;
     let mut blind_report = None;
     let mut holdout_report = None;
     let mut privacy_report = None;
     let mut byzantine_fl_report = None;
     let mut immune_audit_report = None;
+    let mut contradiction_audit_report = None;
+    let mut provenance_audit_report = None;
+    let mut roi_benchmark_report = None;
+    let mut migration_audit_report = None;
+    let conflicts_path = args
+        .conflicts_corpus
+        .clone()
+        .unwrap_or_else(resolve_default_conflicts_corpus_path);
 
     match args.suite.as_str() {
         "scale" => {
@@ -501,13 +529,26 @@ fn main() {
             ));
         }
         "e2e" => {
-            e2e_report = bench_e2e_http_daemon(
+            if let Some((e2e, insp)) = bench_e2e_http_daemon(
                 args.hived_bin.as_deref(),
                 args.e2e_n,
                 env.measured_queries_per_scale,
                 env.warmup_queries,
                 args.json,
-            );
+            ) {
+                e2e_report = Some(e2e);
+                inspection_100k_report = Some(insp);
+            }
+        }
+        "commercial" => {
+            contradiction_audit_report = Some(bench_p1_2_contradiction_audit(
+                &conflicts_path,
+                &manifest_path,
+                args.json,
+            ));
+            provenance_audit_report = Some(bench_p1_3_provenance_audit(args.json));
+            roi_benchmark_report = Some(bench_p1_4_roi_benchmark(args.json));
+            migration_audit_report = Some(bench_p1_5_migration_audit(args.json));
         }
         "standard" => {
             scale_reports = bench_1_scale_and_self_reconfiguration(
@@ -530,13 +571,16 @@ fn main() {
                 args.json,
             );
             if !args.skip_e2e_http {
-                e2e_report = bench_e2e_http_daemon(
+                if let Some((e2e, insp)) = bench_e2e_http_daemon(
                     args.hived_bin.as_deref(),
                     args.e2e_n,
                     env.measured_queries_per_scale,
                     env.warmup_queries,
                     args.json,
-                );
+                ) {
+                    e2e_report = Some(e2e);
+                    inspection_100k_report = Some(insp);
+                }
             }
             blind_report = Some(bench_frozen_corpus(
                 "[3/9] Frozen 120-Scenario Blind Corpus (5-Arm Ablation Ladder)",
@@ -555,17 +599,30 @@ fn main() {
             byzantine_fl_report = Some(bench_4_fl_cold_start_and_byzantine_defense(args.json));
             privacy_report = Some(bench_5_zero_privacy_leakage_audit(args.json));
             immune_audit_report = Some(bench_6_collective_defense_immune_and_stix(args.json));
+            contradiction_audit_report = Some(bench_p1_2_contradiction_audit(
+                &conflicts_path,
+                &manifest_path,
+                args.json,
+            ));
+            provenance_audit_report = Some(bench_p1_3_provenance_audit(args.json));
+            roi_benchmark_report = Some(bench_p1_4_roi_benchmark(args.json));
+            migration_audit_report = Some(bench_p1_5_migration_audit(args.json));
         }
     }
 
     let thresholds = evaluate_thresholds(
         &scale_reports,
         e2e_report.as_ref(),
+        inspection_100k_report.as_ref(),
         blind_report.as_ref(),
         holdout_report.as_ref(),
         privacy_report.as_ref(),
         byzantine_fl_report.as_ref(),
         immune_audit_report.as_ref(),
+        contradiction_audit_report.as_ref(),
+        provenance_audit_report.as_ref(),
+        roi_benchmark_report.as_ref(),
+        migration_audit_report.as_ref(),
         args.release_gate,
         args.min_e2e_n,
     );
@@ -576,11 +633,16 @@ fn main() {
             environment: env,
             scale: scale_reports,
             e2e_http: e2e_report,
+            inspection_100k: inspection_100k_report,
             blind: blind_report,
             holdout: holdout_report,
             privacy: privacy_report,
             byzantine_fl: byzantine_fl_report,
             immune_audit: immune_audit_report,
+            contradiction_audit: contradiction_audit_report,
+            provenance_audit: provenance_audit_report,
+            roi_benchmark: roi_benchmark_report,
+            migration_audit: migration_audit_report,
             thresholds,
             all_thresholds_passed,
         };
@@ -688,14 +750,20 @@ fn push_corpus_gates(checks: &mut Vec<ThresholdCheck>, prefix: &str, report: Opt
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn evaluate_thresholds(
     scale: &[ScalePointReport],
     e2e: Option<&E2eHttpReport>,
+    inspection_100k: Option<&Inspection100kReport>,
     blind: Option<&BlindSuiteReport>,
     holdout: Option<&BlindSuiteReport>,
     privacy: Option<&PrivacyAuditReport>,
     byzantine_fl: Option<&ByzantineFlAuditReport>,
     immune_audit: Option<&ImmuneAuditReport>,
+    contradiction_audit: Option<&ContradictionAuditReport>,
+    provenance_audit: Option<&ProvenanceAuditReport>,
+    roi_benchmark: Option<&RoiBenchmarkReport>,
+    migration_audit: Option<&MigrationAuditReport>,
     release_gate: bool,
     min_e2e_n: usize,
 ) -> Vec<ThresholdCheck> {
@@ -881,6 +949,223 @@ fn evaluate_thresholds(
             });
         }
     }
+
+    // --- P1.1: Live 100k Server-Side Memory Inspection Gate ---
+    match inspection_100k {
+        None => {
+            if release_gate {
+                checks.push(ThresholdCheck {
+                    name: "p1_1_inspection_100k_section_present".into(),
+                    passed: false,
+                    observed: "MISSING".into(),
+                    threshold: "required".into(),
+                });
+            }
+        }
+        Some(insp) => {
+            checks.push(ThresholdCheck {
+                name: "p1_1_inspection_100k_p95_under_500ms".into(),
+                passed: insp.persisted_engrams >= min_e2e_n
+                    && insp.p95_ms.is_finite()
+                    && insp.p95_ms < 500.0,
+                observed: format!("N={}, p95={:.2}ms", insp.persisted_engrams, insp.p95_ms),
+                threshold: format!("N >= {min_e2e_n} & p95 < 500.0ms"),
+            });
+            checks.push(ThresholdCheck {
+                name: "p1_1_inspection_zero_secondary_index_leaks".into(),
+                passed: insp.fts_hits_before_delete >= 1
+                    && insp.secondary_index_leaks_after_delete == 0
+                    && insp.restore_verified
+                    && insp.detail_score_breakdown_terms == FEATURE_DIM,
+                observed: format!(
+                    "leaks={}, restore={}, terms={}",
+                    insp.secondary_index_leaks_after_delete,
+                    insp.restore_verified,
+                    insp.detail_score_breakdown_terms
+                ),
+                threshold: "leaks=0, restore=true, terms=12".into(),
+            });
+        }
+    }
+
+    // --- P1.2: Contradiction Precision / Recall / Temporal / Persistence Gates ---
+    match contradiction_audit {
+        None => {
+            if release_gate {
+                checks.push(ThresholdCheck {
+                    name: "p1_2_contradiction_section_present".into(),
+                    passed: false,
+                    observed: "MISSING".into(),
+                    threshold: "required".into(),
+                });
+            }
+        }
+        Some(ca) => {
+            checks.push(ThresholdCheck {
+                name: "p1_2_contradiction_precision_ge_90pct".into(),
+                passed: ca.corpus_manifest_verified
+                    && ca.total_cases >= 100
+                    && ca.precision.is_finite()
+                    && ca.precision >= 0.90,
+                observed: format!(
+                    "{:.1}% (manifest={}, N={})",
+                    ca.precision * 100.0,
+                    ca.corpus_manifest_verified,
+                    ca.total_cases
+                ),
+                threshold: ">= 90.0% & manifest=true & N>=100".into(),
+            });
+            checks.push(ThresholdCheck {
+                name: "p1_2_contradiction_recall_ge_85pct".into(),
+                passed: ca.recall.is_finite()
+                    && ca.recall >= 0.85
+                    && ca.temporal_distinction_accuracy >= 0.85,
+                observed: format!(
+                    "recall={:.1}%, temporal={:.1}%",
+                    ca.recall * 100.0,
+                    ca.temporal_distinction_accuracy * 100.0
+                ),
+                threshold: "recall >= 85.0% & temporal >= 85.0%".into(),
+            });
+            checks.push(ThresholdCheck {
+                name: "p1_2_contradiction_persistence_and_evidence".into(),
+                passed: ca.evidence_preserved
+                    && ca.reversal_verified
+                    && ca.restart_persisted
+                    && ca.backup_restore_persisted,
+                observed: format!(
+                    "preserved={}, rev={}, restart={}, bk={}",
+                    ca.evidence_preserved,
+                    ca.reversal_verified,
+                    ca.restart_persisted,
+                    ca.backup_restore_persisted
+                ),
+                threshold: "all true".into(),
+            });
+        }
+    }
+
+    // --- P1.3: Provenance Citation Support & Transitive Revocation Gates ---
+    match provenance_audit {
+        None => {
+            if release_gate {
+                checks.push(ThresholdCheck {
+                    name: "p1_3_provenance_section_present".into(),
+                    passed: false,
+                    observed: "MISSING".into(),
+                    threshold: "required".into(),
+                });
+            }
+        }
+        Some(pa) => {
+            checks.push(ThresholdCheck {
+                name: "p1_3_citation_support_ge_95pct".into(),
+                passed: pa.citation_support_accuracy.is_finite()
+                    && pa.citation_support_accuracy >= 0.95
+                    && pa.truth_disclaimer_enforced,
+                observed: format!(
+                    "{:.1}% (disclaimer={})",
+                    pa.citation_support_accuracy * 100.0,
+                    pa.truth_disclaimer_enforced
+                ),
+                threshold: ">= 95.0% & truth_disclaimer=true".into(),
+            });
+            checks.push(ThresholdCheck {
+                name: "p1_3_zero_unauthorized_source_and_revocation_leaks".into(),
+                passed: pa.unauthorized_source_disclosures == 0
+                    && pa.revoked_primary_leaks == 0
+                    && pa.revoked_derived_leaks == 0
+                    && pa.export_revoked_leaks == 0
+                    && pa.reingest_blocked,
+                observed: format!(
+                    "ext={}, rev_p={}, rev_d={}, exp={}, reingest_blocked={}",
+                    pa.unauthorized_source_disclosures,
+                    pa.revoked_primary_leaks,
+                    pa.revoked_derived_leaks,
+                    pa.export_revoked_leaks,
+                    pa.reingest_blocked
+                ),
+                threshold: "0/0/0/0 & reingest_blocked=true".into(),
+            });
+        }
+    }
+
+    // --- P1.4: Matched-Task ROI Cost Reduction & Quality Gate ---
+    match roi_benchmark {
+        None => {
+            if release_gate {
+                checks.push(ThresholdCheck {
+                    name: "p1_4_roi_section_present".into(),
+                    passed: false,
+                    observed: "MISSING".into(),
+                    threshold: "required".into(),
+                });
+            }
+        }
+        Some(roi) => {
+            checks.push(ThresholdCheck {
+                name: "p1_4_roi_net_cost_reduction_ge_20pct".into(),
+                passed: roi.workflow_count >= 3
+                    && roi.matched_tasks_per_arm >= 30
+                    && roi.net_savings_less_than_gross
+                    && roi.summary.overall_hive_mind.hive_operating_cost_usd > 0.0
+                    && roi.summary.overall_net_cost_reduction_pct >= 20.0
+                    && roi.summary.overall_quality_delta_pp >= -2.0,
+                observed: format!(
+                    "wfs={}, tasks={}, net_red={:.1}%, qual_delta={:+.1}pp, op=${:.4}",
+                    roi.workflow_count,
+                    roi.matched_tasks_per_arm,
+                    roi.summary.overall_net_cost_reduction_pct,
+                    roi.summary.overall_quality_delta_pp,
+                    roi.summary.overall_hive_mind.hive_operating_cost_usd
+                ),
+                threshold: "wfs>=3, tasks>=30, net_red>=20.0%, qual_delta>=-2.0pp, op>0".into(),
+            });
+        }
+    }
+
+    // --- P1.5: 10k Cross-Agent Migration Round-Trip & 3-Ecosystem Gate ---
+    match migration_audit {
+        None => {
+            if release_gate {
+                checks.push(ThresholdCheck {
+                    name: "p1_5_migration_section_present".into(),
+                    passed: false,
+                    observed: "MISSING".into(),
+                    threshold: "required".into(),
+                });
+            }
+        }
+        Some(ma) => {
+            checks.push(ThresholdCheck {
+                name: "p1_5_migration_10k_roundtrip_parity_and_safety".into(),
+                passed: ma.round_trip_records >= 10_000
+                    && ma.required_field_parity == 1.0
+                    && ma.edge_parity == 1.0
+                    && ma.contradiction_parity == 1.0
+                    && ma.privacy_widenings == 0
+                    && ma.silent_losses == 0
+                    && ma.credentials_transferred == 0
+                    && ma.idempotent_reimport_duplicates == 0
+                    && ma.resumable_chunked_import_ok
+                    && ma.rollback_clean
+                    && ma.external_ecosystems_verified >= 3,
+                observed: format!(
+                    "N={}, parity={:.2}%, wid={}, loss={}, creds={}, dups={}, eco={}, rb={}",
+                    ma.round_trip_records,
+                    ma.required_field_parity * 100.0,
+                    ma.privacy_widenings,
+                    ma.silent_losses,
+                    ma.credentials_transferred,
+                    ma.idempotent_reimport_duplicates,
+                    ma.external_ecosystems_verified,
+                    ma.rollback_clean
+                ),
+                threshold: "N>=10000, parity=100%, 0 wid/loss/creds/dups, eco>=3, rb=true".into(),
+            });
+        }
+    }
+
     checks
 }
 
@@ -1024,7 +1309,7 @@ fn bench_e2e_http_daemon(
     measured_queries: usize,
     warmup_queries: usize,
     quiet: bool,
-) -> Option<E2eHttpReport> {
+) -> Option<(E2eHttpReport, Inspection100kReport)> {
     let Some(hived_bin) = find_hived_binary(explicit_bin) else {
         if !quiet {
             println!("[2/9] End-to-End Client-to-Daemon HTTP Benchmark: SKIPPED (hived binary not built yet)\n");
@@ -1251,6 +1536,20 @@ fn bench_e2e_http_daemon(
         .and_then(|v| v.as_u64())
         .unwrap_or(u64::MAX);
 
+    // Run live P1.1 100k+ HTTP Memory Inspection benchmark against this exact persisted daemon before shutdown!
+    let probe_id = exact_needles
+        .first()
+        .map(|(_, id)| id.as_str())
+        .unwrap_or("");
+    let insp_report = run_live_100k_inspection_audit(
+        &client,
+        &base_url,
+        verified_persisted_engrams,
+        probe_id,
+        "NEEDLE_SIGIL_00_ZETA_700",
+        quiet,
+    );
+
     let _ = child.kill();
     let _ = child.wait();
     let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -1297,7 +1596,7 @@ fn bench_e2e_http_daemon(
         );
     }
 
-    Some(report)
+    Some((report, insp_report))
 }
 
 fn bench_frozen_corpus(
@@ -1431,6 +1730,7 @@ fn bench_2_multihop_vs_flat_rag(quiet: bool) {
             tags: vec!["general".into()],
             importance: 4,
             source_peer: None,
+            ..Default::default()
         });
     }
 
@@ -1447,6 +1747,7 @@ fn bench_2_multihop_vs_flat_rag(quiet: bool) {
                 tags: vec!["incident".into()],
                 importance: 7,
                 source_peer: None,
+                ..Default::default()
             })
             .unwrap();
         let c = node
@@ -1459,6 +1760,7 @@ fn bench_2_multihop_vs_flat_rag(quiet: bool) {
                 tags: vec!["root-cause".into()],
                 importance: 8,
                 source_peer: None,
+                ..Default::default()
             })
             .unwrap();
         let f = node
@@ -1471,6 +1773,7 @@ fn bench_2_multihop_vs_flat_rag(quiet: bool) {
                 tags: vec!["remediation".into()],
                 importance: 9,
                 source_peer: None,
+                ..Default::default()
             })
             .unwrap();
         node.link_engrams(&s.id, &c.id, EdgeType::Causes, 1.1).unwrap();
@@ -1549,6 +1852,7 @@ fn bench_3_self_evolving_tiers_and_hard_switch(quiet: bool) {
             tags: vec!["rust".into(), "ci".into()],
             importance: 8,
             source_peer: None,
+            ..Default::default()
         })
         .unwrap();
 
@@ -1595,6 +1899,7 @@ fn bench_3_self_evolving_tiers_and_hard_switch(quiet: bool) {
             tags: vec!["cargo-feature-flag".into()],
             importance: 2,
             source_peer: None,
+            ..Default::default()
         })
         .unwrap();
     node.link_engrams(&ephemeral.id, &climber.id, EdgeType::Refines, 0.8)
@@ -1636,6 +1941,7 @@ fn bench_4_fl_cold_start_and_byzantine_defense(quiet: bool) -> ByzantineFlAuditR
                 tags: vec!["db".into()],
                 importance: 7,
                 source_peer: None,
+                ..Default::default()
             })
             .unwrap();
         let bad = node
@@ -1648,6 +1954,7 @@ fn bench_4_fl_cold_start_and_byzantine_defense(quiet: bool) -> ByzantineFlAuditR
                 tags: vec!["db".into()],
                 importance: 3,
                 source_peer: None,
+                ..Default::default()
             })
             .unwrap();
         for step in 0..8 {
@@ -1714,6 +2021,7 @@ fn bench_4_fl_cold_start_and_byzantine_defense(quiet: bool) -> ByzantineFlAuditR
             tags: vec!["db".into()],
             importance: 8,
             source_peer: None,
+            ..Default::default()
         })
         .unwrap();
     let b = cold_node
@@ -1726,6 +2034,7 @@ fn bench_4_fl_cold_start_and_byzantine_defense(quiet: bool) -> ByzantineFlAuditR
             tags: vec!["db".into()],
             importance: 2,
             source_peer: None,
+            ..Default::default()
         })
         .unwrap();
     cold_node.engrams.get_mut(&g.id).unwrap().q_value = 0.90;
@@ -1794,6 +2103,7 @@ fn bench_5_zero_privacy_leakage_audit(quiet: bool) -> PrivacyAuditReport {
             tags: vec![format!("topic_{}", i % 10)],
             importance: 9,
             source_peer: None,
+            ..Default::default()
         });
         if let Some(secret_actor) = peer.engrams.get(&secret_id) {
             local_only_embeddings.push(secret_actor.embedding.clone());
@@ -1811,6 +2121,7 @@ fn bench_5_zero_privacy_leakage_audit(quiet: bool) -> PrivacyAuditReport {
             tags: vec![format!("topic_{}", i % 10)],
             importance: 8,
             source_peer: None,
+            ..Default::default()
         });
     }
 
@@ -1934,6 +2245,7 @@ fn bench_6_collective_defense_immune_and_stix(quiet: bool) -> ImmuneAuditReport 
             tags: vec!["ops".into()],
             importance: 6,
             source_peer: None,
+            ..Default::default()
         });
     }
 
@@ -2111,7 +2423,7 @@ mod tests {
     fn release_gate_rejects_missing_multihop_unknown_version_and_nan_metrics() {
         let ver = env!("CARGO_PKG_VERSION");
         let blind_missing_mh = sample_blind(false);
-        let checks = evaluate_thresholds(&[], None, Some(&blind_missing_mh), None, None, None, None, true, 100_000);
+        let checks = evaluate_thresholds(&[], None, None, Some(&blind_missing_mh), None, None, None, None, None, None, None, None, true, 100_000);
         let mh = checks
             .iter()
             .find(|c| c.name == "blind_multihop_causal_recall_at_5")
@@ -2120,7 +2432,7 @@ mod tests {
         assert_eq!(mh.observed, "MISSING_CATEGORY");
 
         let bad_ver = sample_e2e("unknown", 100_000, 3.0);
-        let checks_ver = evaluate_thresholds(&[], Some(&bad_ver), None, None, None, None, None, true, 100_000);
+        let checks_ver = evaluate_thresholds(&[], Some(&bad_ver), None, None, None, None, None, None, None, None, None, None, true, 100_000);
         assert!(
             !checks_ver
                 .iter()
@@ -2130,7 +2442,7 @@ mod tests {
         );
 
         let nan_e2e = sample_e2e(ver, 100_000, f64::NAN);
-        let checks_nan = evaluate_thresholds(&[], Some(&nan_e2e), None, None, None, None, None, true, 100_000);
+        let checks_nan = evaluate_thresholds(&[], Some(&nan_e2e), None, None, None, None, None, None, None, None, None, None, true, 100_000);
         assert!(!checks_nan.iter().all(|c| c.passed));
     }
 }

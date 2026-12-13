@@ -1,12 +1,35 @@
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::embeddings::{cosine_f32, lexical_overlap, QuantizedVec};
 use crate::stigmergy::StigmergyField;
 use crate::tiers::{HardSwitchRequest, TierEvolutionPolicy, TierSnapshot, TierTransition};
 use crate::types::{
-    now_unix_secs, EdgeType, EngramEdge, HiveResult, MemoryKind, MemoryTier, PrivacyTier,
-    TrustZone, FEATURE_DIM,
+    now_unix_secs, EdgeType, EngramEdge, FeatureContribution, HiveResult, MemoryKind,
+    MemoryProvenance, MemoryTier, PrivacyTier, ReinforcementRecord, ScoreBreakdown, SourceType,
+    TierHistoryEntry, TrustZone, FEATURE_DIM,
 };
+
+pub const FEATURE_NAMES: [&str; FEATURE_DIM] = [
+    "semantic_similarity",
+    "lexical_and_tag_overlap",
+    "memrl_q_utility",
+    "recency_decay",
+    "spreading_activation_and_stigmergy",
+    "importance",
+    "provenance_trust",
+    "contradiction_penalty",
+    "redundancy_penalty",
+    "privacy_friction",
+    "kind_alignment",
+    "bias",
+];
+
+pub fn sha256_hex_str(text: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(text.as_bytes());
+    hex::encode(hasher.finalize())
+}
 
 /// Default federated micro-policy weights over the 12 actor features.
 /// Tuned as a sensible cold-start prior; refined continuously via MemRL + Federated Learning.
@@ -83,6 +106,18 @@ pub struct EngramActor {
 
     // Outgoing associative links (bounded out-degree via synaptic pruning)
     pub edges: Vec<EngramEdge>,
+
+    // v1.2.0 Commercial explainability, provenance, reversible deletion & supersession state
+    #[serde(default)]
+    pub provenance: MemoryProvenance,
+    #[serde(default)]
+    pub deleted_at: Option<i64>,
+    #[serde(default)]
+    pub superseded_by: Option<String>,
+    #[serde(default)]
+    pub reinforcement_history: Vec<ReinforcementRecord>,
+    #[serde(default)]
+    pub tier_history: Vec<TierHistoryEntry>,
 }
 
 impl EngramActor {
@@ -113,6 +148,23 @@ impl EngramActor {
         let tier_locked = effective_tier == MemoryTier::Perm;
         let max_priv = TierEvolutionPolicy::max_privacy_for_tier(effective_tier);
         let capped_privacy = privacy_tier.min(max_priv);
+        let content_digest = sha256_hex_str(&content);
+        let default_provenance = MemoryProvenance {
+            source_id: format!("manual:{id}"),
+            source_type: SourceType::Manual,
+            source_uri: None,
+            content_digest,
+            revision: None,
+            acquired_at: now,
+            location: None,
+            author_agent: "local_caller".to_string(),
+            derived_from_ids: Vec::new(),
+            is_inferred: false,
+            revoked: false,
+            revoked_at: None,
+            revoked_reason: None,
+            verification_status: "recorded_origin_unverified_truth".to_string(),
+        };
         Self {
             id,
             node_id,
@@ -140,6 +192,18 @@ impl EngramActor {
             last_activated_at: now,
             last_tier_change_at: now,
             edges: Vec::new(),
+            provenance: default_provenance,
+            deleted_at: None,
+            superseded_by: None,
+            reinforcement_history: Vec::new(),
+            tier_history: vec![TierHistoryEntry {
+                timestamp: now,
+                from_tier: effective_tier,
+                to_tier: effective_tier,
+                reason: "initial_ingest".to_string(),
+                actor: "system".to_string(),
+                hard_switch: false,
+            }],
         }
     }
 
@@ -264,7 +328,7 @@ impl EngramActor {
     /// memories from unrelated topics cannot hijack fresh queries, while still deciding rank decisively
     /// among relevant competing memories.
     pub fn compute_bid(&self, features: &[f32; FEATURE_DIM], theta_fed: &[f32; FEATURE_DIM]) -> f32 {
-        if !self.is_active || self.quarantined {
+        if !self.is_active || self.quarantined || self.deleted_at.is_some() || self.provenance.revoked {
             return 0.0;
         }
         let relevance = (features[0] + 0.65 * features[1] + 0.75 * features[4]).clamp(0.0, 1.5);
@@ -282,6 +346,90 @@ impl EngramActor {
             logit += term;
         }
         sigmoid(logit)
+    }
+
+    /// Computes both the exact bid score AND a structured per-feature explanation (`ScoreBreakdown`).
+    pub fn compute_bid_with_breakdown(
+        &self,
+        features: &[f32; FEATURE_DIM],
+        theta_fed: &[f32; FEATURE_DIM],
+    ) -> (f32, ScoreBreakdown) {
+        if !self.is_active || self.quarantined || self.deleted_at.is_some() || self.provenance.revoked {
+            let reason = if self.provenance.revoked {
+                "suppressed: source revoked"
+            } else if self.deleted_at.is_some() {
+                "suppressed: soft-deleted"
+            } else if self.quarantined {
+                "suppressed: quarantined"
+            } else {
+                "suppressed: archived/inactive"
+            };
+            return (
+                0.0,
+                ScoreBreakdown {
+                    contributions: Vec::new(),
+                    raw_logit: f32::NEG_INFINITY,
+                    final_bid_score: 0.0,
+                    relevance_gate: 0.0,
+                    explanation: reason.to_string(),
+                },
+            );
+        }
+        let relevance = (features[0] + 0.65 * features[1] + 0.75 * features[4]).clamp(0.0, 1.5);
+        let rel_gate = (relevance / 0.35).clamp(0.08, 1.0);
+        let mut logit = 0.0_f32;
+        let mut contributions = Vec::with_capacity(FEATURE_DIM);
+        for i in 0..FEATURE_DIM {
+            let eff_weight = match i {
+                2 | 3 | 5 | 6 | 10 => (theta_fed[i] + self.local_delta[i]) * rel_gate,
+                11 => theta_fed[11] + self.local_delta[11] * rel_gate,
+                _ => theta_fed[i] + self.local_delta[i],
+            };
+            let term = eff_weight * features[i];
+            logit += term;
+            contributions.push(FeatureContribution {
+                name: FEATURE_NAMES[i].to_string(),
+                raw_value: features[i],
+                weight: eff_weight,
+                contribution: term,
+            });
+        }
+        let score = sigmoid(logit);
+        let mut drivers: Vec<&FeatureContribution> = contributions
+            .iter()
+            .filter(|c| c.name != "bias" && c.contribution.abs() >= 0.05)
+            .collect();
+        drivers.sort_by(|a, b| b.contribution.abs().total_cmp(&a.contribution.abs()));
+        let top_parts: Vec<String> = drivers
+            .into_iter()
+            .take(4)
+            .map(|c| format!("{}={:+.2}", c.name, c.contribution))
+            .collect();
+        let mut explanation = format!(
+            "bid={:.3} (rel_gate={:.2}; Q={:.2}; tier={}): {}",
+            score,
+            rel_gate,
+            self.q_value,
+            self.tier.as_str(),
+            if top_parts.is_empty() {
+                "baseline_prior".to_string()
+            } else {
+                top_parts.join(", ")
+            }
+        );
+        if let Some(ref sup) = self.superseded_by {
+            explanation.push_str(&format!(" [superseded_by={sup}]"));
+        }
+        (
+            score,
+            ScoreBreakdown {
+                contributions,
+                raw_logit: logit,
+                final_bid_score: score,
+                relevance_gate: rel_gate,
+                explanation,
+            },
+        )
     }
 
     /// Generates outgoing spreading-activation messages weighted by edge weight,
@@ -345,8 +493,34 @@ impl EngramActor {
         alpha_q: f32,
         lr_local: f32,
     ) -> [f32; FEATURE_DIM] {
-        let target = ((reward.clamp(-1.0, 1.0)) + 1.0) * 0.5;
+        self.apply_feedback_with_context(features, bid_score, reward, alpha_q, lr_local, "default-session", "memrl_feedback")
+    }
+
+    pub fn apply_feedback_with_context(
+        &mut self,
+        features: &[f32; FEATURE_DIM],
+        bid_score: f32,
+        reward: f32,
+        alpha_q: f32,
+        lr_local: f32,
+        session_id: &str,
+        reason: &str,
+    ) -> [f32; FEATURE_DIM] {
+        let clamped_reward = reward.clamp(-1.0, 1.0);
+        let q_before = self.q_value;
+        let target = (clamped_reward + 1.0) * 0.5;
         self.q_value = (self.q_value + alpha_q * (target - self.q_value)).clamp(0.01, 0.99);
+        self.reinforcement_history.push(ReinforcementRecord {
+            timestamp: now_unix_secs(),
+            reward: clamped_reward,
+            q_before,
+            q_after: self.q_value,
+            session_id: session_id.to_string(),
+            reason: reason.to_string(),
+        });
+        if self.reinforcement_history.len() > 32 {
+            self.reinforcement_history.remove(0);
+        }
 
         // Logistic regression gradient wrt weights: (y - b) * x (ascent direction)
         let err = target - bid_score.clamp(0.0, 1.0);
@@ -435,6 +609,17 @@ impl EngramActor {
         let max_priv = TierEvolutionPolicy::max_privacy_for_tier(self.tier);
         if self.privacy_tier > max_priv {
             self.privacy_tier = max_priv;
+        }
+        self.tier_history.push(TierHistoryEntry {
+            timestamp: now,
+            from_tier: trans.from,
+            to_tier: trans.to,
+            reason: trans.reason.clone(),
+            actor: if trans.hard_switch { "operator" } else { "autonomous_policy" }.to_string(),
+            hard_switch: trans.hard_switch,
+        });
+        if self.tier_history.len() > 32 {
+            self.tier_history.remove(0);
         }
     }
 

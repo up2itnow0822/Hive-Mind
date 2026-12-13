@@ -39,6 +39,7 @@ import sys
 
 EXPECTED_BLIND_KEY = "corpus/blind_v1.1.1.json"
 EXPECTED_HOLDOUT_KEY = "corpus/holdout_v1.1.2.json"
+EXPECTED_CONFLICTS_KEY = "corpus/conflicts_v1.2.0.json"
 PRESCRIBED_SCALE_LADDER = (1_000, 10_000, 50_000, 100_000)
 MANDATORY_ARMS = (
     "flat_text_only",
@@ -183,6 +184,22 @@ def load_corpus_specs(benchmarks_dir: str, manifest: dict) -> dict:
             "total_scenarios": len(scenarios),
             "background_distractors": len(distractors),
             "category_counts": cat_counts,
+        }
+    conflicts_full = os.path.join(benchmarks_dir, EXPECTED_CONFLICTS_KEY)
+    if os.path.isfile(conflicts_full):
+        actual_sha = sha256_file(conflicts_full)
+        if manifest and manifest.get(EXPECTED_CONFLICTS_KEY) and actual_sha != manifest[EXPECTED_CONFLICTS_KEY]:
+            raise ValueError(
+                f"On-disk corpus '{EXPECTED_CONFLICTS_KEY}' SHA-256 mismatch: expected {manifest[EXPECTED_CONFLICTS_KEY]}, got {actual_sha}"
+            )
+        with open(conflicts_full, "r", encoding="utf-8") as f:
+            c_json = json.load(f)
+        c_cases = c_json.get("cases", [])
+        kind_counts = dict(Counter(c["expected_kind"] for c in c_cases))
+        specs[EXPECTED_CONFLICTS_KEY] = {
+            "sha256": actual_sha,
+            "total_cases": len(c_cases),
+            "kind_counts": kind_counts,
         }
     return specs
 
@@ -341,7 +358,7 @@ def validate_latency_and_qps(
 
     if qps_f > max_producer_qps:
         errors.append(
-            f"{label}.qps ({qps_f:.6g}) exceeds benchmark producer cap {max_producer_qps:.6g} "
+            f"{label}.qps ({qps_f:.17g}) exceeds benchmark producer cap {max_producer_qps:.17g} "
             f"(N={n_queries}, minimum clamped duration 1e-6 s)"
         )
         return
@@ -1113,6 +1130,17 @@ def validate_evidence(
                 "dry_run=true, fp=0, blocked=100%, STIX=2.1, OSV=1.6.0",
             )
 
+    # 7b. Commercial P1.1–P1.5 sections (mandatory for v1.2.0+, optional for historical v1.1.x bundles)
+    ver_parts = tuple(int(p) for p in expected_ver.split(".")[:3] if p.isdigit())
+    require_commercial = ver_parts >= (1, 2, 0) or any(
+        data.get(k) is not None
+        for k in ("inspection_100k", "contradiction_audit", "provenance_audit", "roi_benchmark", "migration_audit")
+    )
+    if require_commercial:
+        validate_commercial_sections(
+            data, min_e2e_n, manifest, corpus_specs, errors, expected_thresholds
+        )
+
     # 8. Exact canonical threshold set + EXACT (passed, observed, threshold) triple reconciliation!
     thresholds = data.get("thresholds")
     if not isinstance(thresholds, list) or len(thresholds) == 0:
@@ -1171,10 +1199,267 @@ def validate_evidence(
     return errors
 
 
+def validate_commercial_sections(
+    data: dict,
+    min_e2e_n: int,
+    manifest: dict,
+    corpus_specs: dict,
+    errors: list,
+    expected_thresholds: dict,
+):
+    # P1.1: Live 100k Server-Side Memory Inspection
+    insp = data.get("inspection_100k")
+    if not isinstance(insp, dict):
+        errors.append("Mandatory commercial section 'inspection_100k' missing")
+    else:
+        pn = insp.get("persisted_engrams")
+        mq = insp.get("measured_queries")
+        p50 = to_finite_float(insp.get("p50_ms"))
+        p95 = to_finite_float(insp.get("p95_ms"))
+        pmax = to_finite_float(insp.get("max_ms"))
+        fts_b = insp.get("fts_hits_before_delete")
+        fts_a = insp.get("fts_hits_after_delete")
+        rec_a = insp.get("recall_hits_after_delete")
+        leaks = insp.get("secondary_index_leaks_after_delete")
+        rest = insp.get("restore_verified")
+        terms = insp.get("detail_score_breakdown_terms")
+        if not is_bounded_int(pn, min_e2e_n, MAX_POPULATION_N):
+            errors.append(f"inspection_100k.persisted_engrams must be >= {min_e2e_n}, got {safe_repr(pn)}")
+        if not is_bounded_int(mq, 20, MAX_MEASURED_QUERIES):
+            errors.append(f"inspection_100k.measured_queries must be >= 20, got {safe_repr(mq)}")
+        if p50 is None or p95 is None or pmax is None or not (0.0 < p50 <= p95 <= pmax):
+            errors.append(f"inspection_100k latency quantiles invalid/out-of-order: p50={p50} p95={p95} max={pmax}")
+        elif p95 >= 500.0:
+            errors.append(f"inspection_100k.p95_ms ({p95:.2f}ms) violates < 500.0ms gate")
+        if not is_bounded_int(fts_b, 1, MAX_POPULATION_N):
+            errors.append(f"inspection_100k.fts_hits_before_delete must be >= 1, got {safe_repr(fts_b)}")
+        for k, v in (("fts_hits_after_delete", fts_a), ("recall_hits_after_delete", rec_a), ("secondary_index_leaks_after_delete", leaks)):
+            if not is_exact_int(v) or v != 0:
+                errors.append(f"inspection_100k.{k} must be 0, got {safe_repr(v)}")
+        if rest is not True:
+            errors.append(f"inspection_100k.restore_verified must be true, got {safe_repr(rest)}")
+        if not is_exact_int(terms) or terms != 12:
+            errors.append(f"inspection_100k.detail_score_breakdown_terms must be 12, got {safe_repr(terms)}")
+        if is_exact_int(pn) and p95 is not None:
+            expected_thresholds["p1_1_inspection_100k_p95_under_500ms"] = (
+                pn >= min_e2e_n and p95 < 500.0,
+                f"N={pn}, p95={p95:.2f}ms",
+                f"N >= {min_e2e_n} & p95 < 500.0ms",
+            )
+        if is_exact_int(fts_b) and is_exact_int(leaks) and isinstance(rest, bool) and is_exact_int(terms):
+            expected_thresholds["p1_1_inspection_zero_secondary_index_leaks"] = (
+                fts_b >= 1 and leaks == 0 and rest is True and terms == 12,
+                f"leaks={leaks}, restore={'true' if rest else 'false'}, terms={terms}",
+                "leaks=0, restore=true, terms=12",
+            )
+
+    # P1.2: Contradiction Detection & Persistence Audit
+    ca = data.get("contradiction_audit")
+    if not isinstance(ca, dict):
+        errors.append("Mandatory commercial section 'contradiction_audit' missing")
+    else:
+        csha = ca.get("corpus_sha256")
+        cmv = ca.get("corpus_manifest_verified")
+        tc = ca.get("total_cases")
+        tp, fp, fn_, tn = ca.get("true_positives"), ca.get("false_positives"), ca.get("false_negatives"), ca.get("true_negatives")
+        prec = to_finite_float(ca.get("precision"))
+        rec = to_finite_float(ca.get("recall"))
+        t_acc = to_finite_float(ca.get("temporal_distinction_accuracy"))
+        if cmv is not True:
+            errors.append("contradiction_audit.corpus_manifest_verified must be true")
+        if not isinstance(csha, str) or len(csha) != 64:
+            errors.append("contradiction_audit.corpus_sha256 invalid")
+        elif manifest and EXPECTED_CONFLICTS_KEY in manifest and csha != manifest[EXPECTED_CONFLICTS_KEY]:
+            errors.append("contradiction_audit.corpus_sha256 does not match MANIFEST.sha256")
+        cspec = corpus_specs.get(EXPECTED_CONFLICTS_KEY) if corpus_specs else None
+        if not is_bounded_int(tc, 100, MAX_SCENARIO_COUNT):
+            errors.append(f"contradiction_audit.total_cases must be >= 100, got {safe_repr(tc)}")
+        elif cspec and tc != cspec["total_cases"]:
+            errors.append(f"contradiction_audit.total_cases ({tc}) != disk corpus ({cspec['total_cases']})")
+        if all(is_bounded_int(x, 0, MAX_SCENARIO_COUNT) for x in (tp, fp, fn_, tn)):
+            if is_exact_int(tc) and tp + fp + fn_ + tn != tc:
+                errors.append(f"contradiction_audit confusion matrix sum != total_cases ({tc})")
+            exp_p = tp / (tp + fp) if (tp + fp) > 0 else 0.0
+            exp_r = tp / (tp + fn_) if (tp + fn_) > 0 else 0.0
+            if prec is None or abs(prec - exp_p) > 1e-6:
+                errors.append(f"contradiction_audit.precision ({prec}) disagrees with tp/(tp+fp) ({exp_p})")
+            if rec is None or abs(rec - exp_r) > 1e-6:
+                errors.append(f"contradiction_audit.recall ({rec}) disagrees with tp/(tp+fn) ({exp_r})")
+        else:
+            errors.append("contradiction_audit confusion matrix counts must be bounded non-negative integers")
+        if prec is None or prec < 0.90:
+            errors.append(f"contradiction_audit.precision must be >= 0.90, got {prec}")
+        if rec is None or rec < 0.85:
+            errors.append(f"contradiction_audit.recall must be >= 0.85, got {rec}")
+        if t_acc is None or t_acc < 0.85:
+            errors.append(f"contradiction_audit.temporal_distinction_accuracy must be >= 0.85, got {t_acc}")
+        ep = ca.get("evidence_preserved")
+        rv = ca.get("reversal_verified")
+        rp = ca.get("restart_persisted")
+        bp = ca.get("backup_restore_persisted")
+        for k, v in (("evidence_preserved", ep), ("reversal_verified", rv), ("restart_persisted", rp), ("backup_restore_persisted", bp)):
+            if v is not True:
+                errors.append(f"contradiction_audit.{k} must be true, got {safe_repr(v)}")
+        if prec is not None and isinstance(cmv, bool) and is_exact_int(tc):
+            expected_thresholds["p1_2_contradiction_precision_ge_90pct"] = (
+                cmv is True and tc >= 100 and prec >= 0.90,
+                f"{prec * 100.0:.1f}% (manifest={'true' if cmv else 'false'}, N={tc})",
+                ">= 90.0% & manifest=true & N>=100",
+            )
+        if rec is not None and t_acc is not None:
+            expected_thresholds["p1_2_contradiction_recall_ge_85pct"] = (
+                rec >= 0.85 and t_acc >= 0.85,
+                f"recall={rec * 100.0:.1f}%, temporal={t_acc * 100.0:.1f}%",
+                "recall >= 85.0% & temporal >= 85.0%",
+            )
+        if all(isinstance(v, bool) for v in (ep, rv, rp, bp)):
+            expected_thresholds["p1_2_contradiction_persistence_and_evidence"] = (
+                ep is True and rv is True and rp is True and bp is True,
+                f"preserved={'true' if ep else 'false'}, rev={'true' if rv else 'false'}, restart={'true' if rp else 'false'}, bk={'true' if bp else 'false'}",
+                "all true",
+            )
+
+    # P1.3: Provenance Citations & Transitive Revocation
+    pa = data.get("provenance_audit")
+    if not isinstance(pa, dict):
+        errors.append("Mandatory commercial section 'provenance_audit' missing")
+    else:
+        cmt = pa.get("cited_memories_tested")
+        scm = pa.get("supporting_citation_matches")
+        csa = to_finite_float(pa.get("citation_support_accuracy"))
+        tde = pa.get("truth_disclaimer_enforced")
+        usd = pa.get("unauthorized_source_disclosures")
+        rpl = pa.get("revoked_primary_leaks")
+        rdl = pa.get("revoked_derived_leaks")
+        erl = pa.get("export_revoked_leaks")
+        rib = pa.get("reingest_blocked")
+        if not is_bounded_int(cmt, 20, MAX_SCENARIO_COUNT) or not is_bounded_int(scm, 0, MAX_SCENARIO_COUNT):
+            errors.append("provenance_audit cited counts invalid")
+        elif csa is None or abs(csa - (scm / cmt)) > 1e-6:
+            errors.append(f"provenance_audit.citation_support_accuracy ({csa}) disagrees with {scm}/{cmt}")
+        if csa is None or csa < 0.95:
+            errors.append(f"provenance_audit.citation_support_accuracy must be >= 0.95, got {csa}")
+        if tde is not True:
+            errors.append("provenance_audit.truth_disclaimer_enforced must be true")
+        for k, v in (("unauthorized_source_disclosures", usd), ("revoked_primary_leaks", rpl), ("revoked_derived_leaks", rdl), ("export_revoked_leaks", erl)):
+            if not is_exact_int(v) or v != 0:
+                errors.append(f"provenance_audit.{k} must be 0, got {safe_repr(v)}")
+        if rib is not True:
+            errors.append("provenance_audit.reingest_blocked must be true")
+        if csa is not None and isinstance(tde, bool):
+            expected_thresholds["p1_3_citation_support_ge_95pct"] = (
+                csa >= 0.95 and tde is True,
+                f"{csa * 100.0:.1f}% (disclaimer={'true' if tde else 'false'})",
+                ">= 95.0% & truth_disclaimer=true",
+            )
+        if all(is_exact_int(v) for v in (usd, rpl, rdl, erl)) and isinstance(rib, bool):
+            expected_thresholds["p1_3_zero_unauthorized_source_and_revocation_leaks"] = (
+                usd == 0 and rpl == 0 and rdl == 0 and erl == 0 and rib is True,
+                f"ext={usd}, rev_p={rpl}, rev_d={rdl}, exp={erl}, reingest_blocked={'true' if rib else 'false'}",
+                "0/0/0/0 & reingest_blocked=true",
+            )
+
+    # P1.4: Matched-Task ROI & Cost Savings
+    roi = data.get("roi_benchmark")
+    if not isinstance(roi, dict):
+        errors.append("Mandatory commercial section 'roi_benchmark' missing")
+    else:
+        wfc = roi.get("workflow_count")
+        mtpa = roi.get("matched_tasks_per_arm")
+        nltg = roi.get("net_savings_less_than_gross")
+        summ = roi.get("summary")
+        if not is_bounded_int(wfc, 3, 1000):
+            errors.append(f"roi_benchmark.workflow_count must be >= 3, got {safe_repr(wfc)}")
+        if not is_bounded_int(mtpa, 30, MAX_SCENARIO_COUNT):
+            errors.append(f"roi_benchmark.matched_tasks_per_arm must be >= 30, got {safe_repr(mtpa)}")
+        if nltg is not True:
+            errors.append("roi_benchmark.net_savings_less_than_gross must be true (HIVE operating costs must be deducted)")
+        if not isinstance(summ, dict):
+            errors.append("roi_benchmark.summary missing")
+        else:
+            op_usd = to_finite_float((summ.get("overall_hive_mind") or {}).get("hive_operating_cost_usd"))
+            net_red = to_finite_float(summ.get("overall_net_cost_reduction_pct"))
+            q_delta = to_finite_float(summ.get("overall_quality_delta_pp"))
+            nomem_tot = to_finite_float((summ.get("overall_no_memory") or {}).get("total_cost_usd"))
+            hive_tot = to_finite_float((summ.get("overall_hive_mind") or {}).get("total_cost_usd"))
+            if op_usd is None or op_usd <= 0.0:
+                errors.append(f"roi_benchmark hive_operating_cost_usd must be > 0, got {op_usd}")
+            if net_red is None or net_red < 20.0 or net_red > 100.0:
+                errors.append(f"roi_benchmark overall_net_cost_reduction_pct must be in [20, 100], got {net_red}")
+            if q_delta is None or q_delta < -2.0 or q_delta > 100.0:
+                errors.append(f"roi_benchmark overall_quality_delta_pp must be >= -2.0, got {q_delta}")
+            if nomem_tot and nomem_tot > 0.0 and hive_tot is not None and net_red is not None:
+                exp_red = ((nomem_tot - hive_tot) / nomem_tot) * 100.0
+                if abs(net_red - exp_red) > 1e-4:
+                    errors.append(f"roi_benchmark net_cost_reduction_pct ({net_red}) disagrees with (no_mem - hive)/no_mem ({exp_red})")
+            if is_exact_int(wfc) and is_exact_int(mtpa) and isinstance(nltg, bool) and None not in (op_usd, net_red, q_delta):
+                expected_thresholds["p1_4_roi_net_cost_reduction_ge_20pct"] = (
+                    wfc >= 3 and mtpa >= 30 and nltg is True and op_usd > 0.0 and net_red >= 20.0 and q_delta >= -2.0,
+                    f"wfs={wfc}, tasks={mtpa}, net_red={net_red:.1f}%, qual_delta={q_delta:+.1f}pp, op=${op_usd:.4f}",
+                    "wfs>=3, tasks>=30, net_red>=20.0%, qual_delta>=-2.0pp, op>0",
+                )
+
+    # P1.5: 10k Migration Round-Trip & 3 External Ecosystems
+    ma = data.get("migration_audit")
+    if not isinstance(ma, dict):
+        errors.append("Mandatory commercial section 'migration_audit' missing")
+    else:
+        sv = ma.get("schema_version")
+        rtr = ma.get("round_trip_records")
+        rfp = to_finite_float(ma.get("required_field_parity"))
+        ep = to_finite_float(ma.get("edge_parity"))
+        cp = to_finite_float(ma.get("contradiction_parity"))
+        pw = ma.get("privacy_widenings")
+        sl = ma.get("silent_losses")
+        ct = ma.get("credentials_transferred")
+        ird = ma.get("idempotent_reimport_duplicates")
+        res_ok = ma.get("resumable_chunked_import_ok")
+        rb = ma.get("rollback_clean")
+        eco = ma.get("external_ecosystems_verified")
+        if sv != "hive-portable-v1":
+            errors.append(f"migration_audit.schema_version must be 'hive-portable-v1', got {sv!r}")
+        if not is_bounded_int(rtr, 10_000, MAX_POPULATION_N):
+            errors.append(f"migration_audit.round_trip_records must be >= 10000, got {safe_repr(rtr)}")
+        for k, v in (("required_field_parity", rfp), ("edge_parity", ep), ("contradiction_parity", cp)):
+            if v is None or abs(v - 1.0) > 1e-9:
+                errors.append(f"migration_audit.{k} must be 1.0, got {v}")
+        for k, v in (("privacy_widenings", pw), ("silent_losses", sl), ("credentials_transferred", ct), ("idempotent_reimport_duplicates", ird)):
+            if not is_exact_int(v) or v != 0:
+                errors.append(f"migration_audit.{k} must be 0, got {safe_repr(v)}")
+        if res_ok is not True or rb is not True:
+            errors.append("migration_audit resumable_chunked_import_ok and rollback_clean must be true")
+        if not is_bounded_int(eco, 3, 100):
+            errors.append(f"migration_audit.external_ecosystems_verified must be >= 3, got {safe_repr(eco)}")
+        if (
+            is_exact_int(rtr)
+            and rfp is not None
+            and ep is not None
+            and cp is not None
+            and all(is_exact_int(v) for v in (pw, sl, ct, ird, eco))
+            and isinstance(res_ok, bool)
+            and isinstance(rb, bool)
+        ):
+            expected_thresholds["p1_5_migration_10k_roundtrip_parity_and_safety"] = (
+                rtr >= 10_000
+                and rfp == 1.0
+                and ep == 1.0
+                and cp == 1.0
+                and pw == 0
+                and sl == 0
+                and ct == 0
+                and ird == 0
+                and res_ok is True
+                and rb is True
+                and eco >= 3,
+                f"N={rtr}, parity={rfp * 100.0:.2f}%, wid={pw}, loss={sl}, creds={ct}, dups={ird}, eco={eco}, rb={'true' if rb else 'false'}",
+                "N>=10000, parity=100%, 0 wid/loss/creds/dups, eco>=3, rb=true",
+            )
+
+
 def main():
     parser = argparse.ArgumentParser(description="Fail-closed schema, retrieval-invariant & serial-timing validator for HIVE MIND benchmark evidence JSON")
     parser.add_argument("evidence_path", help="Path to benchmarks/evidence-<TAG>.json")
-    parser.add_argument("expected_version", help="Expected semver (e.g. 1.1.8 or v1.1.8)")
+    parser.add_argument("expected_version", help="Expected semver (e.g. 1.2.0 or v1.2.0)")
     parser.add_argument("--manifest", default="benchmarks/MANIFEST.sha256", help="Path to MANIFEST.sha256")
     parser.add_argument("--min-e2e-n", type=int, default=100_000, help="Minimum persisted E2E HTTP population")
     parser.add_argument("--expected-queries", type=int, default=None, help="Exact measured_queries count required by frozen publication protocol (e.g. 200)")

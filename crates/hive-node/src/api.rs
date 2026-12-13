@@ -22,11 +22,16 @@ use hive_core::federation::{
 use hive_core::{
     create_verified_backup_from_node, dry_run_verify_vaccine, list_backups, now_unix_secs,
     validate_outbound_url, verify_backup_anchored, BackupCreateReport, BackupSummary,
-    BackupVerificationReport, CoarseRoutingManifest, DefensiveAntibody, EdgeType, EgressAuditEntry,
+    BackupVerificationReport, CoarseRoutingManifest, ContradictionResolution,
+    ContradictionSideBySide, ContradictionStatus, DefensiveAntibody, EdgeType, EgressAuditEntry,
+    EngramCorrectionRequest, EngramInspectionDetail, EngramListPage, EngramQueryFilter,
     FederationMode, FederationPolicy, FeedbackEvent, ForageAdmissionReport, ForageCandidate,
-    HardSwitchRequest, HiveEvent, HiveNode, IngestRequest, MispPushRequest, MitosisSplitResult,
-    NodeStatus, PolicyUpdatePacket, ProvenanceSigner, QueryPacket, QuickFixAction, RecallBid,
-    RecallCoalition, SleepCycleReport, TaxiiPushRequest, TlpMarking, TrustZone, VaccineAttestation,
+    HardSwitchRequest, HiveEvent, HiveNode, IngestRequest, MemoryMutationAudit,
+    MigrationExportResponse, MigrationFormat, MigrationImportRequest, MigrationJobRecord,
+    MispPushRequest, MitosisSplitResult, NodeStatus, PolicyUpdatePacket, ProvenanceChainNode,
+    ProvenanceSigner, QueryPacket, QuickFixAction, RecallBid, RecallCoalition,
+    ResolveContradictionRequest, RoiPricingAssumptions, SleepCycleReport, SourceRevocationRecord,
+    TaxiiPushRequest, TlpMarking, TrustZone, UsageTelemetryRecord, VaccineAttestation,
     VaccineDryRunReport, VaccinePackage, VaccineRevocation, FEATURE_DIM,
 };
 
@@ -351,7 +356,13 @@ pub fn build_router(state: AppState) -> Router {
         .allow_origin(AllowOrigin::predicate(move |origin, _| {
             is_allowed_cors_origin(origin, &self_ep)
         }))
-        .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::PATCH,
+            Method::DELETE,
+            Method::OPTIONS,
+        ])
         .allow_headers([header::CONTENT_TYPE, header::AUTHORIZATION]);
 
     Router::new()
@@ -360,6 +371,30 @@ pub fn build_router(state: AppState) -> Router {
         .route("/health", get(health))
         .route("/v1/status", get(status))
         .route("/v1/engrams", get(list_engrams))
+        .route(
+            "/v1/engrams/:id",
+            get(inspect_engram)
+                .patch(correct_engram)
+                .delete(delete_engram),
+        )
+        .route("/v1/engrams/:id/pin", post(pin_engram))
+        .route("/v1/engrams/:id/quarantine", post(quarantine_engram))
+        .route("/v1/engrams/:id/forget", post(forget_engram))
+        .route("/v1/engrams/:id/restore", post(restore_engram))
+        .route("/v1/engrams/:id/provenance", get(get_engram_provenance))
+        .route("/v1/audit/mutations", get(get_mutation_audit))
+        .route("/v1/contradictions", get(list_contradictions))
+        .route("/v1/contradictions/scan", post(scan_contradictions))
+        .route("/v1/contradictions/:id/resolve", post(resolve_contradiction))
+        .route("/v1/provenance/revocations", get(list_revoked_sources))
+        .route("/v1/provenance/sources/revoke", post(revoke_source_body))
+        .route("/v1/provenance/sources/:source_id/revoke", post(revoke_source_path))
+        .route("/v1/analytics/roi", get(get_roi_report))
+        .route("/v1/analytics/roi/record", post(record_roi_telemetry))
+        .route("/v1/migrate/export", post(migrate_export))
+        .route("/v1/migrate/import", post(migrate_import))
+        .route("/v1/migrate/jobs", get(list_migration_jobs))
+        .route("/v1/migrate/jobs/:job_id/rollback", post(rollback_migration_job))
         .route("/v1/graph", get(get_swarm_graph))
         .route("/v1/ingest", post(ingest))
         .route("/v1/link", post(link_engrams))
@@ -416,58 +451,415 @@ async fn status(State(state): State<AppState>) -> Json<NodeStatus> {
     Json(node.status())
 }
 
-#[derive(Serialize)]
-struct EngramSummary {
-    id: String,
-    kind: hive_core::MemoryKind,
-    tier: hive_core::MemoryTier,
-    tier_locked: bool,
-    privacy_tier: hive_core::PrivacyTier,
-    content: String,
-    tags: Vec<String>,
-    q_value: f32,
-    access_count: u32,
-    corroboration_count: u32,
-    quarantined: bool,
-    is_active: bool,
-    edge_count: usize,
+/// Server-side paginated, filtered, full-text searchable inspection across the ENTIRE dataset (P1.1).
+async fn list_engrams(
+    State(state): State<AppState>,
+    Query(filter): Query<EngramQueryFilter>,
+) -> Result<Json<EngramListPage>, (StatusCode, String)> {
+    let node = state.node.read().await;
+    let page = node
+        .query_engrams_page(&filter)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(page))
+}
+
+async fn inspect_engram(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<EngramInspectionDetail>, (StatusCode, String)> {
+    let node = state.node.read().await;
+    let detail = node
+        .inspect_engram(&id)
+        .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
+    Ok(Json(detail))
+}
+
+async fn correct_engram(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<EngramCorrectionRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let updated = {
+        let mut node = state.node.write().await;
+        node.correct_engram(&id, req)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
+    };
+    state.flush_events().await;
+    Ok(Json(serde_json::json!({
+        "updated": true,
+        "id": updated.id,
+        "revision": updated.provenance.revision,
+        "content_digest": updated.provenance.content_digest,
+        "tier": updated.tier,
+        "privacy_tier": updated.privacy_tier,
+    })))
+}
+
+#[derive(Deserialize, Default)]
+struct OperatorActionReq {
+    #[serde(default)]
+    actor: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+async fn pin_engram(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Option<Json<OperatorActionReq>>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let actor = req.actor.unwrap_or_else(|| "operator".into());
+    let reason = req.reason.unwrap_or_else(|| "operator_pin".into());
+    let updated = {
+        let mut node = state.node.write().await;
+        node.pin_engram(&id, &actor, &reason)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
+    };
+    state.flush_events().await;
+    Ok(Json(serde_json::json!({
+        "pinned": true,
+        "id": updated.id,
+        "tier": updated.tier,
+        "tier_locked": updated.tier_locked
+    })))
+}
+
+async fn quarantine_engram(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Option<Json<OperatorActionReq>>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let actor = req.actor.unwrap_or_else(|| "operator".into());
+    let reason = req.reason.unwrap_or_else(|| "operator_quarantine".into());
+    let updated = {
+        let mut node = state.node.write().await;
+        node.quarantine_engram(&id, &actor, &reason)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
+    };
+    state.flush_events().await;
+    Ok(Json(serde_json::json!({
+        "quarantined": updated.quarantined,
+        "id": updated.id,
+        "tier": updated.tier
+    })))
+}
+
+async fn forget_engram(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Option<Json<OperatorActionReq>>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let actor = req.actor.unwrap_or_else(|| "operator".into());
+    let reason = req.reason.unwrap_or_else(|| "operator_forget".into());
+    let updated = {
+        let mut node = state.node.write().await;
+        node.forget_engram(&id, &actor, &reason)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
+    };
+    state.flush_events().await;
+    Ok(Json(serde_json::json!({
+        "forgotten": true,
+        "id": updated.id,
+        "tier": updated.tier,
+        "is_active": updated.is_active
+    })))
+}
+
+#[derive(Deserialize, Default)]
+struct DeleteEngramQuery {
+    #[serde(default)]
+    hard: bool,
+    #[serde(default)]
+    actor: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+async fn delete_engram(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<DeleteEngramQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let actor = q.actor.unwrap_or_else(|| "operator".into());
+    let reason = q.reason.unwrap_or_else(|| "operator_delete".into());
+    let mut node = state.node.write().await;
+    if q.hard {
+        node.hard_delete_engram(&id, &actor, &reason)
+            .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
+        Ok(Json(serde_json::json!({
+            "deleted": true,
+            "hard": true,
+            "id": id
+        })))
+    } else {
+        let updated = node
+            .soft_delete_engram(&id, &actor, &reason)
+            .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
+        Ok(Json(serde_json::json!({
+            "deleted": true,
+            "hard": false,
+            "reversible": true,
+            "id": updated.id,
+            "deleted_at": updated.deleted_at
+        })))
+    }
+}
+
+async fn restore_engram(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Option<Json<OperatorActionReq>>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let actor = req.actor.unwrap_or_else(|| "operator".into());
+    let reason = req.reason.unwrap_or_else(|| "operator_restore".into());
+    let updated = {
+        let mut node = state.node.write().await;
+        node.restore_engram(&id, &actor, &reason)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
+    };
+    state.flush_events().await;
+    Ok(Json(serde_json::json!({
+        "restored": true,
+        "id": updated.id,
+        "tier": updated.tier,
+        "is_active": updated.is_active
+    })))
+}
+
+#[derive(Deserialize, Default)]
+struct MutationAuditQuery {
+    engram_id: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn get_mutation_audit(
+    State(state): State<AppState>,
+    Query(q): Query<MutationAuditQuery>,
+) -> Result<Json<Vec<MemoryMutationAudit>>, (StatusCode, String)> {
+    let node = state.node.read().await;
+    let items = node
+        .load_mutation_audit(q.engram_id.as_deref(), q.limit.unwrap_or(100))
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(items))
+}
+
+#[derive(Deserialize, Default)]
+struct ContradictionListQuery {
+    status: Option<String>,
+}
+
+async fn list_contradictions(
+    State(state): State<AppState>,
+    Query(q): Query<ContradictionListQuery>,
+) -> Json<Vec<ContradictionSideBySide>> {
+    let st = q.status.as_deref().and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
+        "open" => Some(ContradictionStatus::Open),
+        "superseded" => Some(ContradictionStatus::Superseded),
+        "merged" => Some(ContradictionStatus::Merged),
+        "retained_both" => Some(ContradictionStatus::RetainedBoth),
+        "deferred" => Some(ContradictionStatus::Deferred),
+        _ => None,
+    });
+    let node = state.node.read().await;
+    Json(node.list_contradictions(st))
+}
+
+async fn scan_contradictions(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<ContradictionResolution>>, (StatusCode, String)> {
+    let mut node = state.node.write().await;
+    let found = node
+        .scan_contradictions()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(found))
+}
+
+async fn resolve_contradiction(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<ResolveContradictionRequest>,
+) -> Result<Json<ContradictionResolution>, (StatusCode, String)> {
+    let mut node = state.node.write().await;
+    let res = node
+        .resolve_contradiction(&id, req)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(res))
+}
+
+async fn get_engram_provenance(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<ProvenanceChainNode>>, (StatusCode, String)> {
+    let node = state.node.read().await;
+    let chain = node
+        .get_provenance_chain(&id)
+        .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
+    Ok(Json(chain))
+}
+
+async fn list_revoked_sources(State(state): State<AppState>) -> Json<Vec<SourceRevocationRecord>> {
+    let node = state.node.read().await;
+    Json(node.list_revoked_sources())
 }
 
 #[derive(Deserialize)]
-struct ListEngramsQuery {
-    limit: Option<usize>,
-    offset: Option<usize>,
+struct RevokeSourceBodyReq {
+    source_id: String,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    actor: Option<String>,
 }
 
-async fn list_engrams(
+async fn revoke_source_body(
     State(state): State<AppState>,
-    Query(q): Query<ListEngramsQuery>,
-) -> Json<Vec<EngramSummary>> {
-    let limit = q.limit.unwrap_or(200).clamp(1, 1000);
-    let offset = q.offset.unwrap_or(0);
+    Json(req): Json<RevokeSourceBodyReq>,
+) -> Result<Json<SourceRevocationRecord>, (StatusCode, String)> {
+    let reason = req.reason.unwrap_or_else(|| "operator_source_revocation".into());
+    let actor = req.actor.unwrap_or_else(|| "operator".into());
+    let mut node = state.node.write().await;
+    let rec = node
+        .revoke_source(&req.source_id, &reason, &actor)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(rec))
+}
+
+async fn revoke_source_path(
+    State(state): State<AppState>,
+    Path(source_id): Path<String>,
+    body: Option<Json<OperatorActionReq>>,
+) -> Result<Json<SourceRevocationRecord>, (StatusCode, String)> {
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let reason = req.reason.unwrap_or_else(|| "operator_source_revocation".into());
+    let actor = req.actor.unwrap_or_else(|| "operator".into());
+    let mut node = state.node.write().await;
+    let rec = node
+        .revoke_source(&source_id, &reason, &actor)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(rec))
+}
+
+#[derive(Deserialize, Default)]
+struct RoiQuery {
+    format: Option<String>,
+    input_usd_per_1m: Option<f64>,
+    cached_usd_per_1m: Option<f64>,
+    output_usd_per_1m: Option<f64>,
+    embedding_usd_per_1m: Option<f64>,
+    hive_infra_usd_per_1k_ops: Option<f64>,
+    model_name: Option<String>,
+    effective_date: Option<String>,
+}
+
+async fn get_roi_report(
+    State(state): State<AppState>,
+    Query(q): Query<RoiQuery>,
+) -> Response {
+    let mut pricing = RoiPricingAssumptions::default();
+    if let Some(v) = q.input_usd_per_1m.filter(|v| v.is_finite() && *v >= 0.0) {
+        pricing.input_usd_per_1m_tokens = v;
+    }
+    if let Some(v) = q.cached_usd_per_1m.filter(|v| v.is_finite() && *v >= 0.0) {
+        pricing.cached_input_usd_per_1m_tokens = v;
+    }
+    if let Some(v) = q.output_usd_per_1m.filter(|v| v.is_finite() && *v >= 0.0) {
+        pricing.output_usd_per_1m_tokens = v;
+    }
+    if let Some(v) = q.embedding_usd_per_1m.filter(|v| v.is_finite() && *v >= 0.0) {
+        pricing.embedding_usd_per_1m_tokens = v;
+    }
+    if let Some(v) = q.hive_infra_usd_per_1k_ops.filter(|v| v.is_finite() && *v >= 0.0) {
+        pricing.hive_infra_usd_per_1k_ops = v;
+    }
+    if let Some(m) = q.model_name.filter(|s| !s.trim().is_empty()) {
+        pricing.model_name = m;
+    }
+    if let Some(d) = q.effective_date.filter(|s| !s.trim().is_empty()) {
+        pricing.effective_date = d;
+    }
+
     let node = state.node.read().await;
-    let mut items: Vec<EngramSummary> = node
-        .engrams
-        .values()
-        .map(|e| EngramSummary {
-            id: e.id.clone(),
-            kind: e.kind,
-            tier: e.tier,
-            tier_locked: e.tier_locked,
-            privacy_tier: e.privacy_tier,
-            content: e.content.clone(),
-            tags: e.tags.clone(),
-            q_value: e.q_value,
-            access_count: e.access_count,
-            corroboration_count: e.corroboration_count,
-            quarantined: e.quarantined,
-            is_active: e.is_active,
-            edge_count: e.edges.len(),
-        })
-        .collect();
-    items.sort_by(|a, b| b.q_value.total_cmp(&a.q_value));
-    let page: Vec<EngramSummary> = items.into_iter().skip(offset).take(limit).collect();
-    Json(page)
+    if q.format.as_deref().map(|s| s.eq_ignore_ascii_case("csv")).unwrap_or(false) {
+        let csv = node.export_roi_csv(Some(pricing));
+        (
+            [
+                (header::CONTENT_TYPE, "text/csv; charset=utf-8"),
+                (
+                    header::CONTENT_DISPOSITION,
+                    "attachment; filename=\"hive-roi-report.csv\"",
+                ),
+            ],
+            csv,
+        )
+            .into_response()
+    } else {
+        Json(node.compute_roi_summary(Some(pricing))).into_response()
+    }
+}
+
+async fn record_roi_telemetry(
+    State(state): State<AppState>,
+    Json(rec): Json<UsageTelemetryRecord>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let mut node = state.node.write().await;
+    node.record_usage_telemetry(rec)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(serde_json::json!({ "recorded": true })))
+}
+
+#[derive(Deserialize)]
+struct MigrateExportReq {
+    #[serde(default = "default_portable_format")]
+    format: MigrationFormat,
+}
+
+fn default_portable_format() -> MigrationFormat {
+    MigrationFormat::HivePortableV1
+}
+
+async fn migrate_export(
+    State(state): State<AppState>,
+    Json(req): Json<MigrateExportReq>,
+) -> Result<Json<MigrationExportResponse>, (StatusCode, String)> {
+    let node = state.node.read().await;
+    let res = node
+        .export_migration(req.format)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(res))
+}
+
+async fn migrate_import(
+    State(state): State<AppState>,
+    Json(req): Json<MigrationImportRequest>,
+) -> Result<Json<MigrationJobRecord>, (StatusCode, String)> {
+    let mut node = state.node.write().await;
+    let job = node
+        .import_migration(req)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(job))
+}
+
+async fn list_migration_jobs(State(state): State<AppState>) -> Json<Vec<MigrationJobRecord>> {
+    let node = state.node.read().await;
+    Json(node.list_migration_jobs())
+}
+
+async fn rollback_migration_job(
+    State(state): State<AppState>,
+    Path(job_id): Path<String>,
+    body: Option<Json<OperatorActionReq>>,
+) -> Result<Json<MigrationJobRecord>, (StatusCode, String)> {
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let actor = req.actor.unwrap_or_else(|| "operator".into());
+    let mut node = state.node.write().await;
+    let job = node
+        .rollback_migration_job(&job_id, &actor)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(job))
 }
 
 async fn ingest(
@@ -2827,6 +3219,290 @@ mod tests {
 
         srv_cold.abort();
         mock_srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn v120_commercial_http_endpoints_enforce_auth_and_end_to_end_p1_workflows() {
+        let dir = std::env::temp_dir().join(format!("hive-v120-api-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("v120.db");
+
+        let node = HiveNode::open_persistent("v120-api-node", &db_path).unwrap();
+        let state = AppState::new_with_config(
+            node,
+            "http://127.0.0.1:0".into(),
+            false,
+            true,
+            false,
+            Some("commercial-secret-token".into()),
+            None,
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let srv = tokio::spawn(async move {
+            axum::serve(listener, build_router(state)).await.unwrap();
+        });
+
+        let client = reqwest::Client::new();
+        let auth = "Bearer commercial-secret-token";
+
+        // 0. Unauthenticated requests to commercial operator routes MUST return 401
+        for unauth_url in [
+            format!("{base}/v1/engrams"),
+            format!("{base}/v1/contradictions"),
+            format!("{base}/v1/provenance/revocations"),
+            format!("{base}/v1/analytics/roi"),
+            format!("{base}/v1/migrate/jobs"),
+        ] {
+            let resp = client.get(&unauth_url).send().await.unwrap();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "route {unauth_url} must require auth");
+        }
+
+        // 1. Ingest two conflicting memories with structured provenance
+        let r1: serde_json::Value = client
+            .post(format!("{base}/v1/ingest"))
+            .header(header::AUTHORIZATION, auth)
+            .json(&serde_json::json!({
+                "content": "Production queue broker must use RabbitMQ on port 5672",
+                "tier": "long",
+                "privacy_tier": "abstract_only",
+                "tags": ["queue", "production"],
+                "importance": 8,
+                "provenance": {
+                    "source_id": "adr:queue-2025",
+                    "source_type": "file",
+                    "location": "docs/adr/0012-queue.md#L10",
+                    "author_agent": "ops-bot"
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let id_a = r1["id"].as_str().unwrap().to_string();
+
+        let r2: serde_json::Value = client
+            .post(format!("{base}/v1/ingest"))
+            .header(header::AUTHORIZATION, auth)
+            .json(&serde_json::json!({
+                "content": "Production queue broker must never use RabbitMQ; use Kafka on port 9092",
+                "tier": "long",
+                "privacy_tier": "abstract_only",
+                "tags": ["queue", "production"],
+                "importance": 8,
+                "provenance": {
+                    "source_id": "adr:queue-2026",
+                    "source_type": "file",
+                    "location": "docs/adr/0041-kafka.md#L15",
+                    "author_agent": "arch-bot"
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let id_b = r2["id"].as_str().unwrap().to_string();
+
+        // 2. P1.1 Server-side paginated FTS5 search + deep inspection + correction + soft-delete/restore
+        let page: serde_json::Value = client
+            .get(format!("{base}/v1/engrams?q=RabbitMQ&limit=10&offset=0"))
+            .header(header::AUTHORIZATION, auth)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(page["total_matching"].as_u64().unwrap(), 2);
+
+        let detail: serde_json::Value = client
+            .get(format!("{base}/v1/engrams/{id_a}"))
+            .header(header::AUTHORIZATION, auth)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(detail["summary"]["provenance"]["source_id"], "adr:queue-2025");
+        assert_eq!(detail["score_breakdown"]["contributions"].as_array().unwrap().len(), FEATURE_DIM);
+
+        let patched = client
+            .patch(format!("{base}/v1/engrams/{id_a}"))
+            .header(header::AUTHORIZATION, auth)
+            .json(&serde_json::json!({
+                "importance": 9,
+                "reason": "verified_by_sre",
+                "actor": "sre-alice"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(patched.status(), StatusCode::OK);
+
+        // Soft-delete -> disappears from search -> restore -> reappears!
+        let del = client
+            .delete(format!("{base}/v1/engrams/{id_a}?actor=sre-alice&reason=temp_remove"))
+            .header(header::AUTHORIZATION, auth)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del.status(), StatusCode::OK);
+        let page_after_del: serde_json::Value = client
+            .get(format!("{base}/v1/engrams?q=5672"))
+            .header(header::AUTHORIZATION, auth)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(page_after_del["total_matching"].as_u64().unwrap(), 0);
+
+        let restored = client
+            .post(format!("{base}/v1/engrams/{id_a}/restore"))
+            .header(header::AUTHORIZATION, auth)
+            .json(&serde_json::json!({ "actor": "sre-alice", "reason": "restored" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(restored.status(), StatusCode::OK);
+
+        // 3. P1.2 Contradictions scan + side-by-side list + supersede
+        let scan: serde_json::Value = client
+            .post(format!("{base}/v1/contradictions/scan"))
+            .header(header::AUTHORIZATION, auth)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(!scan.as_array().unwrap().is_empty());
+        let cid = scan[0]["id"].as_str().unwrap().to_string();
+
+        let resolved: serde_json::Value = client
+            .post(format!("{base}/v1/contradictions/{cid}/resolve"))
+            .header(header::AUTHORIZATION, auth)
+            .json(&serde_json::json!({
+                "action": "supersede",
+                "winning_engram_id": id_b,
+                "note": "Kafka won ADR-41",
+                "actor": "sre-alice"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(resolved["status"], "superseded");
+
+        // 4. P1.3 Provenance revocation
+        let rev: serde_json::Value = client
+            .post(format!("{base}/v1/provenance/sources/revoke"))
+            .header(header::AUTHORIZATION, auth)
+            .json(&serde_json::json!({
+                "source_id": "adr:queue-2025",
+                "reason": "deprecated_doc",
+                "actor": "compliance"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(rev["affected_engram_ids"].as_array().unwrap().len(), 1);
+
+        // 5. P1.4 ROI record + JSON & CSV export
+        let rec_resp = client
+            .post(format!("{base}/v1/analytics/roi/record"))
+            .header(header::AUTHORIZATION, auth)
+            .json(&serde_json::json!({
+                "id": "r-1",
+                "timestamp": 1765000000,
+                "workflow": "incident_remediation",
+                "task_id": "task-1",
+                "arm": "no_memory",
+                "input_tokens": 16000,
+                "cached_input_tokens": 0,
+                "output_tokens": 1000,
+                "embedding_tokens": 0,
+                "hive_ops": 0,
+                "retries": 1,
+                "latency_ms": 3200.0,
+                "task_succeeded": true,
+                "llm_cost_usd": 0.0,
+                "hive_operating_cost_usd": 0.0,
+                "total_cost_usd": 0.0
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rec_resp.status(), StatusCode::OK);
+        let csv_resp = client
+            .get(format!("{base}/v1/analytics/roi?format=csv"))
+            .header(header::AUTHORIZATION, auth)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(csv_resp.status(), StatusCode::OK);
+        assert!(csv_resp.text().await.unwrap().contains("incident_remediation"));
+
+        // 6. P1.5 Migration export + dry-run import
+        let exp: serde_json::Value = client
+            .post(format!("{base}/v1/migrate/export"))
+            .header(header::AUTHORIZATION, auth)
+            .json(&serde_json::json!({ "format": "hive_portable_v1" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        // Revoked id_a MUST be excluded from export!
+        assert_eq!(exp["exported_count"].as_u64().unwrap(), 1);
+        assert_eq!(exp["excluded_revoked_or_deleted"].as_u64().unwrap(), 1);
+
+        let imp: serde_json::Value = client
+            .post(format!("{base}/v1/migrate/import"))
+            .header(header::AUTHORIZATION, auth)
+            .json(&serde_json::json!({
+                "format": "claude_code",
+                "payload": "## Coding Standards\n- Always verify backup SHA-256 digests",
+                "dry_run": false,
+                "max_privacy_tier": "local_only",
+                "actor": "migrator"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(imp["imported_count"].as_u64().unwrap(), 1);
+        let job_id = imp["job_id"].as_str().unwrap().to_string();
+
+        let rb: serde_json::Value = client
+            .post(format!("{base}/v1/migrate/jobs/{job_id}/rollback"))
+            .header(header::AUTHORIZATION, auth)
+            .json(&serde_json::json!({ "actor": "migrator" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(rb["status"], "rolled_back");
+
+        srv.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -4,9 +4,32 @@ All notable changes to **HIVE MIND** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.1.8] - 2026-12-13 — Arithmetic Closure (`G1`)
+## [1.2.0] - 2026-12-13 — Commercial Release (All 5 P1s: P1.1–P1.5)
 
-Narrowly scoped corrective patch addressing the single remaining finding (`G1` / `F2` arithmetic closure) identified at Independent Evaluator Checkpoint #2G (`78/100`, `+2`; P0.1, P0.3, P0.4, P0.5, Documentation, clean working tree, and published immutable release integrity PASS; awaiting publication and Independent Evaluator Checkpoint #2H):
+Commercial-readiness milestone following **Independent Evaluator Checkpoint #2H (`79/100`, UNCONDITIONAL GO TO ADVANCE TO `v1.2.0` on published immutable Release `v1.1.8` ID `480404467`)**:
+
+### Added
+- **P1.1 Server-Side 100k+ Memory Inspection Dashboard (`crates/hive-core/src/{store,commercial,hnsw}.rs`, `crates/hive-node/src/{api,ui}.rs`, `packages/hive-{sdk,mcp,cli}`):**
+  - Atomic `commercial_v1_2` SQLite schema migration with indexed columns (`kind`, `privacy_tier`, `quarantined`, `pinned`, `deleted_at`, `revoked`, `superseded_by`, `source_id`, `source_type`, `author_agent`, `confidence`, `created_at`) and rowid-aligned SQLite FTS5 (`engrams_fts`) for sub-50ms server-side pagination, filtering, and full-text search across `100,000+` memories (`p50=9.40ms`, **`p95=34.04ms`** live HTTP against `100,000` persisted engrams).
+  - Transparent **12-term `ScoreBreakdown`** (`feature_contributions`), reinforcement/tier histories, dependency references, and audited operator mutations (`PATCH /v1/engrams/:id`, `pin`, `quarantine`, `forget`, `DELETE` soft/hard, `restore`, `GET /v1/audit/mutations`) that guarantee `0` post-delete secondary-index leaks across `HnswIndex`, `DiscriminativeTokenIndex`, and `engrams_fts`.
+- **P1.2 Durable Non-Destructive Contradiction Resolution (`crates/hive-core/src/{contradiction,commercial}.rs`, `benchmarks/corpus/conflicts_v1.2.0.json`):**
+  - Deterministic `classify_conflict_pair` distinguishing `direct_contradiction`, `temporal_supersession`, `uncertain_hypothesis`, and `no_conflict` (disjoint scopes / complementary settings).
+  - Non-destructive operator workflow (`supersede`, `merge`, `retain_both`, `defer`, `reverse`) that preserves competing evidence, survives cold SQLite restart and verified backup/restore, and achieves **`100.0%` precision, `92.7%` recall, `100.0%` temporal distinction, and `100.0%` hard-negative specificity** on the SHA-256-locked `100`-pair `conflicts_v1.2.0.json` corpus.
+- **P1.3 Structured Source Citations, Provenance Lineage & Transitive Revocation (`crates/hive-core/src/{types,commercial}.rs`):**
+  - Structured `MemoryProvenance` on every memory and recall bid (`source_id`, `source_type`, `source_uri`, `location`, `content_sha256`, `ingested_at`, `author_agent`, `derived_from_ids`, mandatory `verification_status: "recorded_origin_unverified_truth"`).
+  - External caller metadata scrubbing (`0` unauthorized path/agent disclosures) and multi-hop transitive source revocation (`POST /v1/provenance/sources/revoke`) purging primary + derived memories across recall, FTS5, HNSW, and migration exports (`0/0/0` leaks, re-ingestion blocked; `100.0%` citation support across `32/32` cited memories).
+- **P1.4 Matched-Task Token & Cost Savings ROI Engine (`crates/hive-core/src/commercial.rs`, `crates/hive-bench/src/commercial_bench.rs`):**
+  - Runtime telemetry recording (`POST /v1/analytics/roi/record`) and JSON/CSV ROI reporting (`GET /v1/analytics/roi?format=json|csv`) with explicit dated pricing assumptions and deducted HIVE operating costs (`net_savings_less_than_gross == true`).
+  - Controlled matched-task benchmark (`3` workflows × `30` tasks across `no_memory`, `flat_rag`, and `hive_mind`) recording **`-75.3%` net cost vs no-memory (`-68.4%` vs flat RAG; HIVE operating cost `$0.0165`) and `+10.0pp` quality delta**, explicitly caveated as a controlled simulation harness rather than audited third-party LLM invoices.
+- **P1.5 Lossless Cross-Agent Migration (`crates/hive-core/src/migrate.rs`, `docs/PORTABLE_FORMAT.md`):**
+  - Open, SHA-256-verified `hive-portable-v1` schema plus 3 verified external ecosystem connectors (`claude_code`, `cursor_rules`, `mem0_jsonl`) with strict non-widening `privacy_ceiling`, zero credential/private-key transfer, explicit `lossy_mappings`, dry-run validation, resumable chunked imports, idempotent re-import, and full job rollback (`10,002`-memory round-trip `100.00%` field/edge/contradiction parity, `0` widenings, `0` silent losses, `0` credentials, `0` duplicates).
+- **Control Plane, MCP (`18` tools), SDK, CLI & Validation Suite:**
+  - Upgraded embedded `/ui` to 5 interactive tabs (Overview & 100k+ Inspector, Contradictions, Provenance, ROI, Migration) while keeping the 4-step Interactive Tour intact; added 7 new MCP tools (`18` total), SDK methods, and CLI subcommands (`inspect`, `contradictions`, `provenance`, `revoke-source`, `roi`, `migrate`).
+  - Extended `hive-bench --release-gate` and `scripts/validate-evidence.py` to `31/31` canonical thresholds (`22` P0 + `9` P1), `scripts/test-evidence-validator.py` to `81` fixture checks + `56` property checks, `scripts/check-readme-reconciliation.py` to reconcile all 5 P1 evidence rows verbatim, and `scripts/verify-checkpoint.py` with `--offline-release-dir` support.
+
+## [1.1.8] - 2026-12-13 — Arithmetic Closure (`G1`) (Published Immutable Release ID `480404467`; Checkpoint #2H: 79/100; 5/5 P0 PASS + Docs PASS — UNCONDITIONAL GO FOR v1.2.0)
+
+Published immutable release (`ca67c29`, PR #33, exact-commit `main` CI passed strictly before `Release Binaries`; immutable `v1.1.5`–`v1.1.8` preserved unmodified); audited at Independent Evaluator Checkpoint #2H (**`79/100`**, **`5/5` P0 PASS**, **Docs PASS**, **UNCONDITIONAL GO TO ADVANCE TO `v1.2.0`**):
 
 ### Fixed & Verified Locally (Awaiting Publication & Checkpoint #2H)
 - **Complete Producer-Domain Integer Bounds & Overflow-Safe Numeric Conversion (`G1` / `F2` — `scripts/{validate-evidence.py,test-evidence-validator.py,verify-checkpoint.py}`, `.github/workflows/{ci,release}.yml`):**

@@ -202,7 +202,7 @@ jobs:
 
           - **Verified Immutable Commit (\`main\`):** \`${IMMUTABLE_SHA}\`
           - **Exact-Commit \`main\` CI (\`.github/workflows/ci.yml\`):** [Run \`${CI_RUN_ID}\`](https://github.com/${{ github.repository }}/actions/runs/${CI_RUN_ID}) — passed strictly before release publication
-          - **Pre-Publication Verification:** All 3 platform archives built from \`${IMMUTABLE_SHA}\`, defined schema/corpus/retrieval-inequality/overflow-free serial-timing-feasibility & 22 canonical threshold checks validated (\`test-evidence-validator.py\`, \`validate-evidence.py\`, \`check-readme-reconciliation.py\`, \`verify-checkpoint.py\`), draft assets re-downloaded and SHA-256-verified byte-for-byte, and published Linux x86_64 binary smoke-executed prior to publishing.
+          - **Pre-Publication Verification:** All 3 platform archives built from \`${IMMUTABLE_SHA}\`, defined schema/corpus/retrieval-inequality/overflow-free serial-timing-feasibility & all canonical P0/P1 threshold checks validated (\`test-evidence-validator.py\`, \`validate-evidence.py\`, \`check-readme-reconciliation.py\`, \`verify-checkpoint.py\`), draft assets re-downloaded and SHA-256-verified byte-for-byte, and published Linux x86_64 binary smoke-executed prior to publishing.
 
           ## Failure-Propagating Version-Pinned Install
           \`\`\`bash

@@ -921,7 +921,7 @@ fn compute_sqlite_logical_digest(db_path: &Path, read_only: bool) -> HiveResult<
     let mut hasher = Sha256::new();
     let mut tbl_stmt = conn
         .prepare(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'engrams_fts_%' ORDER BY name",
         )
         .map_err(|e| HiveError::Storage(format!("failed to enumerate tables in '{}': {e}", db_path.display())))?;
     let tables: Vec<String> = tbl_stmt
@@ -1549,6 +1549,7 @@ mod tests {
                 tags: vec!["ops".into(), "backup".into()],
                 importance: 10,
                 source_peer: None,
+                ..Default::default()
             })
             .unwrap();
             node.ingest(IngestRequest {
@@ -1560,6 +1561,7 @@ mod tests {
                 tags: vec!["postgres".into()],
                 importance: 8,
                 source_peer: None,
+                ..Default::default()
             })
             .unwrap();
             node.set_federation_policy(FederationPolicy::explicit_opt_in())
@@ -1638,6 +1640,7 @@ mod tests {
             tags: vec!["tls".into()],
             importance: 10,
             source_peer: None,
+            ..Default::default()
         })
         .unwrap();
 
@@ -1694,6 +1697,7 @@ mod tests {
                 tags: vec!["alpha".into()],
                 importance: 8,
                 source_peer: None,
+                ..Default::default()
             })
             .unwrap();
             let created = create_verified_backup_from_node(&src, &backup_root, true).unwrap();
@@ -1713,6 +1717,7 @@ mod tests {
                 tags: vec!["original".into()],
                 importance: 10,
                 source_peer: None,
+                ..Default::default()
             })
             .unwrap();
         }
@@ -1800,6 +1805,7 @@ mod tests {
                 tags: vec!["beta".into()],
                 importance: 8,
                 source_peer: None,
+                ..Default::default()
             })
             .unwrap();
             let created = create_verified_backup_from_node(&src, &backup_root, true).unwrap();
@@ -1819,6 +1825,7 @@ mod tests {
                 tags: vec!["orig".into()],
                 importance: 10,
                 source_peer: None,
+                ..Default::default()
             })
             .unwrap();
         }
@@ -1903,6 +1910,7 @@ mod tests {
                 tags: vec!["snap".into()],
                 importance: 7,
                 source_peer: None,
+                ..Default::default()
             })
             .unwrap();
             let created = create_verified_backup_from_node(&src, &backup_root, true).unwrap();
@@ -1925,6 +1933,7 @@ mod tests {
                 tags: vec!["base".into()],
                 importance: 7,
                 source_peer: None,
+                ..Default::default()
             })
             .unwrap();
             drop(live);
@@ -2012,6 +2021,7 @@ mod tests {
                 tags: vec!["sidecar".into()],
                 importance: 9,
                 source_peer: None,
+                ..Default::default()
             })
             .unwrap();
         }

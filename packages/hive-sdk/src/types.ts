@@ -44,6 +44,65 @@ export const TlpMarkingSchema = z.enum([
 ]);
 export type TlpMarking = z.infer<typeof TlpMarkingSchema>;
 
+export const SourceTypeSchema = z.enum([
+  "manual",
+  "file",
+  "url",
+  "conversation",
+  "tool_output",
+  "migration",
+  "derived",
+  "federated_peer",
+  "unknown",
+]);
+export type SourceType = z.infer<typeof SourceTypeSchema>;
+
+export const ProvenanceInputSchema = z.object({
+  source_id: z.string().optional(),
+  source_type: SourceTypeSchema.optional(),
+  source_uri: z.string().nullable().optional(),
+  revision: z.string().nullable().optional(),
+  location: z.string().nullable().optional(),
+  author_agent: z.string().optional(),
+  derived_from_ids: z.array(z.string()).optional(),
+  is_inferred: z.boolean().optional(),
+});
+export type ProvenanceInput = z.infer<typeof ProvenanceInputSchema>;
+
+export const MemoryProvenanceSchema = z.object({
+  source_id: z.string(),
+  source_type: SourceTypeSchema,
+  source_uri: z.string().nullable().optional(),
+  content_digest: z.string(),
+  revision: z.string().nullable().optional(),
+  acquired_at: z.number(),
+  location: z.string().nullable().optional(),
+  author_agent: z.string(),
+  derived_from_ids: z.array(z.string()).default([]),
+  is_inferred: z.boolean().default(false),
+  revoked: z.boolean().default(false),
+  revoked_at: z.number().nullable().optional(),
+  revoked_reason: z.string().nullable().optional(),
+  verification_status: z.string().default("recorded_origin_unverified_truth"),
+});
+export type MemoryProvenance = z.infer<typeof MemoryProvenanceSchema>;
+
+export const FeatureContributionSchema = z.object({
+  name: z.string(),
+  raw_value: z.number(),
+  weight: z.number(),
+  contribution: z.number(),
+});
+
+export const ScoreBreakdownSchema = z.object({
+  contributions: z.array(FeatureContributionSchema),
+  raw_logit: z.number(),
+  final_bid_score: z.number(),
+  relevance_gate: z.number(),
+  explanation: z.string(),
+});
+export type ScoreBreakdown = z.infer<typeof ScoreBreakdownSchema>;
+
 export const IngestRequestSchema = z.object({
   content: z.string().min(1),
   abstract_form: z.string().nullable().optional(),
@@ -53,6 +112,7 @@ export const IngestRequestSchema = z.object({
   tags: z.array(z.string()).default([]),
   importance: z.number().int().min(1).max(10).default(5),
   source_peer: z.string().nullable().optional(),
+  provenance: ProvenanceInputSchema.optional(),
 });
 export type IngestRequest = z.input<typeof IngestRequestSchema>;
 
@@ -72,6 +132,8 @@ export const RecallBidSchema = z.object({
   corroboration_count: z.number(),
   untrusted_envelope: z.boolean(),
   features: z.array(z.number()),
+  provenance: MemoryProvenanceSchema.nullable().optional(),
+  score_breakdown: ScoreBreakdownSchema.nullable().optional(),
 });
 export type RecallBid = z.infer<typeof RecallBidSchema>;
 
@@ -304,4 +366,90 @@ export interface CreateVaccineInput {
   malicious_samples?: string[];
   apply_if_passed?: boolean;
   human_approved_for_public_export?: boolean;
+}
+
+// ============================================================================
+// v1.2.0 Commercial Release Types (P1.1 – P1.5)
+// ============================================================================
+
+export interface EngramQueryFilter {
+  q?: string;
+  tier?: string;
+  privacy?: string;
+  kind?: string;
+  source_id?: string;
+  author?: string;
+  quarantined?: boolean;
+  include_archived?: boolean;
+  include_deleted?: boolean;
+  sort_by?: string;
+  limit?: number;
+  offset?: number;
+}
+
+export interface EngramSummary {
+  id: string;
+  node_id: string;
+  kind: MemoryKind;
+  tier: MemoryTier;
+  tier_locked: boolean;
+  privacy_tier: PrivacyTier;
+  content: string;
+  tags: string[];
+  importance: number;
+  q_value: number;
+  access_count: number;
+  corroboration_count: number;
+  quarantined: boolean;
+  is_active: boolean;
+  deleted_at?: number | null;
+  superseded_by?: string | null;
+  created_at: number;
+  last_activated_at: number;
+  provenance: MemoryProvenance;
+  edge_count: number;
+}
+
+export interface EngramListPage {
+  total_matching: number;
+  total_in_store: number;
+  limit: number;
+  offset: number;
+  has_more: boolean;
+  query_ms: number;
+  items: EngramSummary[];
+}
+
+export interface EngramCorrectionRequest {
+  content?: string;
+  tags?: string[];
+  importance?: number;
+  kind?: MemoryKind;
+  privacy_tier?: PrivacyTier;
+  reason?: string;
+  actor?: string;
+}
+
+export type ContradictionStatus = "open" | "superseded" | "merged" | "retained_both" | "deferred";
+export type ContradictionAction = "supersede" | "merge" | "retain_both" | "defer" | "reverse";
+
+export interface ResolveContradictionRequest {
+  action: ContradictionAction;
+  winning_engram_id?: string | null;
+  merged_content?: string | null;
+  note?: string | null;
+  actor?: string | null;
+}
+
+export type MigrationFormat = "hive_portable_v1" | "claude_code" | "cursor_rules" | "mem0_jsonl";
+
+export interface MigrationImportRequest {
+  format: MigrationFormat;
+  payload: string;
+  dry_run?: boolean;
+  max_privacy_tier?: PrivacyTier | null;
+  resume_job_id?: string | null;
+  resume_offset?: number | null;
+  max_items_per_batch?: number | null;
+  actor?: string | null;
 }

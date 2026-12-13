@@ -7,8 +7,9 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::contradiction::classify_conflict_pair;
 use crate::embeddings::{cosine_f32, normalize_l2, Embedder, LocalHashEmbedder, QuantizedVec};
-use crate::engram::{default_federated_policy, EngramActor, QueryContext};
+use crate::engram::{default_federated_policy, sha256_hex_str, EngramActor, QueryContext};
 use crate::federation::{looks_contradictory, select_routing_peers, synthesize_federated_bids};
 use crate::hnsw::{DiscriminativeTokenIndex, HnswIndex};
 use crate::reconfig::{HomeostaticController, IndexStrategy, MitosisProposal, TelemetrySample, TelemetrySummary};
@@ -23,10 +24,12 @@ use crate::store::{
 use crate::taxii::{build_taxii21_envelope, export_misp_event};
 use crate::tiers::{plan_autophagy, HardSwitchRequest, TierEvolutionPolicy, TierTransition};
 use crate::types::{
-    now_unix_secs, CoarseRoutingManifest, EdgeType, EgressAuditEntry, EgressLifetimeStats,
-    FederationMode, FederationPolicy, FeedbackEvent, ForageAdmissionItem, ForageAdmissionReport,
-    ForageCandidate, HiveError, HiveEvent, HiveResult, MemoryKind, MemoryTier, PolicyUpdatePacket,
-    PrivacyTier, QueryPacket, RecallBid, RecallCoalition, TlpMarking, TrustZone, FEATURE_DIM,
+    now_unix_secs, CoarseRoutingManifest, ContradictionResolution, EdgeType, EgressAuditEntry,
+    EgressLifetimeStats, FederationMode, FederationPolicy, FeedbackEvent, ForageAdmissionItem,
+    ForageAdmissionReport, ForageCandidate, HiveError, HiveEvent, HiveResult, MemoryKind,
+    MemoryMutationAudit, MemoryProvenance, MemoryTier, MigrationJobRecord, PolicyUpdatePacket,
+    PrivacyTier, ProvenanceInput, QueryPacket, RecallBid, RecallCoalition, SourceRevocationRecord,
+    SourceType, TlpMarking, TrustZone, UsageTelemetryRecord, FEATURE_DIM,
 };
 use crate::vaccine::{
     apply_verified_vaccine, dry_run_verify_vaccine, export_osv_advisory, export_stix21_bundle,
@@ -129,6 +132,24 @@ pub struct IngestRequest {
     pub importance: u8,
     #[serde(default)]
     pub source_peer: Option<String>,
+    #[serde(default)]
+    pub provenance: Option<ProvenanceInput>,
+}
+
+impl Default for IngestRequest {
+    fn default() -> Self {
+        Self {
+            content: String::new(),
+            abstract_form: None,
+            kind: MemoryKind::Fact,
+            tier: MemoryTier::Short,
+            privacy_tier: PrivacyTier::LocalOnly,
+            tags: Vec::new(),
+            importance: 5,
+            source_peer: None,
+            provenance: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -168,16 +189,16 @@ pub struct NodeStatus {
 /// Guard-Cell immune defenses, federated recall routing, and FL policy updates.
 pub struct HiveNode {
     pub node_id: String,
-    embedder: Arc<dyn Embedder>,
+    pub(crate) embedder: Arc<dyn Embedder>,
     consolidator: Arc<dyn SleepConsolidator>,
-    store: Option<HiveStore>,
+    pub(crate) store: Option<HiveStore>,
     pub db_path: Option<PathBuf>,
     pub key_path: Option<PathBuf>,
     pub engrams: HashMap<String, EngramActor>,
     /// Incremental HNSW small-world ANN index for sub-millisecond O(log N) recall.
-    hnsw: HnswIndex,
+    pub(crate) hnsw: HnswIndex,
     /// Bounded O(1) rare-token inverted index pairing with HNSW for hybrid semantic + exact wakeup.
-    token_index: DiscriminativeTokenIndex,
+    pub(crate) token_index: DiscriminativeTokenIndex,
 
     pub tier_policy: TierEvolutionPolicy,
     pub stigmergy: StigmergyField,
@@ -204,13 +225,19 @@ pub struct HiveNode {
     pub audit_degraded: bool,
     pub audit_write_failures: u64,
     pub last_audit_error: Option<String>,
+    pub contradictions: HashMap<String, ContradictionResolution>,
+    pub revoked_sources: HashMap<String, SourceRevocationRecord>,
+    pub usage_telemetry: Vec<UsageTelemetryRecord>,
+    pub migration_jobs: HashMap<String, MigrationJobRecord>,
+    pub mutation_audit: Vec<MemoryMutationAudit>,
     pub events: Vec<HiveEvent>,
-    mutation_epoch: u64,
-    cached_manifest: Option<(u64, Option<String>, CoarseRoutingManifest)>,
+    pub(crate) mutation_epoch: u64,
+    pub(crate) cached_manifest: Option<(u64, Option<String>, CoarseRoutingManifest)>,
 }
 
 const MAX_BUFFERED_EVENTS: usize = 512;
 const MAX_INMEM_EGRESS_AUDIT: usize = 512;
+const MAX_INMEM_MUTATION_AUDIT: usize = 1024;
 
 impl HiveNode {
     pub fn new_in_memory(node_id: impl Into<String>) -> Self {
@@ -264,6 +291,11 @@ impl HiveNode {
             audit_degraded: false,
             audit_write_failures: 0,
             last_audit_error: None,
+            contradictions: HashMap::new(),
+            revoked_sources: HashMap::new(),
+            usage_telemetry: Vec::new(),
+            migration_jobs: HashMap::new(),
+            mutation_audit: Vec::new(),
             events: Vec::new(),
             mutation_epoch: 0,
             cached_manifest: None,
@@ -502,10 +534,14 @@ impl HiveNode {
         let store = HiveStore::open(&db_path_buf)?;
 
         for actor in store.load_all_engrams()? {
-            if actor.is_active && !actor.quarantined {
+            if actor.is_active
+                && !actor.quarantined
+                && actor.deleted_at.is_none()
+                && !actor.provenance.revoked
+            {
                 node.hnsw.insert(actor.id.clone(), actor.quantized.clone());
+                node.token_index.insert(&actor.id, &actor.content, &actor.tags);
             }
-            node.token_index.insert(&actor.id, &actor.content, &actor.tags);
             node.engrams.insert(actor.id.clone(), actor);
         }
         if let Some((round, theta)) = store.load_fl_state()? {
@@ -559,8 +595,181 @@ impl HiveNode {
         }
         node.egress_audit = store.load_recent_egress_audit(MAX_INMEM_EGRESS_AUDIT)?;
         node.egress_stats = store.load_egress_lifetime_stats()?;
+        for c in store.load_all_contradictions()? {
+            node.contradictions.insert(c.id.clone(), c);
+        }
+        for r in store.load_all_revoked_sources()? {
+            node.revoked_sources.insert(r.source_id.clone(), r);
+        }
+        node.usage_telemetry = store.load_all_usage_telemetry()?;
+        for j in store.load_all_migration_jobs()? {
+            node.migration_jobs.insert(j.job_id.clone(), j);
+        }
+        node.mutation_audit = store.load_mutation_audit(None, MAX_INMEM_MUTATION_AUDIT)?;
         node.store = Some(store);
         Ok(node)
+    }
+
+    /// Synchronizes secondary in-memory retrieval indexes (`HnswIndex`, `DiscriminativeTokenIndex`)
+    /// with an engram's current lifecycle state so deleted, quarantined, archived, or revoked
+    /// memories NEVER linger in secondary indexes.
+    pub(crate) fn sync_secondary_indexes_for(&mut self, actor: &EngramActor, reindex_vector: bool) {
+        let indexable = actor.is_active
+            && !actor.quarantined
+            && actor.deleted_at.is_none()
+            && !actor.provenance.revoked;
+        if indexable {
+            if reindex_vector || !self.hnsw.contains_active(&actor.id) {
+                self.hnsw.remove(&actor.id);
+                self.hnsw.insert(actor.id.clone(), actor.quantized.clone());
+            }
+            self.token_index.insert(&actor.id, &actor.content, &actor.tags);
+        } else {
+            self.hnsw.remove(&actor.id);
+            self.token_index.remove(&actor.id);
+        }
+    }
+
+    /// Directly inspects all three secondary indexes (`HnswIndex`, `DiscriminativeTokenIndex`, SQLite FTS5)
+    /// to verify whether an engram ID is present in any secondary index.
+    pub fn secondary_index_presence(&self, id: &str) -> HiveResult<(bool, bool, bool)> {
+        let in_hnsw = self.hnsw.contains_active(id);
+        let in_token = self.token_index.contains_doc(id);
+        let in_fts = match &self.store {
+            Some(store) => store.fts_contains_engram(id)?,
+            None => false,
+        };
+        Ok((in_hnsw, in_token, in_fts))
+    }
+
+    pub(crate) fn record_mutation_audit(
+        &mut self,
+        engram_id: impl Into<String>,
+        action: impl Into<String>,
+        actor: impl Into<String>,
+        reason: impl Into<String>,
+        before_summary: Option<String>,
+        after_summary: Option<String>,
+    ) -> HiveResult<MemoryMutationAudit> {
+        let entry = MemoryMutationAudit {
+            id: uuid::Uuid::new_v4().to_string(),
+            timestamp: now_unix_secs(),
+            engram_id: engram_id.into(),
+            action: action.into(),
+            actor: actor.into(),
+            reason: reason.into(),
+            before_summary,
+            after_summary,
+        };
+        if let Some(store) = &self.store {
+            store.append_mutation_audit(&entry)?;
+        }
+        self.mutation_audit.insert(0, entry.clone());
+        if self.mutation_audit.len() > MAX_INMEM_MUTATION_AUDIT {
+            self.mutation_audit.truncate(MAX_INMEM_MUTATION_AUDIT);
+        }
+        Ok(entry)
+    }
+
+    fn resolve_ingest_provenance(
+        &self,
+        content: &str,
+        source_peer: Option<&str>,
+        input: Option<ProvenanceInput>,
+    ) -> HiveResult<MemoryProvenance> {
+        let now = now_unix_secs();
+        let digest = sha256_hex_str(content);
+        let prov = match input {
+            Some(p) => {
+                let sid = p
+                    .source_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| "manual:unknown".to_string());
+                let stype = p.source_type.unwrap_or(if sid == "manual:unknown" {
+                    SourceType::Unknown
+                } else {
+                    SourceType::Manual
+                });
+                let author = p
+                    .author_agent
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| "unknown".to_string());
+                MemoryProvenance {
+                    source_id: sid,
+                    source_type: stype,
+                    source_uri: p.source_uri,
+                    content_digest: digest,
+                    revision: p.revision.or_else(|| Some("v1".to_string())),
+                    acquired_at: now,
+                    location: p.location,
+                    author_agent: author,
+                    derived_from_ids: p.derived_from_ids,
+                    is_inferred: p.is_inferred,
+                    revoked: false,
+                    revoked_at: None,
+                    revoked_reason: None,
+                    verification_status: "recorded_origin_unverified_truth".to_string(),
+                }
+            }
+            None => {
+                let (source_id, source_type, author_agent) = match source_peer {
+                    Some(sp) if sp.starts_with("forager:") => {
+                        (sp.to_string(), SourceType::Url, "forager-bee".to_string())
+                    }
+                    Some(sp) if sp.starts_with("nurse-bee:") => {
+                        (sp.to_string(), SourceType::Derived, sp.to_string())
+                    }
+                    Some(sp) if !sp.trim().is_empty() => {
+                        (format!("peer:{sp}"), SourceType::FederatedPeer, sp.to_string())
+                    }
+                    _ => (
+                        "manual:unknown".to_string(),
+                        SourceType::Unknown,
+                        "unknown".to_string(),
+                    ),
+                };
+                MemoryProvenance {
+                    source_id,
+                    source_type,
+                    source_uri: None,
+                    content_digest: digest,
+                    revision: Some("v1".to_string()),
+                    acquired_at: now,
+                    location: None,
+                    author_agent,
+                    derived_from_ids: Vec::new(),
+                    is_inferred: false,
+                    revoked: false,
+                    revoked_at: None,
+                    revoked_reason: None,
+                    verification_status: "recorded_origin_unverified_truth".to_string(),
+                }
+            }
+        };
+
+        if self.revoked_sources.contains_key(&prov.source_id) {
+            return Err(HiveError::Security(format!(
+                "source '{}' has been revoked and cannot be ingested",
+                prov.source_id
+            )));
+        }
+        for parent_id in &prov.derived_from_ids {
+            if let Some(parent) = self.engrams.get(parent_id) {
+                if parent.provenance.revoked {
+                    return Err(HiveError::Security(format!(
+                        "parent memory '{parent_id}' comes from revoked source '{}' and cannot be derived from",
+                        parent.provenance.source_id
+                    )));
+                }
+            }
+        }
+        Ok(prov)
     }
 
     pub fn embed_text(&self, text: &str) -> Vec<f32> {
@@ -568,15 +777,23 @@ impl HiveNode {
     }
 
     pub fn active_count(&self) -> usize {
-        self.engrams.values().filter(|e| e.is_active && !e.quarantined).count()
+        self.engrams
+            .values()
+            .filter(|e| e.is_active && !e.quarantined && e.deleted_at.is_none() && !e.provenance.revoked)
+            .count()
     }
 
-    /// Ingests a new memory as a signed virtual `EngramActor`, auto-linking semantic neighbors
-    /// and flagging contradictions explicitly.
+    /// Ingests a new memory as a signed virtual `EngramActor`, auto-linking semantic neighbors,
+    /// recording structured provenance, and flagging contradictions explicitly without silent deletion.
     pub fn ingest(&mut self, req: IngestRequest) -> HiveResult<EngramActor> {
         if req.content.trim().is_empty() {
             return Err(HiveError::InvalidTransition("content cannot be empty".into()));
         }
+        let provenance = self.resolve_ingest_provenance(
+            &req.content,
+            req.source_peer.as_deref(),
+            req.provenance,
+        )?;
         let id = uuid::Uuid::new_v4().to_string();
         let vec = self.embedder.embed(&req.content);
         let abstract_form = match req.abstract_form {
@@ -606,34 +823,61 @@ impl HiveNode {
             sig,
         );
         actor.source_peer = req.source_peer;
+        actor.provenance = provenance;
 
-        // Auto-link top semantic neighbors (bounded, skipped when bulk-loading large stores for speed)
         let max_deg = self.controller.profile.max_out_degree;
+        for parent_id in actor.provenance.derived_from_ids.clone() {
+            if self.engrams.contains_key(&parent_id) {
+                actor.upsert_edge(parent_id, EdgeType::DerivedFrom, 0.9, max_deg);
+            }
+        }
+
+        // Auto-link top semantic neighbors & detect non-destructive conflicts (bounded for bulk speed)
+        let mut new_conflicts: Vec<(String, crate::contradiction::ConflictAssessment)> = Vec::new();
         if self.engrams.len() <= 2_500 {
-            let mut sims: Vec<(f32, String, bool)> = self
+            let mut sims: Vec<(f32, String, bool, Option<crate::contradiction::ConflictAssessment>)> = self
                 .engrams
                 .values()
-                .filter(|e| e.is_active && !e.quarantined)
+                .filter(|e| e.is_active && !e.quarantined && e.deleted_at.is_none() && !e.provenance.revoked)
                 .map(|e| {
                     let s = cosine_f32(&actor.embedding, &e.embedding);
-                    let contra = s >= 0.42 && looks_contradictory(&actor.content, &e.content);
-                    (s, e.id.clone(), contra)
+                    let assess = if s >= 0.25 {
+                        let a = classify_conflict_pair(
+                            &e.content,
+                            &actor.content,
+                            Some(e.created_at),
+                            Some(actor.created_at),
+                        );
+                        if a.is_actionable_conflict() {
+                            Some(a)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    let contra = assess.is_some()
+                        || (s >= 0.42 && looks_contradictory(&actor.content, &e.content));
+                    (s, e.id.clone(), contra, assess)
                 })
-                .filter(|(s, _, _)| *s >= 0.35)
+                .filter(|(s, _, contra, _)| *s >= 0.35 || *contra)
                 .collect();
             sims.sort_by(|a, b| b.0.total_cmp(&a.0));
-            for (s, peer_engram_id, contra) in sims.into_iter().take(4) {
+            for (s, peer_engram_id, contra, assess) in sims.into_iter().take(4) {
                 let etype = if contra {
                     EdgeType::Contradicts
                 } else {
                     EdgeType::Associates
                 };
-                actor.upsert_edge(peer_engram_id.clone(), etype, s * 0.7, max_deg);
+                actor.upsert_edge(peer_engram_id.clone(), etype, s.max(0.4) * 0.7, max_deg);
                 if let Some(existing) = self.engrams.get_mut(&peer_engram_id) {
-                    existing.upsert_edge(id.clone(), etype, s * 0.7, max_deg);
+                    existing.upsert_edge(id.clone(), etype, s.max(0.4) * 0.7, max_deg);
                     if let Some(store) = &self.store {
                         store.upsert_engram(existing)?;
                     }
+                }
+                if let Some(a) = assess {
+                    new_conflicts.push((peer_engram_id, a));
                 }
             }
         }
@@ -646,11 +890,11 @@ impl HiveNode {
             tier: actor.tier,
             kind: actor.kind,
         });
-        if actor.is_active && !actor.quarantined {
-            self.hnsw.insert(actor.id.clone(), actor.quantized.clone());
-        }
-        self.token_index.insert(&actor.id, &actor.content, &actor.tags);
+        self.sync_secondary_indexes_for(&actor, true);
         self.engrams.insert(actor.id.clone(), actor.clone());
+        for (peer_id, assess) in new_conflicts {
+            let _ = self.register_detected_conflict(&peer_id, &actor.id, &assess);
+        }
         self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
         Ok(actor)
     }
@@ -665,7 +909,16 @@ impl HiveNode {
             req.abstract_form
         };
         let sig = self.signer.sign(&id);
-        let actor = EngramActor::new(
+        let provenance = self
+            .resolve_ingest_provenance(&req.content, req.source_peer.as_deref(), req.provenance)
+            .unwrap_or_else(|_| MemoryProvenance {
+                source_id: "manual:unknown".into(),
+                source_type: SourceType::Unknown,
+                content_digest: sha256_hex_str(&req.content),
+                acquired_at: now_unix_secs(),
+                ..Default::default()
+            });
+        let mut actor = EngramActor::new(
             id.clone(),
             self.node_id.clone(),
             req.kind,
@@ -678,10 +931,9 @@ impl HiveNode {
             vec,
             sig,
         );
-        if actor.is_active && !actor.quarantined {
-            self.hnsw.insert(id.clone(), actor.quantized.clone());
-        }
-        self.token_index.insert(&id, &actor.content, &actor.tags);
+        actor.source_peer = req.source_peer;
+        actor.provenance = provenance;
+        self.sync_secondary_indexes_for(&actor, true);
         self.engrams.insert(id.clone(), actor);
         self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
         id
@@ -766,7 +1018,11 @@ impl HiveNode {
             let mut next_frontier = Vec::new();
             for actor_id in &frontier {
                 if let Some(actor) = self.engrams.get(actor_id) {
-                    if !actor.is_active || actor.quarantined {
+                    if !actor.is_active
+                        || actor.quarantined
+                        || actor.deleted_at.is_some()
+                        || actor.provenance.revoked
+                    {
                         continue;
                     }
                     if !query.caller_zone.is_local() && actor.privacy_tier == PrivacyTier::LocalOnly {
@@ -794,7 +1050,11 @@ impl HiveNode {
                         );
                         for msg in msgs {
                             if let Some(target) = self.engrams.get(&msg.target_id) {
-                                if !target.is_active || target.quarantined {
+                                if !target.is_active
+                                    || target.quarantined
+                                    || target.deleted_at.is_some()
+                                    || target.provenance.revoked
+                                {
                                     continue;
                                 }
                                 let prev = activation_map.get(&msg.target_id).copied().unwrap_or(0.0);
@@ -824,7 +1084,11 @@ impl HiveNode {
             let Some(actor) = self.engrams.get(actor_id) else {
                 continue;
             };
-            if !actor.is_active || actor.quarantined {
+            if !actor.is_active
+                || actor.quarantined
+                || actor.deleted_at.is_some()
+                || actor.provenance.revoked
+            {
                 continue;
             }
             // Per-engram autonomous privacy gate
@@ -832,15 +1096,26 @@ impl HiveNode {
                 continue;
             }
 
-            // Compute contradiction penalty if an active contradicting neighbor has higher Q
-            let contra_pen = actor
+            // Compute contradiction penalty if an active contradicting neighbor has higher Q,
+            // plus explicit supersession demotion if an operator resolved a contradiction
+            // marking this memory superseded (without destroying the superseded record).
+            let mut contra_pen = actor
                 .edges
                 .iter()
                 .filter(|e| e.edge_type == EdgeType::Contradicts)
                 .filter_map(|e| self.engrams.get(&e.target_id))
-                .filter(|other| other.is_active && other.q_value > actor.q_value)
+                .filter(|other| {
+                    other.is_active
+                        && !other.quarantined
+                        && other.deleted_at.is_none()
+                        && !other.provenance.revoked
+                        && other.q_value > actor.q_value
+                })
                 .map(|other| other.q_value)
                 .fold(0.0_f32, f32::max);
+            if actor.superseded_by.is_some() {
+                contra_pen = (contra_pen + 0.65).min(1.5);
+            }
 
             let feats = actor.extract_features(
                 &qctx,
@@ -851,25 +1126,66 @@ impl HiveNode {
                 &self.stigmergy,
                 use_quantized,
             );
-            let bid_score = actor.compute_bid(&feats, &self.theta_fed);
+            let (bid_score, breakdown) = actor.compute_bid_with_breakdown(&feats, &self.theta_fed);
             if bid_score < 0.05 {
                 continue;
             }
 
-            let (content, redacted, untrusted_envelope) = if query.caller_zone.is_local() {
-                (actor.content.clone(), false, false)
-            } else {
-                let raw_out = actor
-                    .abstract_form
-                    .as_deref()
-                    .unwrap_or(actor.content.as_str());
-                let (scrubbed, _) = self.sentry.scrub(raw_out);
-                (
-                    PromptInjectionGuard::wrap_untrusted_envelope(&self.node_id, &scrubbed),
-                    true,
-                    true,
-                )
-            };
+            let (content, redacted, untrusted_envelope, bid_provenance, bid_breakdown) =
+                if query.caller_zone.is_local() {
+                    (
+                        actor.content.clone(),
+                        false,
+                        false,
+                        Some(actor.provenance.clone()),
+                        Some(breakdown),
+                    )
+                } else {
+                    let raw_out = actor
+                        .abstract_form
+                        .as_deref()
+                        .unwrap_or(actor.content.as_str());
+                    let (scrubbed, _) = self.sentry.scrub(raw_out);
+                    // Scrub provenance for external callers so local paths / authors never leak!
+                    let mut ext_prov = actor.provenance.clone();
+                    ext_prov.author_agent = "redacted".to_string();
+                    ext_prov.location = ext_prov.location.and_then(|loc| {
+                        if self.sentry.contains_sensitive_material(&loc)
+                            || loc.starts_with('/')
+                            || loc.contains("file://")
+                            || loc.contains('\\')
+                        {
+                            None
+                        } else {
+                            Some(self.sentry.scrub(&loc).0)
+                        }
+                    });
+                    ext_prov.source_uri = ext_prov.source_uri.and_then(|uri| {
+                        if self.sentry.contains_sensitive_material(&uri)
+                            || uri.starts_with('/')
+                            || uri.starts_with("file://")
+                        {
+                            None
+                        } else {
+                            Some(self.sentry.scrub(&uri).0)
+                        }
+                    });
+                    if self.sentry.contains_sensitive_material(&ext_prov.source_id)
+                        || ext_prov.source_id.starts_with('/')
+                    {
+                        ext_prov.source_id = format!(
+                            "redacted-source:{}",
+                            &ext_prov.content_digest[..12.min(ext_prov.content_digest.len())]
+                        );
+                    }
+                    (
+                        PromptInjectionGuard::wrap_untrusted_envelope(&self.node_id, &scrubbed),
+                        true,
+                        true,
+                        Some(ext_prov),
+                        None,
+                    )
+                };
 
             let hop_depth = hop_map.get(actor_id).copied().unwrap_or(0);
             raw_bids.push((
@@ -890,6 +1206,8 @@ impl HiveNode {
                     corroboration_count: actor.corroboration_count,
                     untrusted_envelope,
                     features: feats,
+                    provenance: bid_provenance,
+                    score_breakdown: bid_breakdown,
                 },
             ));
         }
@@ -968,6 +1286,8 @@ impl HiveNode {
                         .map(|e| {
                             e.is_active
                                 && !e.quarantined
+                                && e.deleted_at.is_none()
+                                && !e.provenance.revoked
                                 && (!external || e.privacy_tier != PrivacyTier::LocalOnly)
                         })
                         .unwrap_or(false)
@@ -987,6 +1307,8 @@ impl HiveNode {
                                 .map(|e| {
                                     e.is_active
                                         && !e.quarantined
+                                        && e.deleted_at.is_none()
+                                        && !e.provenance.revoked
                                         && (!external || e.privacy_tier != PrivacyTier::LocalOnly)
                                 })
                                 .unwrap_or(false)
@@ -1006,13 +1328,15 @@ impl HiveNode {
                     for e in self.engrams.values() {
                         if !e.is_active
                             || e.quarantined
+                            || e.deleted_at.is_some()
+                            || e.provenance.revoked
                             || e.privacy_tier == PrivacyTier::LocalOnly
                             || seen.contains(&e.id)
                         {
                             continue;
                         }
                         let sim = e.quantized.dot(query_qvec).max(0.0);
-                    let s = sim * (0.88 + 0.24 * e.q_value);
+                        let s = sim * (0.88 + 0.24 * e.q_value);
                         scored.push((s, e.id.clone()));
                     }
                 }
@@ -1020,7 +1344,7 @@ impl HiveNode {
             IndexStrategy::QuantizedInt8 | IndexStrategy::ClusteredPartition => {
                 let mut seen = HashSet::new();
                 for e in self.engrams.values() {
-                    if !e.is_active || e.quarantined {
+                    if !e.is_active || e.quarantined || e.deleted_at.is_some() || e.provenance.revoked {
                         continue;
                     }
                     if external && e.privacy_tier == PrivacyTier::LocalOnly {
@@ -1048,6 +1372,8 @@ impl HiveNode {
                                 .map(|e| {
                                     e.is_active
                                         && !e.quarantined
+                                        && e.deleted_at.is_none()
+                                        && !e.provenance.revoked
                                         && (!external || e.privacy_tier != PrivacyTier::LocalOnly)
                                 })
                                 .unwrap_or(false)
@@ -1062,7 +1388,7 @@ impl HiveNode {
             IndexStrategy::ExactF32 => {
                 let mut seen = HashSet::new();
                 for e in self.engrams.values() {
-                    if !e.is_active || e.quarantined {
+                    if !e.is_active || e.quarantined || e.deleted_at.is_some() || e.provenance.revoked {
                         continue;
                     }
                     if external && e.privacy_tier == PrivacyTier::LocalOnly {
@@ -1090,6 +1416,8 @@ impl HiveNode {
                                 .map(|e| {
                                     e.is_active
                                         && !e.quarantined
+                                        && e.deleted_at.is_none()
+                                        && !e.provenance.revoked
                                         && (!external || e.privacy_tier != PrivacyTier::LocalOnly)
                                 })
                                 .unwrap_or(false)
@@ -1326,7 +1654,15 @@ impl HiveNode {
             1.0,
         ]);
         let bid = ev.bid_score.unwrap_or(0.5);
-        let grad = actor.apply_feedback(&features, bid, ev.reward, 0.22, 0.12);
+        let grad = actor.apply_feedback_with_context(
+            &features,
+            bid,
+            ev.reward,
+            0.22,
+            0.12,
+            &ev.session_id,
+            "memrl_feedback",
+        );
         actor.record_activation(&ev.session_id, now);
 
         for i in 0..FEATURE_DIM {
@@ -1358,11 +1694,11 @@ impl HiveNode {
 
         // Immediate autonomous tier evolution check after feedback
         let trans = actor.evolve_tier(&self.tier_policy, now);
-        let active_for_hnsw = actor.is_active && !actor.quarantined;
+        let actor_snapshot = actor.clone();
         if let Some(store) = &self.store {
-            store.upsert_engram(actor)?;
+            store.upsert_engram(&actor_snapshot)?;
         }
-        self.hnsw.set_active(&ev.engram_id, active_for_hnsw);
+        self.sync_secondary_indexes_for(&actor_snapshot, false);
         self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
         if let Some(t) = &trans {
             self.push_event(HiveEvent::TierTransition {
@@ -1383,27 +1719,46 @@ impl HiveNode {
         req: &HardSwitchRequest,
     ) -> HiveResult<TierTransition> {
         let now = now_unix_secs();
-        let (trans, active_for_hnsw, qvec) = {
+        let (trans, actor_snapshot, before_summary) = {
             let actor = self
                 .engrams
                 .get_mut(engram_id)
                 .ok_or_else(|| HiveError::NotFound(engram_id.to_string()))?;
+            let before = format!(
+                "tier={} tier_locked={} quarantined={} active={}",
+                actor.tier.as_str(),
+                actor.tier_locked,
+                actor.quarantined,
+                actor.is_active
+            );
             let trans = actor.hard_switch(req, now)?;
-            let active_for_hnsw = actor.is_active && !actor.quarantined;
             if let Some(store) = &self.store {
                 store.upsert_engram(actor)?;
             }
-            (trans, active_for_hnsw, actor.quantized.clone())
+            (trans, actor.clone(), before)
         };
-        if active_for_hnsw {
-            if self.hnsw.contains(engram_id) {
-                self.hnsw.set_active(engram_id, true);
+        self.sync_secondary_indexes_for(&actor_snapshot, false);
+        let after_summary = format!(
+            "tier={} tier_locked={} quarantined={} active={}",
+            actor_snapshot.tier.as_str(),
+            actor_snapshot.tier_locked,
+            actor_snapshot.quarantined,
+            actor_snapshot.is_active
+        );
+        let _ = self.record_mutation_audit(
+            engram_id,
+            if req.quarantine {
+                "quarantine"
+            } else if req.target == MemoryTier::Perm {
+                "hard_switch_perm"
             } else {
-                self.hnsw.insert(engram_id.to_string(), qvec);
-            }
-        } else {
-            self.hnsw.set_active(engram_id, false);
-        }
+                "hard_switch_temp"
+            },
+            "operator",
+            &req.reason,
+            Some(before_summary),
+            Some(after_summary),
+        );
         self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
         self.push_event(HiveEvent::TierTransition {
             engram_id: engram_id.to_string(),
@@ -1529,6 +1884,24 @@ impl HiveNode {
                 tags,
                 importance: if corrob >= 2 { 6 } else { 4 },
                 source_peer: Some(format!("forager:{}", c.source_domain)),
+                provenance: Some(ProvenanceInput {
+                    source_id: Some(format!("forager:{}", c.source_domain)),
+                    source_type: Some(SourceType::Url),
+                    source_uri: if c.source_url.trim().is_empty() {
+                        None
+                    } else {
+                        Some(c.source_url.clone())
+                    },
+                    revision: None,
+                    location: if c.source_url.trim().is_empty() {
+                        None
+                    } else {
+                        Some(c.source_url.clone())
+                    },
+                    author_agent: Some("forager-bee".into()),
+                    derived_from_ids: Vec::new(),
+                    is_inferred: false,
+                }),
             })?;
             actor.corroboration_count = corrob as u32;
             actor.provenance_trust = if corrob >= 2 { 0.80 } else { 0.55 };
@@ -1592,7 +1965,8 @@ impl HiveNode {
                 }
             }
             if archived {
-                self.hnsw.set_active(id, false);
+                self.hnsw.remove(id);
+                self.token_index.remove(id);
             }
         }
 
@@ -1744,6 +2118,10 @@ impl HiveNode {
                 }
             }
             let (clean_abs, _) = self.sentry.scrub(&abstract_form);
+            let cluster_source_ids: Vec<String> = cluster_idx
+                .iter()
+                .map(|&idx| candidates[idx].0.clone())
+                .collect();
             let proc_cell = self.ingest(IngestRequest {
                 content: summary,
                 abstract_form: if cluster_privacy == PrivacyTier::LocalOnly {
@@ -1757,6 +2135,16 @@ impl HiveNode {
                 tags: merged_tags,
                 importance: 8,
                 source_peer: Some(format!("nurse-bee:{}", self.node_id)),
+                provenance: Some(ProvenanceInput {
+                    source_id: Some(format!("nurse-bee:{}", self.node_id)),
+                    source_type: Some(SourceType::Derived),
+                    source_uri: None,
+                    revision: Some("v1".into()),
+                    location: None,
+                    author_agent: Some(format!("nurse-bee:{}", self.node_id)),
+                    derived_from_ids: cluster_source_ids,
+                    is_inferred: true,
+                }),
             })?;
             for &idx in &cluster_idx {
                 let src_id = &candidates[idx].0;
@@ -1861,6 +2249,8 @@ impl HiveNode {
             .filter(|e| {
                 e.is_active
                     && !e.quarantined
+                    && e.deleted_at.is_none()
+                    && !e.provenance.revoked
                     && e.privacy_tier != PrivacyTier::LocalOnly
             })
             .collect();
@@ -2415,6 +2805,16 @@ impl HiveNode {
                 tags: entry.tags,
                 importance: entry.importance,
                 source_peer: Some("memory-system:sqlite".into()),
+                provenance: Some(ProvenanceInput {
+                    source_id: Some("memory-system:sqlite".into()),
+                    source_type: Some(SourceType::Migration),
+                    source_uri: None,
+                    revision: None,
+                    location: None,
+                    author_agent: Some("memory-system".into()),
+                    derived_from_ids: Vec::new(),
+                    is_inferred: false,
+                }),
             })?;
             if !entry.is_active {
                 actor.is_active = false;
@@ -2426,7 +2826,8 @@ impl HiveNode {
                         store.upsert_engram(stored)?;
                     }
                 }
-                self.hnsw.set_active(&actor.id, false);
+                self.hnsw.remove(&actor.id);
+                self.token_index.remove(&actor.id);
             }
             count += 1;
         }
@@ -2446,6 +2847,16 @@ impl HiveNode {
                 tags: entry.tags,
                 importance: entry.importance,
                 source_peer: Some("memory-system:MEMORY.md".into()),
+                provenance: Some(ProvenanceInput {
+                    source_id: Some("memory-system:MEMORY.md".into()),
+                    source_type: Some(SourceType::File),
+                    source_uri: None,
+                    revision: None,
+                    location: Some("MEMORY.md".into()),
+                    author_agent: None,
+                    derived_from_ids: Vec::new(),
+                    is_inferred: false,
+                }),
             })?;
             count += 1;
         }
@@ -2453,7 +2864,11 @@ impl HiveNode {
     }
 
     pub fn export_memory_md(&self) -> String {
-        let refs: Vec<&EngramActor> = self.engrams.values().collect();
+        let refs: Vec<&EngramActor> = self
+            .engrams
+            .values()
+            .filter(|e| e.deleted_at.is_none() && !e.provenance.revoked)
+            .collect();
         render_memory_md(&refs)
     }
 
@@ -2560,6 +2975,7 @@ mod tests {
                 tags: vec!["postgres".into(), "retry".into()],
                 importance: 9,
                 source_peer: None,
+                ..Default::default()
             })
             .unwrap();
 
@@ -2574,6 +2990,7 @@ mod tests {
                 tags: vec!["postgres".into(), "retry".into()],
                 importance: 8,
                 source_peer: None,
+                ..Default::default()
             })
             .unwrap();
 
@@ -2695,6 +3112,7 @@ mod tests {
                 tags: vec!["sqlite".into()],
                 importance: 5,
                 source_peer: None,
+                ..Default::default()
             })
             .unwrap();
         assert_eq!(e.tier, MemoryTier::Temp);
@@ -2743,6 +3161,7 @@ mod tests {
                 tags: vec!["k8s".into()],
                 importance: 6,
                 source_peer: None,
+                ..Default::default()
             })
             .unwrap();
 
@@ -2816,6 +3235,7 @@ mod tests {
                     tags: vec!["k8s".into(), "nginx".into()],
                     importance: 6,
                     source_peer: None,
+                    ..Default::default()
                 })
                 .unwrap();
             }
@@ -2903,6 +3323,7 @@ mod tests {
             tags: vec!["postgres".into()],
             importance: 8,
             source_peer: None,
+            ..Default::default()
         })
         .unwrap();
         let manifest = peer.publish_routing_manifest(None, 0.05, 7);
@@ -2965,4 +3386,5 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
 }

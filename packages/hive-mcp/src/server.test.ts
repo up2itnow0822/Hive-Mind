@@ -140,4 +140,78 @@ describe("HiveMcpServer live JSON-RPC integration against hived", () => {
     );
     expect(egressJson.federation_policy.strip_query_metadata).toBe(true);
   });
+
+  it("supports v1.2.0 commercial MCP tools (inspect, mutate, contradictions, provenance, ROI, migration)", async () => {
+    const callTool = async (id: number, name: string, args: Record<string, unknown>) => {
+      const resp = await mcp.handleRequest({
+        jsonrpc: "2.0",
+        id,
+        method: "tools/call",
+        params: { name, arguments: args },
+      });
+      expect(resp?.error).toBeUndefined();
+      return JSON.parse((resp?.result as { content: Array<{ text: string }> }).content[0].text);
+    };
+
+    const a = await callTool(20, "hive_ingest", {
+      content: "MCP production telemetry uses OpenTelemetry collector on port 4317",
+      tier: "long",
+      privacy_tier: "local_only",
+      tags: ["otel", "production"],
+      source_id: "adr:otel-2025",
+      source_type: "file",
+      location: "docs/adr/otel.md#L12",
+    });
+    const b = await callTool(21, "hive_ingest", {
+      content: "MCP production telemetry must never use OpenTelemetry; send directly to StatsD on port 8125",
+      tier: "long",
+      privacy_tier: "local_only",
+      tags: ["otel", "production"],
+      source_id: "adr:statsd-2026",
+      source_type: "file",
+      location: "docs/adr/statsd.md#L8",
+    });
+
+    // Recall carries consistent structured provenance & score breakdown
+    const rec = await callTool(22, "hive_recall", { query_text: "MCP production telemetry port 4317", top_k: 5 });
+    const hitA = rec.winners.find((w: Record<string, unknown>) => w.engram_id === a.id);
+    expect(hitA).toBeTruthy();
+    expect(hitA.provenance.source_id).toBe("adr:otel-2025");
+    expect(hitA.provenance.verification_status).toBe("recorded_origin_unverified_truth");
+    expect(hitA.score_breakdown.contributions.length).toBe(12);
+
+    // Server-side inspect + single-engram inspection
+    const inspPage = await callTool(23, "hive_inspect", { q: "OpenTelemetry", limit: 10 });
+    expect(inspPage.total_matching).toBeGreaterThanOrEqual(2);
+    const inspDetail = await callTool(24, "hive_inspect", { engram_id: a.id });
+    expect(inspDetail.summary.provenance.location).toBe("docs/adr/otel.md#L12");
+
+    // Contradiction scan + resolve (retain_both)
+    const scanned = await callTool(25, "hive_contradictions", { action: "scan" });
+    expect(scanned.length).toBeGreaterThanOrEqual(1);
+    const resolved = await callTool(26, "hive_resolve_contradiction", {
+      contradiction_id: scanned[0].id,
+      action: "retain_both",
+      note: "distinct telemetry pipelines",
+    });
+    expect(resolved.status).toBe("retained_both");
+
+    // Provenance chain + source revocation
+    const chain = await callTool(27, "hive_provenance", { action: "chain", engram_id: a.id });
+    expect(chain.length).toBe(1);
+    const rev = await callTool(28, "hive_provenance", {
+      action: "revoke_source",
+      source_id: "adr:otel-2025",
+      reason: "superseded_spec",
+    });
+    expect(rev.affected_engram_ids).toContain(a.id);
+
+    // ROI & Migration export/dry-run
+    const roi = await callTool(29, "hive_roi_report", { format: "json" });
+    expect(roi.pricing.effective_date).toBeTruthy();
+    const exp = await callTool(30, "hive_migrate", { action: "export", format: "hive_portable_v1" });
+    expect(exp.credentials_excluded).toBe(true);
+    expect(exp.payload).not.toContain("adr:otel-2025");
+    expect(exp.payload).toContain(b.id);
+  });
 });

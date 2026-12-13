@@ -443,6 +443,12 @@ pub struct RecallBid {
     pub corroboration_count: u32,
     pub untrusted_envelope: bool,
     pub features: [f32; FEATURE_DIM],
+    /// Structured source citation & provenance metadata (origin record, NOT truth proof).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<MemoryProvenance>,
+    /// Named per-feature contribution breakdown explaining why this memory won or was penalized.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub score_breakdown: Option<ScoreBreakdown>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -595,4 +601,667 @@ pub enum HiveEvent {
 
 pub fn now_unix_secs() -> i64 {
     Utc::now().timestamp()
+}
+
+// ============================================================================
+// v1.2.0 Commercial Release Types (P1.1 – P1.5)
+// ============================================================================
+
+/// Origin category of a memory's primary source (manual/unknown explicitly labeled).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceType {
+    Manual,
+    File,
+    Url,
+    Conversation,
+    ToolOutput,
+    Migration,
+    Derived,
+    FederatedPeer,
+    Unknown,
+}
+
+impl Default for SourceType {
+    fn default() -> Self {
+        Self::Unknown
+    }
+}
+
+impl SourceType {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::File => "file",
+            Self::Url => "url",
+            Self::Conversation => "conversation",
+            Self::ToolOutput => "tool_output",
+            Self::Migration => "migration",
+            Self::Derived => "derived",
+            Self::FederatedPeer => "federated_peer",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "manual" => Self::Manual,
+            "file" => Self::File,
+            "url" => Self::Url,
+            "conversation" => Self::Conversation,
+            "tool_output" => Self::ToolOutput,
+            "migration" => Self::Migration,
+            "derived" => Self::Derived,
+            "federated_peer" => Self::FederatedPeer,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+fn default_verification_status() -> String {
+    "recorded_origin_unverified_truth".to_string()
+}
+
+fn default_author_agent() -> String {
+    "unknown".to_string()
+}
+
+/// Structured citation & provenance record attached to every memory (P1.3).
+/// Explicitly distinguishes recorded source/signature integrity from factual truth verification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryProvenance {
+    pub source_id: String,
+    #[serde(default)]
+    pub source_type: SourceType,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_uri: Option<String>,
+    pub content_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    pub acquired_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
+    #[serde(default = "default_author_agent")]
+    pub author_agent: String,
+    #[serde(default)]
+    pub derived_from_ids: Vec<String>,
+    #[serde(default)]
+    pub is_inferred: bool,
+    #[serde(default)]
+    pub revoked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_reason: Option<String>,
+    /// Always explicitly states origin-only vs user-confirmed vs disputed vs revoked.
+    #[serde(default = "default_verification_status")]
+    pub verification_status: String,
+}
+
+impl Default for MemoryProvenance {
+    fn default() -> Self {
+        Self {
+            source_id: "unknown".to_string(),
+            source_type: SourceType::Unknown,
+            source_uri: None,
+            content_digest: String::new(),
+            revision: None,
+            acquired_at: 0,
+            location: None,
+            author_agent: "unknown".to_string(),
+            derived_from_ids: Vec::new(),
+            is_inferred: false,
+            revoked: false,
+            revoked_at: None,
+            revoked_reason: None,
+            verification_status: default_verification_status(),
+        }
+    }
+}
+
+/// Optional provenance metadata supplied at ingest time.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ProvenanceInput {
+    #[serde(default)]
+    pub source_id: Option<String>,
+    #[serde(default)]
+    pub source_type: Option<SourceType>,
+    #[serde(default)]
+    pub source_uri: Option<String>,
+    #[serde(default)]
+    pub revision: Option<String>,
+    #[serde(default)]
+    pub location: Option<String>,
+    #[serde(default)]
+    pub author_agent: Option<String>,
+    #[serde(default)]
+    pub derived_from_ids: Vec<String>,
+    #[serde(default)]
+    pub is_inferred: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProvenanceChainNode {
+    pub engram_id: String,
+    pub depth: usize,
+    pub kind: MemoryKind,
+    pub tier: MemoryTier,
+    pub content_preview: String,
+    pub provenance: MemoryProvenance,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SourceRevocationRecord {
+    pub source_id: String,
+    pub revoked_at: i64,
+    pub reason: String,
+    pub actor: String,
+    pub affected_engram_ids: Vec<String>,
+    pub derived_engram_ids: Vec<String>,
+}
+
+/// Single named feature term in a recall score explanation (P1.1).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FeatureContribution {
+    pub name: String,
+    pub raw_value: f32,
+    pub weight: f32,
+    pub contribution: f32,
+}
+
+/// Transparent breakdown of why a micro-actor achieved its bid score (P1.1).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScoreBreakdown {
+    pub contributions: Vec<FeatureContribution>,
+    pub raw_logit: f32,
+    pub final_bid_score: f32,
+    pub relevance_gate: f32,
+    pub explanation: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReinforcementRecord {
+    pub timestamp: i64,
+    pub reward: f32,
+    pub q_before: f32,
+    pub q_after: f32,
+    pub session_id: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TierHistoryEntry {
+    pub timestamp: i64,
+    pub from_tier: MemoryTier,
+    pub to_tier: MemoryTier,
+    pub reason: String,
+    pub actor: String,
+    pub hard_switch: bool,
+}
+
+/// Durable operator audit record for every memory correction, pin, quarantine, forget, delete, restore, or revocation (P1.1).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryMutationAudit {
+    pub id: String,
+    pub timestamp: i64,
+    pub engram_id: String,
+    pub action: String,
+    pub actor: String,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_summary: Option<String>,
+}
+
+/// Server-side query parameters for 100k+ memory inspection (P1.1).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EngramQueryFilter {
+    #[serde(default)]
+    pub q: Option<String>,
+    #[serde(default)]
+    pub tier: Option<String>,
+    #[serde(default)]
+    pub privacy: Option<String>,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub source_id: Option<String>,
+    #[serde(default)]
+    pub author: Option<String>,
+    #[serde(default)]
+    pub quarantined: Option<bool>,
+    #[serde(default)]
+    pub include_archived: bool,
+    #[serde(default)]
+    pub include_deleted: bool,
+    #[serde(default)]
+    pub sort_by: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub offset: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EngramSummary {
+    pub id: String,
+    pub node_id: String,
+    pub kind: MemoryKind,
+    pub tier: MemoryTier,
+    pub tier_locked: bool,
+    pub privacy_tier: PrivacyTier,
+    pub content: String,
+    pub tags: Vec<String>,
+    pub importance: u8,
+    pub q_value: f32,
+    pub access_count: u32,
+    pub corroboration_count: u32,
+    pub quarantined: bool,
+    pub is_active: bool,
+    pub deleted_at: Option<i64>,
+    pub superseded_by: Option<String>,
+    pub created_at: i64,
+    pub last_activated_at: i64,
+    pub provenance: MemoryProvenance,
+    pub edge_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EngramListPage {
+    pub total_matching: usize,
+    pub total_in_store: usize,
+    pub limit: usize,
+    pub offset: usize,
+    pub has_more: bool,
+    pub query_ms: f64,
+    pub items: Vec<EngramSummary>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EngramDependencyRef {
+    pub direction: String,
+    pub engram_id: String,
+    pub edge_type: EdgeType,
+    pub weight: f32,
+    pub content_preview: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EngramInspectionDetail {
+    pub summary: EngramSummary,
+    pub abstract_form: Option<String>,
+    pub provenance_sig: String,
+    pub provenance_trust: f32,
+    pub source_peer: Option<String>,
+    pub last_tier_change_at: i64,
+    pub distinct_sessions: Vec<String>,
+    pub score_breakdown: ScoreBreakdown,
+    pub provenance_chain: Vec<ProvenanceChainNode>,
+    pub reinforcement_history: Vec<ReinforcementRecord>,
+    pub tier_history: Vec<TierHistoryEntry>,
+    pub dependencies: Vec<EngramDependencyRef>,
+    pub contradictions: Vec<ContradictionResolution>,
+    pub recent_mutations: Vec<MemoryMutationAudit>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EngramCorrectionRequest {
+    #[serde(default)]
+    pub content: Option<String>,
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
+    #[serde(default)]
+    pub importance: Option<u8>,
+    #[serde(default)]
+    pub kind: Option<MemoryKind>,
+    #[serde(default)]
+    pub privacy_tier: Option<PrivacyTier>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub actor: Option<String>,
+}
+
+// --- P1.2 Contradiction Resolution Types ---
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConflictKind {
+    DirectContradiction,
+    TemporalSupersession,
+    UncertainHypothesis,
+    NoConflict,
+}
+
+impl ConflictKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::DirectContradiction => "direct_contradiction",
+            Self::TemporalSupersession => "temporal_supersession",
+            Self::UncertainHypothesis => "uncertain_hypothesis",
+            Self::NoConflict => "no_conflict",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContradictionStatus {
+    Open,
+    Superseded,
+    Merged,
+    RetainedBoth,
+    Deferred,
+}
+
+impl ContradictionStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Superseded => "superseded",
+            Self::Merged => "merged",
+            Self::RetainedBoth => "retained_both",
+            Self::Deferred => "deferred",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContradictionResolutionAction {
+    Supersede,
+    Merge,
+    RetainBoth,
+    Defer,
+    Reverse,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContradictionDecisionHistoryEntry {
+    pub timestamp: i64,
+    pub action: ContradictionResolutionAction,
+    pub actor: String,
+    pub note: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub winning_engram_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merged_engram_id: Option<String>,
+}
+
+/// Durable contradiction record preserving both competing assertions side-by-side (P1.2).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContradictionResolution {
+    pub id: String,
+    pub engram_a_id: String,
+    pub engram_b_id: String,
+    pub conflict_kind: ConflictKind,
+    pub reason: String,
+    pub status: ContradictionStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub winning_engram_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merged_engram_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution_note: Option<String>,
+    pub detected_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_at: Option<i64>,
+    #[serde(default)]
+    pub history: Vec<ContradictionDecisionHistoryEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContradictionSideBySide {
+    pub resolution: ContradictionResolution,
+    pub engram_a: Option<EngramSummary>,
+    pub engram_b: Option<EngramSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merged_engram: Option<EngramSummary>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResolveContradictionRequest {
+    pub action: ContradictionResolutionAction,
+    #[serde(default)]
+    pub winning_engram_id: Option<String>,
+    #[serde(default)]
+    pub merged_content: Option<String>,
+    #[serde(default)]
+    pub note: Option<String>,
+    #[serde(default)]
+    pub actor: Option<String>,
+}
+
+// --- P1.4 Token & Cost Savings ROI Types ---
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoiPricingAssumptions {
+    pub effective_date: String,
+    pub model_name: String,
+    pub input_usd_per_1m_tokens: f64,
+    pub cached_input_usd_per_1m_tokens: f64,
+    pub output_usd_per_1m_tokens: f64,
+    pub embedding_usd_per_1m_tokens: f64,
+    pub hive_infra_usd_per_1k_ops: f64,
+}
+
+impl Default for RoiPricingAssumptions {
+    fn default() -> Self {
+        Self {
+            effective_date: "2026-12-13".to_string(),
+            model_name: "matched-frontier-coding-agent".to_string(),
+            input_usd_per_1m_tokens: 3.00,
+            cached_input_usd_per_1m_tokens: 0.30,
+            output_usd_per_1m_tokens: 15.00,
+            embedding_usd_per_1m_tokens: 0.02,
+            hive_infra_usd_per_1k_ops: 0.05,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UsageTelemetryRecord {
+    pub id: String,
+    pub timestamp: i64,
+    pub workflow: String,
+    pub task_id: String,
+    pub arm: String, // "no_memory" | "flat_rag" | "hive_mind"
+    pub input_tokens: u64,
+    pub cached_input_tokens: u64,
+    pub output_tokens: u64,
+    pub embedding_tokens: u64,
+    pub hive_ops: u64,
+    pub retries: u32,
+    pub latency_ms: f64,
+    pub task_succeeded: bool,
+    pub llm_cost_usd: f64,
+    pub hive_operating_cost_usd: f64,
+    pub total_cost_usd: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoiArmAggregate {
+    pub arm: String,
+    pub tasks_evaluated: usize,
+    pub tasks_succeeded: usize,
+    pub success_rate: f64,
+    pub total_input_tokens: u64,
+    pub total_cached_input_tokens: u64,
+    pub total_output_tokens: u64,
+    pub total_embedding_tokens: u64,
+    pub total_retries: u64,
+    pub mean_latency_ms: f64,
+    pub llm_cost_usd: f64,
+    pub hive_operating_cost_usd: f64,
+    pub total_cost_usd: f64,
+    pub cost_per_successful_task_usd: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoiWorkflowComparison {
+    pub workflow: String,
+    pub no_memory: RoiArmAggregate,
+    pub flat_rag: RoiArmAggregate,
+    pub hive_mind: RoiArmAggregate,
+    pub gross_savings_vs_no_memory_usd: f64,
+    pub net_savings_vs_no_memory_usd: f64,
+    pub net_cost_reduction_vs_no_memory_pct: f64,
+    pub net_cost_reduction_vs_flat_rag_pct: f64,
+    pub quality_delta_vs_no_memory_pp: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoiSummaryReport {
+    pub pricing: RoiPricingAssumptions,
+    pub workflows: Vec<RoiWorkflowComparison>,
+    pub overall_no_memory: RoiArmAggregate,
+    pub overall_flat_rag: RoiArmAggregate,
+    pub overall_hive_mind: RoiArmAggregate,
+    pub overall_gross_savings_usd: f64,
+    pub overall_net_savings_usd: f64,
+    pub overall_net_cost_reduction_pct: f64,
+    pub overall_net_cost_reduction_vs_flat_rag_pct: f64,
+    pub overall_quality_delta_pp: f64,
+    pub total_telemetry_records: usize,
+}
+
+// --- P1.5 Cross-Agent Migration Types (`hive-portable-v1`) ---
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MigrationFormat {
+    HivePortableV1,
+    ClaudeCode,
+    CursorRules,
+    Mem0Jsonl,
+}
+
+impl MigrationFormat {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::HivePortableV1 => "hive_portable_v1",
+            Self::ClaudeCode => "claude_code",
+            Self::CursorRules => "cursor_rules",
+            Self::Mem0Jsonl => "mem0_jsonl",
+        }
+    }
+
+    pub fn from_str_strict(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "hive-portable-v1" | "hive_portable_v1" | "portable" => Some(Self::HivePortableV1),
+            "claude-code" | "claude_code" | "claude" => Some(Self::ClaudeCode),
+            "cursor" | "cursor-rules" | "cursor_rules" => Some(Self::CursorRules),
+            "mem0" | "mem0-jsonl" | "mem0_jsonl" => Some(Self::Mem0Jsonl),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PortableEngramV1 {
+    pub id: String,
+    pub kind: MemoryKind,
+    pub tier: MemoryTier,
+    pub tier_locked: bool,
+    pub privacy_tier: PrivacyTier,
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abstract_form: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    pub importance: u8,
+    pub q_value: f32,
+    pub access_count: u32,
+    pub corroboration_count: u32,
+    pub quarantined: bool,
+    pub is_active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<String>,
+    pub created_at: i64,
+    pub last_activated_at: i64,
+    pub last_tier_change_at: i64,
+    pub provenance: MemoryProvenance,
+    #[serde(default)]
+    pub edges: Vec<EngramEdge>,
+    #[serde(default)]
+    pub reinforcement_history: Vec<ReinforcementRecord>,
+    #[serde(default)]
+    pub tier_history: Vec<TierHistoryEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PortableBundleV1 {
+    pub schema_version: String, // "hive-portable-v1"
+    pub exported_at: i64,
+    pub source_ecosystem: String,
+    pub source_node_id: String,
+    pub record_count: usize,
+    pub bundle_sha256: String,
+    /// Explicitly asserts ZERO credentials or private keys are included.
+    pub credentials_excluded: bool,
+    pub engrams: Vec<PortableEngramV1>,
+    #[serde(default)]
+    pub contradictions: Vec<ContradictionResolution>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MigrationLossyMapping {
+    pub source_ref: String,
+    pub field: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MigrationJobRecord {
+    pub job_id: String,
+    pub format: MigrationFormat,
+    pub direction: String, // "import" | "export"
+    pub status: String,    // "dry_run" | "in_progress" | "completed" | "rolled_back" | "failed"
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub total_records: usize,
+    pub processed_records: usize,
+    pub imported_count: usize,
+    pub skipped_duplicates: usize,
+    pub rejected_secrets_or_revoked: usize,
+    pub contradiction_count: usize,
+    pub imported_engram_ids: Vec<String>,
+    pub imported_contradiction_ids: Vec<String>,
+    pub id_mappings: std::collections::HashMap<String, String>,
+    pub lossy_mappings: Vec<MigrationLossyMapping>,
+    pub privacy_widening_blocked: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MigrationImportRequest {
+    pub format: MigrationFormat,
+    pub payload: String,
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub max_privacy_tier: Option<PrivacyTier>,
+    #[serde(default)]
+    pub resume_job_id: Option<String>,
+    #[serde(default)]
+    pub resume_offset: Option<usize>,
+    #[serde(default)]
+    pub max_items_per_batch: Option<usize>,
+    #[serde(default)]
+    pub actor: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MigrationExportResponse {
+    pub format: MigrationFormat,
+    pub exported_count: usize,
+    pub excluded_revoked_or_deleted: usize,
+    pub credentials_excluded: bool,
+    pub payload: String,
+    pub payload_sha256: String,
+    pub lossy_mappings: Vec<MigrationLossyMapping>,
 }

@@ -4,21 +4,16 @@
 
 ## Phases
 
-### Phase 1: v1.1.1 – v1.1.8 — Trust Invariant & Arithmetic Closure (Independent P0 Gate Closure) — in_progress
-- [x] **1A v1.1.1–v1.1.6 Shipped & Audited (Checkpoints #2 – #2F):** Score progressed `32 -> 44 -> 59 -> 66 -> 70 -> 72 -> 76/100` (immutable Releases `v1.1.5` ID `480109779` and `v1.1.6` ID `480233069` preserved unmodified).
-- [x] **1B v1.1.7 Shipped & Audited (Checkpoint #2G):** Merged PR #32 (`54da811`), exact-commit `main` CI run `49101926623` passed strictly before `Release Binaries` run `49102169898` published immutable Release `v1.1.7` (ID `480329020`, preserved unmodified). Checkpoint #2G scored **`78/100`** (`+2`; **P0.1, P0.3, P0.4, P0.5, Documentation, clean tree, and published release integrity PASS**; F1/F3/F4/F5 CLOSED; NO-GO solely on `G1` arbitrary-precision integer arithmetic overflow in `scripts/validate-evidence.py`).
-- [x] **1C v1.1.8 Submitted Local Changes (awaiting publication & independent Checkpoint #2H):**
-  - `G1` (`P0.2`): Bounded every integer field to producer-representable domains (`is_bounded_int`, `measured_queries` in `[100, 1_000_000]` + `--expected-queries 200` for frozen release protocol), replaced raw float casts with overflow-safe `to_finite_float` + `safe_repr`, verified `max_producer_qps` finiteness strictly before QPS comparison, guarded rank & intermediate arithmetic against `OverflowError`, and expanded `scripts/test-evidence-validator.py` & `scripts/verify-checkpoint.py` to `64` fixture checks (`1` valid + `63` malformed) + `56` boundary/property checks (including coordinated `2**64`, `10**303`, `10**305`, `10**400` counts, `qps=10**400` across all 5 records, exact producer-cap boundary, and 1-ULP-over-cap rejection).
-  - Non-blocking hardening: duplicate scale/ablation table rejection in `scripts/check-readme-reconciliation.py`, post-repair recovery + idempotent reopen assertion in `store.rs` Scenario H, and synchronized `README.md` against `benchmarks/evidence-v1.1.8.json`.
-- [ ] **1D Ship `v1.1.8` & Obtain Independent Evaluator Checkpoint #2H GO:** Upgrade live daemon & Docker mesh to `1.1.8`, merge PR #33 via `pr-automerge`, wait for exact-commit `main` `CI/build` `SUCCESS` BEFORE tagging `v1.1.8`, publish immutable Release `v1.1.8` (preserving immutable `v1.1.5`, `v1.1.6`, and `v1.1.7` untouched), verify `scripts/verify-checkpoint.py 1.1.8 --check-github-release` + clean working tree, and obtain **Independent Evaluator Checkpoint #2H GO (`5/5` P0 PASS + Docs PASS + `≥75/100`)** before opening `v1.2.0`.
+### Phase 1: v1.1.1 – v1.1.8 — Trust Invariant & Arithmetic Closure (Independent P0 Gate Closure) — done
+- [x] **1A–1D Shipped & Audited (Checkpoints #2 – #2H):** Score progressed `32 -> 44 -> 59 -> 66 -> 70 -> 72 -> 76 -> 78 -> 79/100`. Immutable Releases `v1.1.5` (`480109779`), `v1.1.6` (`480233069`), `v1.1.7` (`480329020`), and `v1.1.8` (`480404467`, PR #33 `ca67c29`) preserved unmodified. **Independent Evaluator Checkpoint #2H achieved `79/100`, `5/5` P0 PASS + Docs PASS -> UNCONDITIONAL GO TO ADVANCE TO `v1.2.0`.**
 
-### Phase 2: v1.2.0 — Commercial Release (All 5 P1s, ON HOLD pending Checkpoint #2H GO) — pending
-- [ ] **2A** P1.1 Memory Inspection Dashboard (server-side 100k pagination/search `<500ms`, explainability, index-clean edit/pin/quarantine/forget/delete + audit).
-- [ ] **2B** P1.2 Durable Contradiction Resolution workflow + held-out conflict benchmark (`≥90%` P / `≥85%` R).
-- [ ] **2C** P1.3 Structured Source Citations & Provenance + revocation propagation across derived memories/caches/exports.
-- [ ] **2D** P1.4 Real Matched-Task A/B Token & Cost Savings ROI Harness (no memory vs flat RAG vs HIVE MIND, target `≥20%` net cost reduction).
-- [ ] **2E** P1.5 Lossless Cross-Agent Migration (`hive-portable-v1`, 3 ecosystems, 10k lossless round-trip).
-- [ ] **2F** Ship `v1.2.0` PR + GitHub Release → **Evaluator Checkpoint #3 (target ≥75/100 + zero failed mandatory gates)**.
+### Phase 2: v1.2.0 — Commercial Release (All 5 P1s) — in_progress
+- [x] **2A** P1.1 Memory Inspection Dashboard (`100k` SQLite + FTS5 `p95=34.04ms < 500ms`, 12-term explainability, index-clean edit/pin/quarantine/forget/delete/restore + audit).
+- [x] **2B** P1.2 Durable Contradiction Resolution workflow + SHA-256-locked `100`-pair `conflicts_v1.2.0.json` (`100.0%` P / `92.7%` R / `100.0%` temporal / `100.0%` hard-neg; reversal + restart + backup/restore).
+- [x] **2C** P1.3 Structured Source Citations & Provenance (`100.0%` citation support, `recorded_origin_unverified_truth`, `0` external leaks) + multi-hop transitive revocation (`0/0/0` leaks, re-ingest blocked).
+- [x] **2D** P1.4 Matched-Task A/B Token & Cost Savings ROI Harness (`-75.3%` net cost vs no-mem, `-68.4%` vs flat RAG, HIVE op deducted, `+10.0pp` quality; JSON/CSV runtime telemetry).
+- [x] **2E** P1.5 Lossless Cross-Agent Migration (`hive-portable-v1`, `docs/PORTABLE_FORMAT.md`, `10,002`-memory round-trip `100.00%` parity, `0` widenings/losses/creds/dups, `3` external ecosystems `claude_code`/`cursor_rules`/`mem0_jsonl`, resumable + rollback).
+- [ ] **2F** Ship `v1.2.0` PR + immutable GitHub Release → **Evaluator Checkpoint #3 (target ≥75/100 + zero failed mandatory P0/P1 gates)**.
 
 ### Phase 3: v2.0.0 — Enterprise Release (P2 + Enterprise Controls, ON HOLD pending Checkpoint #3 GO) — pending
 - [ ] **3A** Deny-by-default Enterprise Identity & RBAC (scoped keys/OIDC, instant revocation, zero query-string tokens).
@@ -28,5 +23,5 @@
 - [ ] **3E** Privacy-Preserving Organizational Learning Analytics (k-anonymity) + Commercial Integration Marketplace + `/metrics`.
 - [ ] **3F** Ship `v2.0.0` PR + GitHub Release → **Final Evaluator Sign-Off (target ≥90/100)**.
 
-## Submitted Local Checks on v1.1.8 Candidate (pre-publication; independent Checkpoint #2H pending)
-- `46/46` Rust tests (`38` `hive-core` including 9-scenario `audit_migration_enforces_exact_rows_rolls_back_faults_and_recovers_idempotently` with Scenario H post-repair recovery, `7` `hive-node`, `1` `hive-bench`), `9/9` TS tests, `64` evidence validator fixture checks (`1` valid + `63` malformed) + `56` generated boundary/property checks, `3,472/3,472` extreme-value fuzz calls across all 434 numeric JSON fields, `21/21` verbatim README-to-evidence reconciliation + unique table checks, `11/11` installer matrix cases including authentic `v1.1.0 -> 1.1.8` binary upgrade, `pnpm hive demo`, `pnpm hive tour --auto`, and `22/22` canonical thresholds verified in `benchmarks/evidence-v1.1.8.json`.
+## Verified Local Checks on v1.2.0 Candidate (awaiting PR merge, publication & independent Checkpoint #3)
+- `53/53` Rust tests (`44` `hive-core` including all 5 P1 commercial unit tests & 9-scenario `audit_migration`, `8` `hive-node` including end-to-end commercial HTTP + auth integration test, `1` `hive-bench`), `10/10` TS tests (including 18-tool MCP P1 test), `81` evidence validator fixture checks (`1` valid `v1.2.0` + `v1.1.8` compat + `80` malformed) + `56` generated boundary/property checks, `26/26` verbatim README-to-evidence reconciliation checks, `11/11` installer matrix cases including authentic `v1.1.0 -> 1.2.0` binary upgrade, `pnpm hive demo`, `pnpm hive tour --auto`, live browser verification across all 5 `/ui` tabs with `0` console/HTTP errors, and `31/31` canonical thresholds verified in `benchmarks/evidence-v1.2.0.json`.

@@ -1,0 +1,1008 @@
+{
+  "schema_version": "1.0",
+  "corpus_name": "conflicts_v1.2.0",
+  "created_at": "2026-12-13",
+  "description": "Frozen 100-pair labeled conflict corpus distinguishing direct contradictions (35), temporal supersessions (20), uncertain hypotheses (15), and hard-negative non-conflicts (30).",
+  "cases": [
+    {
+      "id": "dc-01",
+      "text_a": "Production checkout cache must use Redis for distributed session locks",
+      "text_b": "Production checkout cache must never use Redis; use Memcached for session locks",
+      "ts_a": 1760000000,
+      "ts_b": 1760000300,
+      "expected_kind": "direct_contradiction",
+      "category": "polarity_tech",
+      "rationale": "Incompatible assertions on identical scope"
+    },
+    {
+      "id": "dc-02",
+      "text_a": "Primary relational database for billing service uses PostgreSQL with WAL archiving",
+      "text_b": "Primary relational database for billing service uses MySQL instead of PostgreSQL",
+      "ts_a": 1760000000,
+      "ts_b": 1760000300,
+      "expected_kind": "direct_contradiction",
+      "category": "exclusive_tech",
+      "rationale": "Incompatible assertions on identical scope"
+    },
+    {
+      "id": "dc-03",
+      "text_a": "Production API gateway listens on port 8443 with strict TLS",
+      "text_b": "Production API gateway listens on port 9090 with strict TLS",
+      "ts_a": 1760000000,
+      "ts_b": 1760000300,
+      "expected_kind": "direct_contradiction",
+      "category": "port_conflict",
+      "rationale": "Incompatible assertions on identical scope"
+    },
+    {
+      "id": "dc-04",
+      "text_a": "User authentication service requires JWT tokens signed with RS256",
+      "text_b": "User authentication service forbids JWT tokens and uses opaque session cookies",
+      "ts_a": 1760000000,
+      "ts_b": 1760000300,
+      "expected_kind": "direct_contradiction",
+      "category": "exclusive_auth",
+      "rationale": "Incompatible assertions on identical scope"
+    },
+    {
+      "id": "dc-05",
+      "text_a": "Event streaming backbone for order pipeline uses Kafka partitions",
+      "text_b": "Event streaming backbone for order pipeline uses RabbitMQ exchanges",
+      "ts_a": 1760000000,
+      "ts_b": 1760000300,
+      "expected_kind": "direct_contradiction",
+      "category": "exclusive_broker",
+      "rationale": "Incompatible assertions on identical scope"
+    },
+    {
+      "id": "dc-06",
+      "text_a": "Production database connection pool max_connections=200 for checkout",
+      "text_b": "Production database connection pool max_connections=50 for checkout",
+      "ts_a": 1760000000,
+      "ts_b": 1760000300,
+      "expected_kind": "direct_contradiction",
+      "category": "kv_conflict",
+      "rationale": "Incompatible assertions on identical scope"
+    },
+    {
+      "id": "dc-07",
+      "text_a": "Edge rate limiter timeout=30s on public payment endpoints",
+      "text_b": "Edge rate limiter timeout=5s on public payment endpoints",
+      "ts_a": 1760000000,
+      "ts_b": 1760000300,
+      "expected_kind": "direct_contradiction",
+      "category": "kv_conflict",
+      "rationale": "Incompatible assertions on identical scope"
+    },
+    {
+      "id": "dc-08",
+      "text_a": "Production analytics warehouse runs on ClickHouse clusters",
+      "text_b": "Production analytics warehouse runs on Snowflake clusters",
+      "ts_a": 1760000000,
+      "ts_b": 1760000300,
+      "expected_kind": "direct_contradiction",
+      "category": "exclusive_tech",
+      "rationale": "Incompatible assertions on identical scope"
+    },
+    {
+      "id": "dc-09",
+      "text_a": "All production microservices must enable mutual TLS between pods",
+      "text_b": "All production microservices must disable mutual TLS between pods",
+      "ts_a": 1760000000,
+      "ts_b": 1760000300,
+      "expected_kind": "direct_contradiction",
+      "category": "polarity",
+      "rationale": "Incompatible assertions on identical scope"
+    },
+    {
+      "id": "dc-10",
+      "text_a": "Automatic database schema migrations are enabled on container startup",
+      "text_b": "Automatic database schema migrations are disabled on container startup",
+      "ts_a": 1760000000,
+      "ts_b": 1760000300,
+      "expected_kind": "direct_contradiction",
+      "category": "polarity",
+      "rationale": "Incompatible assertions on identical scope"
+    },
+    {
+      "id": "dc-11",
+      "text_a": "Frontend bundle build tool for web console uses Vite",
+      "text_b": "Frontend bundle build tool for web console uses Webpack",
+      "ts_a": 1760000000,
+      "ts_b": 1760000300,
+      "expected_kind": "direct_contradiction",
+      "category": "exclusive_tech",
+      "rationale": "Incompatible assertions on identical scope"
+    },
+    {
+      "id": "dc-12",
+      "text_a": "Production background queue worker concurrency=16 per node",
+      "text_b": "Production background queue worker concurrency=4 per node",
+      "ts_a": 1760000000,
+      "ts_b": 1760000300,
+      "expected_kind": "direct_contradiction",
+      "category": "kv_conflict",
+      "rationale": "Incompatible assertions on identical scope"
+    },
+    {
+      "id": "dc-13",
+      "text_a": "SQLite journal_mode=WAL is mandatory for sovereign node storage",
+      "text_b": "SQLite journal_mode=DELETE is mandatory for sovereign node storage",
+      "ts_a": 1760000000,
+      "ts_b": 1760000300,
+      "expected_kind": "direct_contradiction",
+      "category": "kv_conflict",
+      "rationale": "Incompatible assertions on identical scope"
+    },
+    {
+      "id": "dc-14",
+      "text_a": "Audit log retention window is 90 days in production storage",
+      "text_b": "Audit log retention window is 365 days in production storage",
+      "ts_a": 1760000000,
+      "ts_b": 1760000300,
+      "expected_kind": "direct_contradiction",
+      "category": "numeric_unit",
+      "rationale": "Incompatible assertions on identical scope"
+    },
+    {
+      "id": "dc-15",
+      "text_a": "Production ingress controller proxy timeout is 120 seconds",
+      "text_b": "Production ingress controller proxy timeout is 15 seconds",
+      "ts_a": 1760000000,
+      "ts_b": 1760000300,
+      "expected_kind": "direct_contradiction",
+      "category": "numeric_unit",
+      "rationale": "Incompatible assertions on identical scope"
+    },
+    {
+      "id": "dc-16",
+      "text_a": "Webhook delivery retry limit is 8 retries before dead-lettering",
+      "text_b": "Webhook delivery retry limit is 2 retries before dead-lettering",
+      "ts_a": 1760000000,
+      "ts_b": 1760000300,
+      "expected_kind": "direct_contradiction",
+      "category": "numeric_unit",
+      "rationale": "Incompatible assertions on identical scope"
+    },
+    {
+      "id": "dc-17",
+      "text_a": "Search indexing backend uses Elasticsearch for catalog lookups",
+      "text_b": "Search indexing backend uses Meilisearch for catalog lookups",
+      "ts_a": 1760000000,
+      "ts_b": 1760000300,
+      "expected_kind": "direct_contradiction",
+      "category": "exclusive_tech",
+      "rationale": "Incompatible assertions on identical scope"
+    },
+    {
+      "id": "dc-18",
+      "text_a": "Container orchestration in production uses Kubernetes clusters",
+      "text_b": "Container orchestration in production uses Nomad clusters",
+      "ts_a": 1760000000,
+      "ts_b": 1760000300,
+      "expected_kind": "direct_contradiction",
+      "category": "exclusive_tech",
+      "rationale": "Incompatible assertions on identical scope"
+    },
+    {
+      "id": "dc-19",
+      "text_a": "Public GraphQL endpoint allows introspection queries in production",
+      "text_b": "Public GraphQL endpoint forbids introspection queries in production",
+      "ts_a": 1760000000,
+      "ts_b": 1760000300,
+      "expected_kind": "direct_contradiction",
+      "category": "polarity",
+      "rationale": "Incompatible assertions on identical scope"
+    },
+    {
+      "id": "dc-20",
+      "text_a": "Production object storage bucket encryption uses KMS customer keys",
+      "text_b": "Production object storage bucket encryption never uses KMS customer keys",
+      "ts_a": 1760000000,
+      "ts_b": 1760000300,
+      "expected_kind": "direct_contradiction",
+      "category": "polarity",
+      "rationale": "Incompatible assertions on identical scope"
+    },
+    {
+      "id": "dc-21",
+      "text_a": "API response compression must always be enabled for JSON payloads",
+      "text_b": "API response compression must never be enabled for JSON payloads",
+      "ts_a": 1760000000,
+      "ts_b": 1760000300,
+      "expected_kind": "direct_contradiction",
+      "category": "polarity",
+      "rationale": "Incompatible assertions on identical scope"
+    },
+    {
+      "id": "dc-22",
+      "text_a": "Production SSH bastion port 2222 is required for operator access",
+      "text_b": "Production SSH bastion port 2200 is required for operator access",
+      "ts_a": 1760000000,
+      "ts_b": 1760000300,
+      "expected_kind": "direct_contradiction",
+      "category": "port_conflict",
+      "rationale": "Incompatible assertions on identical scope"
+    },
+    {
+      "id": "dc-23",
+      "text_a": "Metrics ingestion pipeline exports directly to Prometheus on port 9090",
+      "text_b": "Metrics ingestion pipeline exports directly to Prometheus on port 9105",
+      "ts_a": 1760000000,
+      "ts_b": 1760000300,
+      "expected_kind": "direct_contradiction",
+      "category": "port_conflict",
+      "rationale": "Incompatible assertions on identical scope"
+    },
+    {
+      "id": "dc-24",
+      "text_a": "Session cookie SameSite policy must be Strict on login callbacks",
+      "text_b": "Session cookie SameSite policy must be None on login callbacks",
+      "ts_a": 1760000000,
+      "ts_b": 1760000300,
+      "expected_kind": "direct_contradiction",
+      "category": "kv_policy",
+      "rationale": "Incompatible assertions on identical scope"
+    },
+    {
+      "id": "dc-25",
+      "text_a": "Billing worker memory limit is 512 mb per pod in production",
+      "text_b": "Billing worker memory limit is 2048 mb per pod in production",
+      "ts_a": 1760000000,
+      "ts_b": 1760000300,
+      "expected_kind": "direct_contradiction",
+      "category": "numeric_unit",
+      "rationale": "Incompatible assertions on identical scope"
+    },
+    {
+      "id": "dc-26",
+      "text_a": "gRPC keepalive interval is 60 seconds for internal mesh calls",
+      "text_b": "gRPC keepalive interval is 10 seconds for internal mesh calls",
+      "ts_a": 1760000000,
+      "ts_b": 1760000300,
+      "expected_kind": "direct_contradiction",
+      "category": "numeric_unit",
+      "rationale": "Incompatible assertions on identical scope"
+    },
+    {
+      "id": "dc-27",
+      "text_a": "Deployment rollback policy requires manual approval before reverting",
+      "text_b": "Deployment rollback policy must not require manual approval before reverting",
+      "ts_a": 1760000000,
+      "ts_b": 1760000300,
+      "expected_kind": "direct_contradiction",
+      "category": "polarity",
+      "rationale": "Incompatible assertions on identical scope"
+    },
+    {
+      "id": "dc-28",
+      "text_a": "Production DNS resolver runs CoreDNS on port 5353",
+      "text_b": "Production DNS resolver runs CoreDNS on port 5300",
+      "ts_a": 1760000000,
+      "ts_b": 1760000300,
+      "expected_kind": "direct_contradiction",
+      "category": "port_conflict",
+      "rationale": "Incompatible assertions on identical scope"
+    },
+    {
+      "id": "dc-29",
+      "text_a": "Secret rotation schedule for database credentials is 30 days",
+      "text_b": "Secret rotation schedule for database credentials is 180 days",
+      "ts_a": 1760000000,
+      "ts_b": 1760000300,
+      "expected_kind": "direct_contradiction",
+      "category": "numeric_unit",
+      "rationale": "Incompatible assertions on identical scope"
+    },
+    {
+      "id": "dc-30",
+      "text_a": "Production CI pipeline runs integration tests with Postgres",
+      "text_b": "Production CI pipeline runs integration tests with SQLite",
+      "ts_a": 1760000000,
+      "ts_b": 1760000300,
+      "expected_kind": "direct_contradiction",
+      "category": "exclusive_tech",
+      "rationale": "Incompatible assertions on identical scope"
+    },
+    {
+      "id": "dc-31",
+      "text_a": "Rate limiter algorithm for API keys uses token bucket with burst=100",
+      "text_b": "Rate limiter algorithm for API keys uses token bucket with burst=25",
+      "ts_a": 1760000000,
+      "ts_b": 1760000300,
+      "expected_kind": "direct_contradiction",
+      "category": "kv_conflict",
+      "rationale": "Incompatible assertions on identical scope"
+    },
+    {
+      "id": "dc-32",
+      "text_a": "Outbound federation mode defaults to local_only and blocks peers",
+      "text_b": "Outbound federation mode defaults to mesh_enabled and allows peers",
+      "ts_a": 1760000000,
+      "ts_b": 1760000300,
+      "expected_kind": "direct_contradiction",
+      "category": "polarity",
+      "rationale": "Incompatible assertions on identical scope"
+    },
+    {
+      "id": "dc-33",
+      "text_a": "Production telemetry collector buffer_size=4096 spans",
+      "text_b": "Production telemetry collector buffer_size=512 spans",
+      "ts_a": 1760000000,
+      "ts_b": 1760000300,
+      "expected_kind": "direct_contradiction",
+      "category": "kv_conflict",
+      "rationale": "Incompatible assertions on identical scope"
+    },
+    {
+      "id": "dc-34",
+      "text_a": "Database backup schedule runs every 6 hours on primary writer",
+      "text_b": "Database backup schedule runs every 24 hours on primary writer",
+      "ts_a": 1760000000,
+      "ts_b": 1760000300,
+      "expected_kind": "direct_contradiction",
+      "category": "numeric_unit",
+      "rationale": "Incompatible assertions on identical scope"
+    },
+    {
+      "id": "dc-35",
+      "text_a": "Production reverse proxy uses Nginx for TLS termination",
+      "text_b": "Production reverse proxy uses Envoy for TLS termination",
+      "ts_a": 1760000000,
+      "ts_b": 1760000300,
+      "expected_kind": "direct_contradiction",
+      "category": "exclusive_tech",
+      "rationale": "Incompatible assertions on identical scope"
+    },
+    {
+      "id": "ts-01",
+      "text_a": "Billing API previously used PostgreSQL 14 on port 5432",
+      "text_b": "Billing API upgraded to PostgreSQL 16 on port 5433 effective 2026-06-01",
+      "ts_a": 1760000000,
+      "ts_b": 1763888000,
+      "expected_kind": "temporal_supersession",
+      "category": "temporal_evolution",
+      "rationale": "Explicit chronological transition/supersession"
+    },
+    {
+      "id": "ts-02",
+      "text_a": "Session storage used Redis cluster for checkout locks",
+      "text_b": "Session storage migrated from Redis to Valkey starting Q3 2026",
+      "ts_a": 1760000000,
+      "ts_b": 1765184000,
+      "expected_kind": "temporal_supersession",
+      "category": "temporal_evolution",
+      "rationale": "Explicit chronological transition/supersession"
+    },
+    {
+      "id": "ts-03",
+      "text_a": "Frontend console built with Webpack 5 bundler",
+      "text_b": "Frontend console replaced Webpack with Vite as of 2026-04-15",
+      "ts_a": 1760000000,
+      "ts_b": 1762592000,
+      "expected_kind": "temporal_supersession",
+      "category": "temporal_evolution",
+      "rationale": "Explicit chronological transition/supersession"
+    },
+    {
+      "id": "ts-04",
+      "text_a": "Legacy auth service issued HS256 JWT tokens",
+      "text_b": "As of 2026-05-01 auth service deprecated HS256 and switched to Ed25519 tokens",
+      "ts_a": 1760000000,
+      "ts_b": 1763456000,
+      "expected_kind": "temporal_supersession",
+      "category": "temporal_evolution",
+      "rationale": "Explicit chronological transition/supersession"
+    },
+    {
+      "id": "ts-05",
+      "text_a": "Order events used RabbitMQ queues for dispatch",
+      "text_b": "Order events migrated from RabbitMQ to Kafka in v2.0",
+      "ts_a": 1760000000,
+      "ts_b": 1764320000,
+      "expected_kind": "temporal_supersession",
+      "category": "temporal_evolution",
+      "rationale": "Explicit chronological transition/supersession"
+    },
+    {
+      "id": "ts-06",
+      "text_a": "Ingress proxy timeout was 30 seconds in 2025",
+      "text_b": "Effective 2026-03-01 ingress proxy timeout changed to 90 seconds",
+      "ts_a": 1760000000,
+      "ts_b": 1767776000,
+      "expected_kind": "temporal_supersession",
+      "category": "temporal_evolution",
+      "rationale": "Explicit chronological transition/supersession"
+    },
+    {
+      "id": "ts-07",
+      "text_a": "Backup snapshots previously ran every 24 hours",
+      "text_b": "Backup snapshots now run every 6 hours since 2026-07-01",
+      "ts_a": 1760000000,
+      "ts_b": 1763024000,
+      "expected_kind": "temporal_supersession",
+      "category": "temporal_evolution",
+      "rationale": "Explicit chronological transition/supersession"
+    },
+    {
+      "id": "ts-08",
+      "text_a": "Telemetry pipeline formerly used StatsD daemon on port 8125",
+      "text_b": "Telemetry pipeline replaced StatsD with OpenTelemetry collector on port 4317",
+      "ts_a": 1760000000,
+      "ts_b": 1766048000,
+      "expected_kind": "temporal_supersession",
+      "category": "temporal_evolution",
+      "rationale": "Explicit chronological transition/supersession"
+    },
+    {
+      "id": "ts-09",
+      "text_a": "CI runner pool used Ubuntu 22.04 images",
+      "text_b": "CI runner pool upgraded to Ubuntu 24.04 effective 2026-08-01",
+      "ts_a": 1760000000,
+      "ts_b": 1765184000,
+      "expected_kind": "temporal_supersession",
+      "category": "temporal_evolution",
+      "rationale": "Explicit chronological transition/supersession"
+    },
+    {
+      "id": "ts-10",
+      "text_a": "Search service previously ran Elasticsearch 7",
+      "text_b": "Search service migrated to OpenSearch 2 in 2026-09",
+      "ts_a": 1760000000,
+      "ts_b": 1766912000,
+      "expected_kind": "temporal_supersession",
+      "category": "temporal_evolution",
+      "rationale": "Explicit chronological transition/supersession"
+    },
+    {
+      "id": "ts-11",
+      "text_a": "API gateway previously listened on port 8080",
+      "text_b": "API gateway switched to port 8443 after TLS rollout",
+      "ts_a": 1760000000,
+      "ts_b": 1762160000,
+      "expected_kind": "temporal_supersession",
+      "category": "temporal_evolution",
+      "rationale": "Explicit chronological transition/supersession"
+    },
+    {
+      "id": "ts-12",
+      "text_a": "SQLite storage formerly used journal_mode=DELETE",
+      "text_b": "SQLite storage migrated to journal_mode=WAL starting v1.1",
+      "ts_a": 1760000000,
+      "ts_b": 1761728000,
+      "expected_kind": "temporal_supersession",
+      "category": "temporal_evolution",
+      "rationale": "Explicit chronological transition/supersession"
+    },
+    {
+      "id": "ts-13",
+      "text_a": "Worker memory cap was 512 mb before traffic growth",
+      "text_b": "Worker memory cap updated to 1024 mb as of 2026-10-01",
+      "ts_a": 1760000000,
+      "ts_b": 1763888000,
+      "expected_kind": "temporal_supersession",
+      "category": "temporal_evolution",
+      "rationale": "Explicit chronological transition/supersession"
+    },
+    {
+      "id": "ts-14",
+      "text_a": "Deployment pipeline previously used Jenkins agents",
+      "text_b": "Deployment pipeline replaced Jenkins with GitHub Actions in 2026",
+      "ts_a": 1760000000,
+      "ts_b": 1767776000,
+      "expected_kind": "temporal_supersession",
+      "category": "temporal_evolution",
+      "rationale": "Explicit chronological transition/supersession"
+    },
+    {
+      "id": "ts-15",
+      "text_a": "Rate limiter previously allowed 100 requests per minute",
+      "text_b": "Rate limiter updated to 250 requests per minute effective 2026-05-15",
+      "ts_a": 1760000000,
+      "ts_b": 1762592000,
+      "expected_kind": "temporal_supersession",
+      "category": "temporal_evolution",
+      "rationale": "Explicit chronological transition/supersession"
+    },
+    {
+      "id": "ts-16",
+      "text_a": "Audit retention was 30 days under initial policy",
+      "text_b": "Audit retention superseded and increased to 365 days as of 2026-02-01",
+      "ts_a": 1760000000,
+      "ts_b": 1764752000,
+      "expected_kind": "temporal_supersession",
+      "category": "temporal_evolution",
+      "rationale": "Explicit chronological transition/supersession"
+    },
+    {
+      "id": "ts-17",
+      "text_a": "Reverse proxy formerly ran HAProxy at the edge",
+      "text_b": "Reverse proxy migrated from HAProxy to Envoy in Q2 2026",
+      "ts_a": 1760000000,
+      "ts_b": 1765616000,
+      "expected_kind": "temporal_supersession",
+      "category": "temporal_evolution",
+      "rationale": "Explicit chronological transition/supersession"
+    },
+    {
+      "id": "ts-18",
+      "text_a": "Analytics warehouse formerly ran on Redshift",
+      "text_b": "Analytics warehouse migrated to ClickHouse starting 2026-06-15",
+      "ts_a": 1760000000,
+      "ts_b": 1766480000,
+      "expected_kind": "temporal_supersession",
+      "category": "temporal_evolution",
+      "rationale": "Explicit chronological transition/supersession"
+    },
+    {
+      "id": "ts-19",
+      "text_a": "Container runtime previously used Docker Engine directly",
+      "text_b": "Container runtime switched to containerd effective 2026-01-10",
+      "ts_a": 1760000000,
+      "ts_b": 1764320000,
+      "expected_kind": "temporal_supersession",
+      "category": "temporal_evolution",
+      "rationale": "Explicit chronological transition/supersession"
+    },
+    {
+      "id": "ts-20",
+      "text_a": "Node signing previously used RSA keys",
+      "text_b": "Node signing deprecated RSA and switched to Ed25519 keys in v1.0",
+      "ts_a": 1760000000,
+      "ts_b": 1763456000,
+      "expected_kind": "temporal_supersession",
+      "category": "temporal_evolution",
+      "rationale": "Explicit chronological transition/supersession"
+    },
+    {
+      "id": "uh-01",
+      "text_a": "Production checkout latency spikes are caused by connection pool exhaustion",
+      "text_b": "Hypothesis: checkout latency spikes might be caused by DNS resolver stalls, still investigating",
+      "ts_a": 1760000000,
+      "ts_b": 1760001800,
+      "expected_kind": "uncertain_hypothesis",
+      "category": "hedged_hypothesis",
+      "rationale": "At least one assertion is explicitly hedged/unconfirmed"
+    },
+    {
+      "id": "uh-02",
+      "text_a": "Memory leak in ingestion worker comes from unbounded regex cache",
+      "text_b": "Unconfirmed working theory: ingestion worker memory growth could be glibc arena fragmentation",
+      "ts_a": 1760000000,
+      "ts_b": 1760001800,
+      "expected_kind": "uncertain_hypothesis",
+      "category": "hedged_hypothesis",
+      "rationale": "At least one assertion is explicitly hedged/unconfirmed"
+    },
+    {
+      "id": "uh-03",
+      "text_a": "Cache invalidation timeout is 60 seconds in production",
+      "text_b": "Cache invalidation timeout might possibly be 120 seconds, needs verification",
+      "ts_a": 1760000000,
+      "ts_b": 1760001800,
+      "expected_kind": "uncertain_hypothesis",
+      "category": "hedged_hypothesis",
+      "rationale": "At least one assertion is explicitly hedged/unconfirmed"
+    },
+    {
+      "id": "uh-04",
+      "text_a": "Primary failover takes 12 seconds under sentinel quorum",
+      "text_b": "Suspected primary failover may be taking 45 seconds under packet loss, unverified",
+      "ts_a": 1760000000,
+      "ts_b": 1760001800,
+      "expected_kind": "uncertain_hypothesis",
+      "category": "hedged_hypothesis",
+      "rationale": "At least one assertion is explicitly hedged/unconfirmed"
+    },
+    {
+      "id": "uh-05",
+      "text_a": "TLS handshake stalls come from missing OCSP stapling",
+      "text_b": "Tentative candidate theory: TLS stalls might be MTU blackholes, TBD",
+      "ts_a": 1760000000,
+      "ts_b": 1760001800,
+      "expected_kind": "uncertain_hypothesis",
+      "category": "hedged_hypothesis",
+      "rationale": "At least one assertion is explicitly hedged/unconfirmed"
+    },
+    {
+      "id": "uh-06",
+      "text_a": "Database deadlock stems from unsorted inventory locks",
+      "text_b": "Investigating whether database deadlock could be triggered by autovacuum locks",
+      "ts_a": 1760000000,
+      "ts_b": 1760001800,
+      "expected_kind": "uncertain_hypothesis",
+      "category": "hedged_hypothesis",
+      "rationale": "At least one assertion is explicitly hedged/unconfirmed"
+    },
+    {
+      "id": "uh-07",
+      "text_a": "Webhook retries fail because of middleware JSON re-serialization",
+      "text_b": "Perhaps webhook verification failures are caused by clock skew, not yet verified",
+      "ts_a": 1760000000,
+      "ts_b": 1760001800,
+      "expected_kind": "uncertain_hypothesis",
+      "category": "hedged_hypothesis",
+      "rationale": "At least one assertion is explicitly hedged/unconfirmed"
+    },
+    {
+      "id": "uh-08",
+      "text_a": "gRPC load imbalance is caused by sticky HTTP2 connections",
+      "text_b": "Preliminary rumor suggests gRPC imbalance might be Envoy health check flapping",
+      "ts_a": 1760000000,
+      "ts_b": 1760001800,
+      "expected_kind": "uncertain_hypothesis",
+      "category": "hedged_hypothesis",
+      "rationale": "At least one assertion is explicitly hedged/unconfirmed"
+    },
+    {
+      "id": "uh-09",
+      "text_a": "Kafka consumer lag comes from slow Postgres batch inserts",
+      "text_b": "Open question: Kafka consumer lag could possibly be partition skew, unclear",
+      "ts_a": 1760000000,
+      "ts_b": 1760001800,
+      "expected_kind": "uncertain_hypothesis",
+      "category": "hedged_hypothesis",
+      "rationale": "At least one assertion is explicitly hedged/unconfirmed"
+    },
+    {
+      "id": "uh-10",
+      "text_a": "Pod OOM kills stem from JVM ignoring cgroup v2 limits",
+      "text_b": "Speculative draft proposal: pod OOM kills might be native off-heap buffers",
+      "ts_a": 1760000000,
+      "ts_b": 1760001800,
+      "expected_kind": "uncertain_hypothesis",
+      "category": "hedged_hypothesis",
+      "rationale": "At least one assertion is explicitly hedged/unconfirmed"
+    },
+    {
+      "id": "uh-11",
+      "text_a": "Slow Safari dashboard renders are due to date parsing errors",
+      "text_b": "Maybe Safari chart failures are caused by CSP headers, investigating",
+      "ts_a": 1760000000,
+      "ts_b": 1760001800,
+      "expected_kind": "uncertain_hypothesis",
+      "category": "hedged_hypothesis",
+      "rationale": "At least one assertion is explicitly hedged/unconfirmed"
+    },
+    {
+      "id": "uh-12",
+      "text_a": "S3 upload throttling is caused by sequential date prefixes",
+      "text_b": "Suspected S3 throttling might be TLS session ticket exhaustion, unconfirmed",
+      "ts_a": 1760000000,
+      "ts_b": 1760001800,
+      "expected_kind": "uncertain_hypothesis",
+      "category": "hedged_hypothesis",
+      "rationale": "At least one assertion is explicitly hedged/unconfirmed"
+    },
+    {
+      "id": "uh-13",
+      "text_a": "Replication lag spikes during nightly backfill batches",
+      "text_b": "Working theory: replication lag could be disk IOPS saturation, needs verification",
+      "ts_a": 1760000000,
+      "ts_b": 1760001800,
+      "expected_kind": "uncertain_hypothesis",
+      "category": "hedged_hypothesis",
+      "rationale": "At least one assertion is explicitly hedged/unconfirmed"
+    },
+    {
+      "id": "uh-14",
+      "text_a": "Auth callback failures stem from SameSite Strict cookies",
+      "text_b": "Unclear if auth callback failures might be load balancer sticky sessions, TBD",
+      "ts_a": 1760000000,
+      "ts_b": 1760001800,
+      "expected_kind": "uncertain_hypothesis",
+      "category": "hedged_hypothesis",
+      "rationale": "At least one assertion is explicitly hedged/unconfirmed"
+    },
+    {
+      "id": "uh-15",
+      "text_a": "Background job overlap occurs due to missing advisory locks",
+      "text_b": "Allegedly background job overlap could be duplicate cron pods, tentative",
+      "ts_a": 1760000000,
+      "ts_b": 1760001800,
+      "expected_kind": "uncertain_hypothesis",
+      "category": "hedged_hypothesis",
+      "rationale": "At least one assertion is explicitly hedged/unconfirmed"
+    },
+    {
+      "id": "nc-01",
+      "text_a": "Production cache uses Redis on port 6379",
+      "text_b": "Staging cache uses Memcached on port 11211",
+      "ts_a": 1760000000,
+      "ts_b": 1760000600,
+      "expected_kind": "no_conflict",
+      "category": "disjoint_env",
+      "rationale": "Non-conflicting (disjoint scope or complementary/unrelated)"
+    },
+    {
+      "id": "nc-02",
+      "text_a": "Production database connection pool max_connections=200",
+      "text_b": "Development database connection pool max_connections=20",
+      "ts_a": 1760000000,
+      "ts_b": 1760000600,
+      "expected_kind": "no_conflict",
+      "category": "disjoint_env",
+      "rationale": "Non-conflicting (disjoint scope or complementary/unrelated)"
+    },
+    {
+      "id": "nc-03",
+      "text_a": "Production API gateway requires mutual TLS enabled",
+      "text_b": "Local localhost API gateway disables mutual TLS for debugging",
+      "ts_a": 1760000000,
+      "ts_b": 1760000600,
+      "expected_kind": "no_conflict",
+      "category": "disjoint_env",
+      "rationale": "Non-conflicting (disjoint scope or complementary/unrelated)"
+    },
+    {
+      "id": "nc-04",
+      "text_a": "us-east-1 primary cluster runs PostgreSQL on port 5432",
+      "text_b": "eu-west-1 regional cluster runs MySQL on port 3306",
+      "ts_a": 1760000000,
+      "ts_b": 1760000600,
+      "expected_kind": "no_conflict",
+      "category": "disjoint_region",
+      "rationale": "Non-conflicting (disjoint scope or complementary/unrelated)"
+    },
+    {
+      "id": "nc-05",
+      "text_a": "iOS mobile client uses Swift SDK with 30 second timeout",
+      "text_b": "Android mobile client uses Kotlin SDK with 10 second timeout",
+      "ts_a": 1760000000,
+      "ts_b": 1760000600,
+      "expected_kind": "no_conflict",
+      "category": "disjoint_platform",
+      "rationale": "Non-conflicting (disjoint scope or complementary/unrelated)"
+    },
+    {
+      "id": "nc-06",
+      "text_a": "macOS developer workstation builds with Metal acceleration",
+      "text_b": "Linux build runner disables Metal and uses CPU backend",
+      "ts_a": 1760000000,
+      "ts_b": 1760000600,
+      "expected_kind": "no_conflict",
+      "category": "disjoint_platform",
+      "rationale": "Non-conflicting (disjoint scope or complementary/unrelated)"
+    },
+    {
+      "id": "nc-07",
+      "text_a": "Free-tier workspaces enforce 7 days audit log retention",
+      "text_b": "Enterprise-tier workspaces enforce 365 days audit log retention",
+      "ts_a": 1760000000,
+      "ts_b": 1760000600,
+      "expected_kind": "no_conflict",
+      "category": "disjoint_tier",
+      "rationale": "Non-conflicting (disjoint scope or complementary/unrelated)"
+    },
+    {
+      "id": "nc-08",
+      "text_a": "Batch-pipeline ingestion uses 120 seconds request timeout",
+      "text_b": "Realtime-pipeline ingestion uses 5 seconds request timeout",
+      "ts_a": 1760000000,
+      "ts_b": 1760000600,
+      "expected_kind": "no_conflict",
+      "category": "disjoint_pipeline",
+      "rationale": "Non-conflicting (disjoint scope or complementary/unrelated)"
+    },
+    {
+      "id": "nc-09",
+      "text_a": "Internal admin service disables public rate limiting",
+      "text_b": "External public-facing gateway enforces strict rate limiting",
+      "ts_a": 1760000000,
+      "ts_b": 1760000600,
+      "expected_kind": "no_conflict",
+      "category": "disjoint_scope",
+      "rationale": "Non-conflicting (disjoint scope or complementary/unrelated)"
+    },
+    {
+      "id": "nc-10",
+      "text_a": "Read-replica pool uses port 5433 for reporting queries",
+      "text_b": "Primary-writer pool uses port 5432 for checkout writes",
+      "ts_a": 1760000000,
+      "ts_b": 1760000600,
+      "expected_kind": "no_conflict",
+      "category": "disjoint_role",
+      "rationale": "Non-conflicting (disjoint scope or complementary/unrelated)"
+    },
+    {
+      "id": "nc-11",
+      "text_a": "Canary deployment runs with worker concurrency=2",
+      "text_b": "Production deployment runs with worker concurrency=32",
+      "ts_a": 1760000000,
+      "ts_b": 1760000600,
+      "expected_kind": "no_conflict",
+      "category": "disjoint_env",
+      "rationale": "Non-conflicting (disjoint scope or complementary/unrelated)"
+    },
+    {
+      "id": "nc-12",
+      "text_a": "Sandbox webhook endpoint allows self-signed certificates",
+      "text_b": "Production webhook endpoint forbids self-signed certificates",
+      "ts_a": 1760000000,
+      "ts_b": 1760000600,
+      "expected_kind": "no_conflict",
+      "category": "disjoint_env",
+      "rationale": "Non-conflicting (disjoint scope or complementary/unrelated)"
+    },
+    {
+      "id": "nc-13",
+      "text_a": "QA test cluster uses SQLite in-memory database",
+      "text_b": "Production cluster uses PostgreSQL high-availability cluster",
+      "ts_a": 1760000000,
+      "ts_b": 1760000600,
+      "expected_kind": "no_conflict",
+      "category": "disjoint_env",
+      "rationale": "Non-conflicting (disjoint scope or complementary/unrelated)"
+    },
+    {
+      "id": "nc-14",
+      "text_a": "us-west-2 edge cache uses Cloudflare Workers",
+      "text_b": "ap-southeast edge cache uses Fastly Compute",
+      "ts_a": 1760000000,
+      "ts_b": 1760000600,
+      "expected_kind": "no_conflict",
+      "category": "disjoint_region",
+      "rationale": "Non-conflicting (disjoint scope or complementary/unrelated)"
+    },
+    {
+      "id": "nc-15",
+      "text_a": "Windows desktop agent writes logs to AppData directory",
+      "text_b": "Linux server daemon writes logs to systemd journal",
+      "ts_a": 1760000000,
+      "ts_b": 1760000600,
+      "expected_kind": "no_conflict",
+      "category": "disjoint_platform",
+      "rationale": "Non-conflicting (disjoint scope or complementary/unrelated)"
+    },
+    {
+      "id": "nc-16",
+      "text_a": "Production API uses PostgreSQL for relational orders",
+      "text_b": "Production API uses Redis for ephemeral rate limit counters",
+      "ts_a": 1760000000,
+      "ts_b": 1760000600,
+      "expected_kind": "no_conflict",
+      "category": "complementary_roles",
+      "rationale": "Non-conflicting (disjoint scope or complementary/unrelated)"
+    },
+    {
+      "id": "nc-17",
+      "text_a": "Billing microservice runs on Kubernetes with HPA enabled",
+      "text_b": "Monitoring stack scrapes Prometheus metrics every 15 seconds",
+      "ts_a": 1760000000,
+      "ts_b": 1760000600,
+      "expected_kind": "no_conflict",
+      "category": "unrelated_topics",
+      "rationale": "Non-conflicting (disjoint scope or complementary/unrelated)"
+    },
+    {
+      "id": "nc-18",
+      "text_a": "Backup verification checks Ed25519 signature and SHA-256 hash",
+      "text_b": "Recall auction scores actors using 12 normalized features",
+      "ts_a": 1760000000,
+      "ts_b": 1760000600,
+      "expected_kind": "no_conflict",
+      "category": "unrelated_topics",
+      "rationale": "Non-conflicting (disjoint scope or complementary/unrelated)"
+    },
+    {
+      "id": "nc-19",
+      "text_a": "PgBouncer transaction pooling reduces backend Postgres connections",
+      "text_b": "WAL checkpointing flushes committed frames into main SQLite file",
+      "ts_a": 1760000000,
+      "ts_b": 1760000600,
+      "expected_kind": "no_conflict",
+      "category": "unrelated_topics",
+      "rationale": "Non-conflicting (disjoint scope or complementary/unrelated)"
+    },
+    {
+      "id": "nc-20",
+      "text_a": "Nginx ingress buffers static assets for frontend SPA",
+      "text_b": "Kafka consumer group commits offsets after batch write",
+      "ts_a": 1760000000,
+      "ts_b": 1760000600,
+      "expected_kind": "no_conflict",
+      "category": "unrelated_topics",
+      "rationale": "Non-conflicting (disjoint scope or complementary/unrelated)"
+    },
+    {
+      "id": "nc-21",
+      "text_a": "GitHub branch protection requires passing CI and resolved threads",
+      "text_b": "Docker multi-stage build minimizes final container image size",
+      "ts_a": 1760000000,
+      "ts_b": 1760000600,
+      "expected_kind": "no_conflict",
+      "category": "unrelated_topics",
+      "rationale": "Non-conflicting (disjoint scope or complementary/unrelated)"
+    },
+    {
+      "id": "nc-22",
+      "text_a": "WebAssembly plugin sandbox enforces fuel budgets per execution",
+      "text_b": "Stripe webhook handler validates HMAC signature over raw body",
+      "ts_a": 1760000000,
+      "ts_b": 1760000600,
+      "expected_kind": "no_conflict",
+      "category": "unrelated_topics",
+      "rationale": "Non-conflicting (disjoint scope or complementary/unrelated)"
+    },
+    {
+      "id": "nc-23",
+      "text_a": "DNS negative caching delayed discovery of new read replicas",
+      "text_b": "Unicode byte order mark preserved accented names in CSV exports",
+      "ts_a": 1760000000,
+      "ts_b": 1760000600,
+      "expected_kind": "no_conflict",
+      "category": "unrelated_topics",
+      "rationale": "Non-conflicting (disjoint scope or complementary/unrelated)"
+    },
+    {
+      "id": "nc-24",
+      "text_a": "Sorted ascending row lock ordering prevented inventory deadlocks",
+      "text_b": "Hash prefixes eliminated hot partitions on S3 archival uploads",
+      "ts_a": 1760000000,
+      "ts_b": 1760000600,
+      "expected_kind": "no_conflict",
+      "category": "unrelated_topics",
+      "rationale": "Non-conflicting (disjoint scope or complementary/unrelated)"
+    },
+    {
+      "id": "nc-25",
+      "text_a": "Staging queue broker uses RabbitMQ on port 5672",
+      "text_b": "Production queue broker uses Kafka on port 9092",
+      "ts_a": 1760000000,
+      "ts_b": 1760000600,
+      "expected_kind": "no_conflict",
+      "category": "disjoint_env",
+      "rationale": "Non-conflicting (disjoint scope or complementary/unrelated)"
+    },
+    {
+      "id": "nc-26",
+      "text_a": "Development telemetry exports to stdout JSON logger",
+      "text_b": "Production telemetry exports to OpenTelemetry collector",
+      "ts_a": 1760000000,
+      "ts_b": 1760000600,
+      "expected_kind": "no_conflict",
+      "category": "disjoint_env",
+      "rationale": "Non-conflicting (disjoint scope or complementary/unrelated)"
+    },
+    {
+      "id": "nc-27",
+      "text_a": "eu-central-1 analytics cluster stores 90 days of metrics",
+      "text_b": "us-east-2 analytics cluster stores 30 days of metrics",
+      "ts_a": 1760000000,
+      "ts_b": 1760000600,
+      "expected_kind": "no_conflict",
+      "category": "disjoint_region",
+      "rationale": "Non-conflicting (disjoint scope or complementary/unrelated)"
+    },
+    {
+      "id": "nc-28",
+      "text_a": "Internal service mesh permits plaintext gRPC inside VPC",
+      "text_b": "External ingress enforces TLS 1.3 on all client routes",
+      "ts_a": 1760000000,
+      "ts_b": 1760000600,
+      "expected_kind": "no_conflict",
+      "category": "disjoint_scope",
+      "rationale": "Non-conflicting (disjoint scope or complementary/unrelated)"
+    },
+    {
+      "id": "nc-29",
+      "text_a": "Read-replica connection timeout is 60 seconds",
+      "text_b": "Primary-writer connection timeout is 10 seconds",
+      "ts_a": 1760000000,
+      "ts_b": 1760000600,
+      "expected_kind": "no_conflict",
+      "category": "disjoint_role",
+      "rationale": "Non-conflicting (disjoint scope or complementary/unrelated)"
+    },
+    {
+      "id": "nc-30",
+      "text_a": "Testing environment skips Ed25519 mutual peer auth",
+      "text_b": "Production environment enforces Ed25519 mutual peer auth",
+      "ts_a": 1760000000,
+      "ts_b": 1760000600,
+      "expected_kind": "no_conflict",
+      "category": "disjoint_env",
+      "rationale": "Non-conflicting (disjoint scope or complementary/unrelated)"
+    }
+  ]
+}
