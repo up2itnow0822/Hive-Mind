@@ -5,7 +5,16 @@ import os from "node:os";
 import path from "node:path";
 import readline from "node:readline/promises";
 import { fileURLToPath } from "node:url";
-import { FederationMode, HiveClient, MemoryTier, PrivacyTier } from "@hive-mind/sdk";
+import {
+  ContradictionAction,
+  ContradictionStatus,
+  FederationMode,
+  HiveClient,
+  MemoryTier,
+  MigrationFormat,
+  PrivacyTier,
+  SourceType,
+} from "@hive-mind/sdk";
 import { ForagerCoordinator, LiveHttpFetcher, MockWebNetwork } from "@hive-mind/forager";
 import {
   assertConsentDiscoveryBlock,
@@ -62,6 +71,7 @@ const VALUE_FLAGS = new Set([
   "--max-foragers",
   "--kind",
   "--limit",
+  "--offset",
   "--out",
   "--db",
   "--key-file",
@@ -70,6 +80,19 @@ const VALUE_FLAGS = new Set([
   "--data-dir",
   "--snapshot",
   "--expected-pubkey",
+  "--q",
+  "--source-id",
+  "--source-type",
+  "--location",
+  "--format",
+  "--file",
+  "--action",
+  "--winner",
+  "--merged",
+  "--reason",
+  "--status",
+  "--privacy-ceiling",
+  "--job-id",
 ]);
 const BOOL_FLAGS = new Set([
   "--quarantine",
@@ -89,6 +112,10 @@ const BOOL_FLAGS = new Set([
   "--allow-fl",
   "--allow-gossip",
   "--no-discovery",
+  "--dry-run",
+  "--hard",
+  "--include-deleted",
+  "--csv",
 ]);
 const VALID_TIERS = new Set(["archived", "temp", "short", "medium", "long", "perm"]);
 
@@ -819,7 +846,18 @@ async function main(): Promise<void> {
       }
       const tier = tierRaw as MemoryTier;
       const privacy = (parsed.flags.get("--privacy") as PrivacyTier | undefined) ?? "local_only";
-      const res = await client.ingest({ content, tier, privacy_tier: privacy });
+      const srcId = parsed.flags.get("--source-id");
+      const srcType = parsed.flags.get("--source-type") as SourceType | undefined;
+      const location = parsed.flags.get("--location");
+      const res = await client.ingest({
+        content,
+        tier,
+        privacy_tier: privacy,
+        provenance:
+          srcId || srcType || location
+            ? { source_id: srcId, source_type: srcType, location, author_agent: "hive-cli" }
+            : undefined,
+      });
       if (res.warning) {
         console.error(`Warning: ${res.warning}`);
       }
@@ -900,23 +938,170 @@ async function main(): Promise<void> {
       }
       break;
     }
+    case "inspect": {
+      const id = parsed.positional[0];
+      if (id && !parsed.flags.has("--q")) {
+        console.log(JSON.stringify(await client.inspectEngram(id), null, 2));
+      } else {
+        const page = await client.inspectEngramsPage({
+          q: parsed.flags.get("--q"),
+          tier: parsed.flags.get("--tier"),
+          privacy: parsed.flags.get("--privacy"),
+          source_id: parsed.flags.get("--source-id"),
+          include_deleted: parsed.bools.has("--include-deleted"),
+          limit: parsed.flags.has("--limit") ? Number(parsed.flags.get("--limit")) : 25,
+          offset: parsed.flags.has("--offset") ? Number(parsed.flags.get("--offset")) : 0,
+        });
+        console.log(JSON.stringify(page, null, 2));
+      }
+      break;
+    }
+    case "contradictions": {
+      const sub = parsed.positional[0] ?? "list";
+      if (sub === "scan") {
+        console.log(JSON.stringify(await client.scanContradictions(), null, 2));
+      } else if (sub === "resolve") {
+        const cid = parsed.positional[1];
+        const action = parsed.flags.get("--action") as ContradictionAction | undefined;
+        if (!cid || !action) {
+          throw new Error(
+            "Usage: hive contradictions resolve <id> --action <supersede|merge|retain_both|defer|reverse> [--winner ID] [--merged TEXT] [--reason NOTE]"
+          );
+        }
+        console.log(
+          JSON.stringify(
+            await client.resolveContradiction(cid, {
+              action,
+              winning_engram_id: parsed.flags.get("--winner"),
+              merged_content: parsed.flags.get("--merged"),
+              note: parsed.flags.get("--reason"),
+              actor: "hive-cli",
+            }),
+            null,
+            2
+          )
+        );
+      } else {
+        console.log(
+          JSON.stringify(
+            await client.listContradictions(parsed.flags.get("--status") as ContradictionStatus | undefined),
+            null,
+            2
+          )
+        );
+      }
+      break;
+    }
+    case "provenance": {
+      const eid = parsed.positional[0];
+      if (!eid) {
+        console.log(JSON.stringify(await client.listRevokedSources(), null, 2));
+      } else {
+        console.log(JSON.stringify(await client.getProvenanceChain(eid), null, 2));
+      }
+      break;
+    }
+    case "revoke-source": {
+      const sid = parsed.positional[0];
+      if (!sid) {
+        throw new Error("Usage: hive revoke-source <source_id> [--reason REASON] [--url URL]");
+      }
+      console.log(
+        JSON.stringify(
+          await client.revokeSource(sid, {
+            reason: parsed.flags.get("--reason") ?? "cli_source_revocation",
+            actor: "hive-cli",
+          }),
+          null,
+          2
+        )
+      );
+      break;
+    }
+    case "roi": {
+      if (parsed.bools.has("--csv")) {
+        process.stdout.write(await client.exportRoiCsv());
+      } else {
+        console.log(JSON.stringify(await client.getRoiReport(), null, 2));
+      }
+      break;
+    }
+    case "migrate": {
+      const sub = parsed.positional[0] ?? "jobs";
+      if (sub === "jobs") {
+        console.log(JSON.stringify(await client.listMigrationJobs(), null, 2));
+      } else if (sub === "export") {
+        const format = (parsed.flags.get("--format") as MigrationFormat | undefined) ?? "hive_portable_v1";
+        const res = await client.exportMigration(format);
+        const outPath = parsed.flags.get("--out");
+        if (outPath) {
+          fs.writeFileSync(outPath, String(res.payload ?? ""), "utf8");
+          console.log(
+            JSON.stringify(
+              {
+                written: outPath,
+                format: res.format,
+                exported_count: res.exported_count,
+                excluded_revoked_or_deleted: res.excluded_revoked_or_deleted,
+                payload_sha256: res.payload_sha256,
+              },
+              null,
+              2
+            )
+          );
+        } else {
+          console.log(JSON.stringify(res, null, 2));
+        }
+      } else if (sub === "import") {
+        const filePath = parsed.flags.get("--file") ?? parsed.positional[1];
+        if (!filePath || !fs.existsSync(filePath)) {
+          throw new Error(
+            "Usage: hive migrate import --file <PATH> [--format hive_portable_v1|claude_code|cursor_rules|mem0_jsonl] [--privacy-ceiling local_only] [--dry-run]"
+          );
+        }
+        const payload = fs.readFileSync(filePath, "utf8");
+        const format = (parsed.flags.get("--format") as MigrationFormat | undefined) ?? "hive_portable_v1";
+        const res = await client.importMigration({
+          format,
+          payload,
+          dry_run: parsed.bools.has("--dry-run"),
+          max_privacy_tier: parsed.flags.get("--privacy-ceiling") as PrivacyTier | undefined,
+          resume_job_id: parsed.flags.get("--job-id"),
+          actor: "hive-cli",
+        });
+        console.log(JSON.stringify(res, null, 2));
+      } else if (sub === "rollback") {
+        const jid = parsed.positional[1] ?? parsed.flags.get("--job-id");
+        if (!jid) throw new Error("Usage: hive migrate rollback <job_id>");
+        console.log(JSON.stringify(await client.rollbackMigrationJob(jid, "hive-cli"), null, 2));
+      } else {
+        throw new Error(`Unknown migrate subcommand '${sub}'. Expected: export, import, jobs, or rollback.`);
+      }
+      break;
+    }
     default: {
       console.log(
         [
-          "HIVE MIND CLI (v1.1.8)",
+          "HIVE MIND CLI (v1.2.0)",
           "Commands:",
           "  init [--port 7701] [--no-mcp]                  Start local-only hived & auto-wire AI clients (Claude/Grok/Cursor)",
           "  tour [--auto]                                  Run 60-second interactive first-run walkthrough",
           "  demo [--interactive]                           Run live 2-node federation + forager + verified backup + immune demo",
           "  status [--url URL]                             Inspect node status, tiers, telemetry, consent & antibodies",
+          "  inspect [id] [--q QUERY] [--tier T] [--limit]  Server-side 100k+ memory search/filter or single-engram inspection",
+          "  contradictions [list|scan|resolve <id>]        Inspect or resolve competing assertions side-by-side",
+          "  provenance [engram_id]                         Trace memory derivation chain or list revoked sources",
+          "  revoke-source <source_id> [--reason R]         Transitively revoke a source across primary/derived memories & indexes",
+          "  roi [--csv] [--url URL]                        Matched-task token & cost savings ROI report (JSON or CSV)",
+          "  migrate <export|import|jobs|rollback>          Cross-agent portable migration (hive-portable-v1, Claude, Cursor, Mem0)",
           "  consent [status|local-only|explicit-opt-in|mesh] View or update explicit outbound federation consent",
           "  egress [--limit 25] [--url URL]                Inspect operator-visible outbound egress audit log",
           "  backup create [--include-key] [--db P --out D] Create & immediately verify an online SQLite snapshot",
           "  backup list [--url URL]                        List verified snapshots in --backup-dir",
           "  backup verify <snapshot_dir_or_name>           Verify Ed25519 signature, SHA-256, SQLite & isolated recall probe",
           "  backup restore <dir> --db <TARGET> [--force]   Verify and atomically restore a snapshot to a target DB",
-          "  ingest \"<text>\" [--tier] [--privacy]           Ingest a micro-actor engram (defaults to local_only)",
-          "  recall \"<query>\" [--sla] [--include-peers]     Execute recall auction (strictly local-only by default)",
+          "  ingest \"<text>\" [--tier] [--privacy] [--source-id] Ingest a micro-actor engram with optional provenance",
+          "  recall \"<query>\" [--sla] [--include-peers]     Execute recall auction with citations (strictly local-only by default)",
           "  hard-switch <id> <perm|temp> [--quarantine]    Explicitly pin to Perm or quarantine to Temp",
           "  forage \"<query>\" [--mock|--urls]               Dispatch Research Forager Bee swarm through Guard-Bee gate",
         ].join("\n")

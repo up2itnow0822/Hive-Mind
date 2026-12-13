@@ -306,6 +306,7 @@ pub fn run_blind_retrieval_benchmark(
             tags: d.tags.clone(),
             importance: d.importance,
             source_peer: None,
+            ..Default::default()
         });
     }
 
@@ -329,6 +330,7 @@ pub fn run_blind_retrieval_benchmark(
                     tags: doc.tags.clone(),
                     importance: doc.importance,
                     source_peer: None,
+                    ..Default::default()
                 })
                 .map_err(|e| format!("ingest failed on scenario {}: {e}", sc.id))?;
             for (r_idx, &reward) in doc.feedback_rewards.iter().enumerate() {

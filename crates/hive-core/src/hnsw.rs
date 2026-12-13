@@ -111,8 +111,31 @@ impl HnswIndex {
         }
     }
 
+    /// Permanently removes an engram ID from active search, tombstoning the vector slot,
+    /// zeroing its quantized coordinates, and deleting its lookup key so it is unreachable
+    /// through HNSW lookup or ANN traversal.
+    pub fn remove(&mut self, id: &str) -> bool {
+        if let Some(idx) = self.id_to_idx.remove(id) {
+            self.nodes[idx].deleted = true;
+            self.nodes[idx].vec = QuantizedVec {
+                values: vec![0; self.nodes[idx].vec.values.len()],
+                scale: 0.0,
+            };
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn contains(&self, id: &str) -> bool {
         self.id_to_idx.contains_key(id)
+    }
+
+    pub fn contains_active(&self, id: &str) -> bool {
+        self.id_to_idx
+            .get(id)
+            .map(|&idx| !self.nodes[idx].deleted)
+            .unwrap_or(false)
     }
 
     pub fn set_active(&mut self, id: &str, active: bool) {
@@ -358,6 +381,7 @@ impl HnswIndex {
 /// solely by HNSW vector traversal.
 pub struct DiscriminativeTokenIndex {
     postings: HashMap<String, Vec<String>>,
+    doc_tokens: HashMap<String, Vec<String>>,
     saturated: HashSet<String>,
     max_postings: usize,
 }
@@ -372,13 +396,37 @@ impl DiscriminativeTokenIndex {
     pub fn new(max_postings: usize) -> Self {
         Self {
             postings: HashMap::new(),
+            doc_tokens: HashMap::new(),
             saturated: HashSet::new(),
             max_postings: max_postings.max(16),
         }
     }
 
-    /// Indexes an engram's normalized tokens and tags.
+    /// Removes any prior postings for `id` so edited, deleted, quarantined, forgotten, or
+    /// revoked memories can NEVER remain retrievable through the rare-token secondary index.
+    pub fn remove(&mut self, id: &str) -> bool {
+        let Some(tokens) = self.doc_tokens.remove(id) else {
+            return false;
+        };
+        for tok in tokens {
+            if let Some(list) = self.postings.get_mut(&tok) {
+                list.retain(|existing| existing != id);
+                if list.is_empty() {
+                    self.postings.remove(&tok);
+                }
+            }
+        }
+        true
+    }
+
+    pub fn contains_doc(&self, id: &str) -> bool {
+        self.doc_tokens.contains_key(id)
+    }
+
+    /// Indexes (or re-indexes after removing stale tokens) an engram's normalized tokens and tags.
     pub fn insert(&mut self, id: &str, content: &str, tags: &[String]) {
+        // Always clear prior postings first on re-index/edit so old content tokens never linger!
+        self.remove(id);
         let mut seen: HashSet<String> = HashSet::new();
         for tok in crate::embeddings::tokenize(content) {
             if tok.len() >= 3 {
@@ -392,6 +440,7 @@ impl DiscriminativeTokenIndex {
                 }
             }
         }
+        let mut indexed_for_doc = Vec::new();
         for tok in seen {
             if self.saturated.contains(&tok) {
                 continue;
@@ -402,7 +451,11 @@ impl DiscriminativeTokenIndex {
                 self.saturated.insert(tok);
             } else {
                 entry.push(id.to_string());
+                indexed_for_doc.push(tok);
             }
+        }
+        if !indexed_for_doc.is_empty() {
+            self.doc_tokens.insert(id.to_string(), indexed_for_doc);
         }
     }
 
@@ -478,6 +531,28 @@ mod tests {
             hits.iter().any(|(_, id)| id == "needle"),
             "expected needle in top-5, got {:?}",
             hits
+        );
+
+        // Verify guaranteed secondary-index removal (P1.1 non-leak invariant)
+        assert!(index.contains_active("needle"));
+        assert!(index.remove("needle"));
+        assert!(!index.contains_active("needle"));
+        let after_del = index.search(&q, 10, |_| true);
+        assert!(
+            after_del.iter().all(|(_, id)| id != "needle"),
+            "deleted needle must NEVER remain retrievable from HnswIndex: {:?}",
+            after_del
+        );
+
+        let mut tok = DiscriminativeTokenIndex::default();
+        tok.insert("needle", "Kubernetes OOMKilled cgroupv2 unique_sigil_987", &["k8s".into()]);
+        assert!(tok.contains_doc("needle"));
+        assert!(!tok.search("unique_sigil_987", &[], 5, |_| true).is_empty());
+        assert!(tok.remove("needle"));
+        assert!(!tok.contains_doc("needle"));
+        assert!(
+            tok.search("unique_sigil_987", &["k8s".into()], 5, |_| true).is_empty(),
+            "deleted needle must NEVER remain retrievable from DiscriminativeTokenIndex"
         );
     }
 }

@@ -5,9 +5,14 @@ import {
   BackupSummarySchema,
   BackupVerificationReport,
   BackupVerificationReportSchema,
+  ContradictionStatus,
   CreateVaccineInput,
   EgressAuditReport,
   EgressAuditReportSchema,
+  EngramCorrectionRequest,
+  EngramListPage,
+  EngramQueryFilter,
+  EngramSummary,
   FederationMode,
   FederationPolicy,
   FederationPolicySchema,
@@ -19,10 +24,13 @@ import {
   IngestRequest,
   IngestRequestSchema,
   MemoryKind,
+  MigrationFormat,
+  MigrationImportRequest,
   NodeStatus,
   NodeStatusSchema,
   RecallCoalition,
   RecallCoalitionSchema,
+  ResolveContradictionRequest,
   SlaBudget,
 } from "./types.js";
 
@@ -94,8 +102,176 @@ export class HiveClient {
     return NodeStatusSchema.parse(raw);
   }
 
-  async listEngrams(): Promise<Array<Record<string, unknown>>> {
-    return this.requestJson("/v1/engrams");
+  async inspectEngramsPage(filter: EngramQueryFilter = {}): Promise<EngramListPage> {
+    const params = new URLSearchParams();
+    if (filter.q) params.set("q", filter.q);
+    if (filter.tier) params.set("tier", filter.tier);
+    if (filter.privacy) params.set("privacy", filter.privacy);
+    if (filter.kind) params.set("kind", filter.kind);
+    if (filter.source_id) params.set("source_id", filter.source_id);
+    if (filter.author) params.set("author", filter.author);
+    if (typeof filter.quarantined === "boolean") params.set("quarantined", String(filter.quarantined));
+    if (filter.include_archived) params.set("include_archived", "true");
+    if (filter.include_deleted) params.set("include_deleted", "true");
+    if (filter.sort_by) params.set("sort_by", filter.sort_by);
+    if (typeof filter.limit === "number") params.set("limit", String(filter.limit));
+    if (typeof filter.offset === "number") params.set("offset", String(filter.offset));
+    const qs = params.toString();
+    return this.requestJson(qs ? `/v1/engrams?${qs}` : "/v1/engrams");
+  }
+
+  async listEngrams(filter?: EngramQueryFilter): Promise<EngramSummary[]> {
+    const page = await this.inspectEngramsPage(filter);
+    return Array.isArray(page) ? (page as unknown as EngramSummary[]) : page.items;
+  }
+
+  async inspectEngram(engramId: string): Promise<Record<string, unknown>> {
+    return this.requestJson(`/v1/engrams/${encodeURIComponent(engramId)}`);
+  }
+
+  async correctEngram(engramId: string, req: EngramCorrectionRequest): Promise<Record<string, unknown>> {
+    return this.requestJson(`/v1/engrams/${encodeURIComponent(engramId)}`, {
+      method: "PATCH",
+      body: JSON.stringify(req),
+    });
+  }
+
+  async pinEngram(engramId: string, opts?: { actor?: string; reason?: string }): Promise<Record<string, unknown>> {
+    return this.requestJson(`/v1/engrams/${encodeURIComponent(engramId)}/pin`, {
+      method: "POST",
+      body: JSON.stringify(opts ?? {}),
+    });
+  }
+
+  async quarantineEngram(engramId: string, opts?: { actor?: string; reason?: string }): Promise<Record<string, unknown>> {
+    return this.requestJson(`/v1/engrams/${encodeURIComponent(engramId)}/quarantine`, {
+      method: "POST",
+      body: JSON.stringify(opts ?? {}),
+    });
+  }
+
+  async forgetEngram(engramId: string, opts?: { actor?: string; reason?: string }): Promise<Record<string, unknown>> {
+    return this.requestJson(`/v1/engrams/${encodeURIComponent(engramId)}/forget`, {
+      method: "POST",
+      body: JSON.stringify(opts ?? {}),
+    });
+  }
+
+  async deleteEngram(
+    engramId: string,
+    opts?: { hard?: boolean; actor?: string; reason?: string }
+  ): Promise<Record<string, unknown>> {
+    const params = new URLSearchParams();
+    if (opts?.hard) params.set("hard", "true");
+    if (opts?.actor) params.set("actor", opts.actor);
+    if (opts?.reason) params.set("reason", opts.reason);
+    const qs = params.toString();
+    return this.requestJson(`/v1/engrams/${encodeURIComponent(engramId)}${qs ? `?${qs}` : ""}`, {
+      method: "DELETE",
+    });
+  }
+
+  async restoreEngram(engramId: string, opts?: { actor?: string; reason?: string }): Promise<Record<string, unknown>> {
+    return this.requestJson(`/v1/engrams/${encodeURIComponent(engramId)}/restore`, {
+      method: "POST",
+      body: JSON.stringify(opts ?? {}),
+    });
+  }
+
+  async getMutationAudit(opts?: { engramId?: string; limit?: number }): Promise<Array<Record<string, unknown>>> {
+    const params = new URLSearchParams();
+    if (opts?.engramId) params.set("engram_id", opts.engramId);
+    if (opts?.limit) params.set("limit", String(opts.limit));
+    const qs = params.toString();
+    return this.requestJson(`/v1/audit/mutations${qs ? `?${qs}` : ""}`);
+  }
+
+  async listContradictions(status?: ContradictionStatus): Promise<Array<Record<string, unknown>>> {
+    const qs = status ? `?status=${encodeURIComponent(status)}` : "";
+    return this.requestJson(`/v1/contradictions${qs}`);
+  }
+
+  async scanContradictions(): Promise<Array<Record<string, unknown>>> {
+    return this.requestJson("/v1/contradictions/scan", { method: "POST" });
+  }
+
+  async resolveContradiction(
+    contradictionId: string,
+    req: ResolveContradictionRequest
+  ): Promise<Record<string, unknown>> {
+    return this.requestJson(`/v1/contradictions/${encodeURIComponent(contradictionId)}/resolve`, {
+      method: "POST",
+      body: JSON.stringify(req),
+    });
+  }
+
+  async getProvenanceChain(engramId: string): Promise<Array<Record<string, unknown>>> {
+    return this.requestJson(`/v1/engrams/${encodeURIComponent(engramId)}/provenance`);
+  }
+
+  async listRevokedSources(): Promise<Array<Record<string, unknown>>> {
+    return this.requestJson("/v1/provenance/revocations");
+  }
+
+  async revokeSource(
+    sourceId: string,
+    opts?: { reason?: string; actor?: string }
+  ): Promise<Record<string, unknown>> {
+    return this.requestJson("/v1/provenance/sources/revoke", {
+      method: "POST",
+      body: JSON.stringify({
+        source_id: sourceId,
+        reason: opts?.reason ?? "sdk_source_revocation",
+        actor: opts?.actor ?? "sdk-operator",
+      }),
+    });
+  }
+
+  async getRoiReport(): Promise<Record<string, unknown>> {
+    return this.requestJson("/v1/analytics/roi");
+  }
+
+  async exportRoiCsv(): Promise<string> {
+    const resp = await fetch(`${this.baseUrl}/v1/analytics/roi?format=csv`, {
+      signal: AbortSignal.timeout(this.timeoutMs),
+      headers: this.authHeaders(),
+    });
+    if (!resp.ok) {
+      throw new HiveHttpError("GET", "/v1/analytics/roi?format=csv", resp.status, resp.statusText, await resp.text());
+    }
+    return await resp.text();
+  }
+
+  async recordRoiTelemetry(record: Record<string, unknown>): Promise<{ recorded: boolean }> {
+    return this.requestJson("/v1/analytics/roi/record", {
+      method: "POST",
+      body: JSON.stringify(record),
+    });
+  }
+
+  async exportMigration(format: MigrationFormat = "hive_portable_v1"): Promise<Record<string, unknown>> {
+    return this.requestJson("/v1/migrate/export", {
+      method: "POST",
+      body: JSON.stringify({ format }),
+    });
+  }
+
+  async importMigration(req: MigrationImportRequest): Promise<Record<string, unknown>> {
+    return this.requestJson("/v1/migrate/import", {
+      method: "POST",
+      body: JSON.stringify(req),
+    });
+  }
+
+  async listMigrationJobs(): Promise<Array<Record<string, unknown>>> {
+    return this.requestJson("/v1/migrate/jobs");
+  }
+
+  async rollbackMigrationJob(jobId: string, actor = "sdk-operator"): Promise<Record<string, unknown>> {
+    return this.requestJson(`/v1/migrate/jobs/${encodeURIComponent(jobId)}/rollback`, {
+      method: "POST",
+      body: JSON.stringify({ actor }),
+    });
   }
 
   async ingest(input: IngestRequest): Promise<{

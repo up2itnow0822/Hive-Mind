@@ -1,8 +1,11 @@
 pub mod backup;
+pub mod commercial;
+pub mod contradiction;
 pub mod embeddings;
 pub mod engram;
 pub mod federation;
 pub mod hnsw;
+pub mod migrate;
 pub mod node;
 pub mod reconfig;
 pub mod security;
@@ -19,12 +22,18 @@ pub use backup::{
     BackupCreateReport, BackupManifest, BackupRecallProbe, BackupRestoreReport, BackupSummary,
     BackupVerificationReport,
 };
+pub use contradiction::{classify_conflict_pair, ConflictAssessment};
 pub use embeddings::{cosine_f32, Embedder, LocalHashEmbedder, QuantizedVec};
-pub use engram::{default_federated_policy, EngramActor};
+pub use engram::{default_federated_policy, sha256_hex_str, EngramActor, FEATURE_NAMES};
 pub use federation::{
     AggregationStrategy, FederatedLearningAggregator, FederatedSkillProposal, FlRoundResult,
 };
 pub use hnsw::HnswIndex;
+pub use migrate::{
+    compute_portable_bundle_sha256, contains_credential_or_private_key, export_memories,
+    parse_migration_payload, validate_portable_bundle, ParsedMigrationPayload,
+    PORTABLE_SCHEMA_VERSION,
+};
 pub use node::{
     describe_wire_query_fields, extract_wire_json_fields, HeuristicConsolidator, HiveNode,
     IngestRequest, MitosisSplitResult, NodeStatus, SleepConsolidator, SleepCycleReport,
@@ -38,11 +47,19 @@ pub use stigmergy::{StigmergyField, WaggleSignal};
 pub use store::{HiveStore, ImportedMemoryEntry};
 pub use tiers::{HardSwitchRequest, TierEvolutionPolicy, TierTransition};
 pub use types::{
-    now_unix_secs, CoarseRoutingManifest, ContradictionAlert, EdgeType, EgressAuditEntry,
-    EgressLifetimeStats, EngramEdge, FederationMode, FederationPolicy, FeedbackEvent,
-    ForageAdmissionReport, ForageCandidate, HiveError, HiveEvent, HiveResult, MemoryKind,
-    MemoryTier, PolicyUpdatePacket, PrivacyTier, QueryPacket, RecallBid, RecallCoalition,
-    SlaBudget, TlpMarking, TrustZone, FEATURE_DIM,
+    now_unix_secs, CoarseRoutingManifest, ConflictKind, ContradictionAlert,
+    ContradictionDecisionHistoryEntry, ContradictionResolution, ContradictionResolutionAction,
+    ContradictionSideBySide, ContradictionStatus, EdgeType, EgressAuditEntry, EgressLifetimeStats,
+    EngramCorrectionRequest, EngramDependencyRef, EngramEdge, EngramInspectionDetail,
+    EngramListPage, EngramQueryFilter, EngramSummary, FeatureContribution, FederationMode,
+    FederationPolicy, FeedbackEvent, ForageAdmissionReport, ForageCandidate, HiveError, HiveEvent,
+    HiveResult, MemoryKind, MemoryMutationAudit, MemoryProvenance, MemoryTier,
+    MigrationExportResponse, MigrationFormat, MigrationImportRequest, MigrationJobRecord,
+    MigrationLossyMapping, PolicyUpdatePacket, PortableBundleV1, PortableEngramV1, PrivacyTier,
+    ProvenanceChainNode, ProvenanceInput, QueryPacket, RecallBid, RecallCoalition,
+    ReinforcementRecord, ResolveContradictionRequest, RoiArmAggregate, RoiPricingAssumptions,
+    RoiSummaryReport, RoiWorkflowComparison, ScoreBreakdown, SlaBudget, SourceRevocationRecord,
+    SourceType, TierHistoryEntry, TlpMarking, TrustZone, UsageTelemetryRecord, FEATURE_DIM,
 };
 pub use taxii::{build_taxii21_envelope, export_misp_event, MispPushRequest, TaxiiPushRequest};
 pub use vaccine::{

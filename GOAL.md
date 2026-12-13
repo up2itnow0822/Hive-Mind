@@ -3,9 +3,9 @@
 
 **Status:** active
 **Phase:** iterating
-**Current version:** v1.1.8 (local candidate closing Checkpoint #2G single finding G1; awaiting PR #33, exact-commit CI, immutable Release publication, and Independent Evaluator Checkpoint #2H)
+**Current version:** v1.2.0 (Commercial Release candidate implementing all 5 P1s: P1.1–P1.5; verified locally 31/31 canonical thresholds; awaiting PR merge, exact-commit CI, immutable Release v1.2.0 publication, and Independent Evaluator Checkpoint #3)
 **Empty review rounds:** 0
-**Next review:** Independent Evaluator Checkpoint #2H (verifying G1 closure on v1.1.8 for 5/5 P0 PASS + Docs PASS + ≥75/100 -> GO for v1.2.0)
+**Next review:** Independent Evaluator Checkpoint #3 (verifying all 5 P1s + zero regression on P0s on published v1.2.0 for ≥75/100 -> GO for v2.0.0)
 **Schedule reviews:** per release checkpoint
 **Set:** 2026-12-12
 
@@ -25,16 +25,17 @@ Multi-milestone commercial & enterprise delivery plan gated by independent read-
 - [x] Merged PR #32 (`54da811`), passed exact-commit `main` CI (`49101926623`), and published immutable Release `v1.1.7` (`49102169898`, `immutable: true`).
 - [x] **Evaluator Checkpoint #2G:** **`78/100`** (`+2`; **P0.1 PASS [9/10], P0.3 PASS [9/10], P0.4 PASS [9/10], P0.5 PASS [9/10], Documentation PASS [8/10], clean tree & published release integrity PASS**; 4 of 5 findings F1/F3/F4/F5 CLOSED; NO-GO on single remaining finding `G1` — arbitrary-precision integer overflow in `scripts/validate-evidence.py`; directed narrowly scoped `v1.1.8`).
 
-### v1.1.8 — Arithmetic Closure (local candidate; submitted local verification only — independent Checkpoint #2H & publication pending)
-- [x] Implemented `G1` fix locally (`is_bounded_int`, `to_finite_float`, `safe_repr`, finite `max_producer_qps` check before comparison, `--expected-queries 200`, `64` validator fixtures [`1` valid + `63` malformed] + `56` boundary/property checks, 3,472/3,472 extreme-value fuzz checks with zero uncaught exceptions & zero false accepts, fresh `benchmarks/evidence-v1.1.8.json` passing `22/22` thresholds, `21/21` verbatim README reconciliation + unique table header checks, and Scenario H post-repair recovery assertion in `store.rs`). *Submitted local checks are not a substitute for publication and independent Checkpoint #2H acceptance.*
-- [ ] Open & merge PR #33 via `pr-automerge`, wait for exact-commit `main` `CI/build` `SUCCESS`, push tag `v1.1.8`, publish immutable Release `v1.1.8` (preserving immutable `v1.1.5`, `v1.1.6`, and `v1.1.7` unmodified), verify `scripts/verify-checkpoint.py 1.1.8 --check-github-release` + clean working tree, and obtain **Independent Evaluator Checkpoint #2H GO (`5/5` P0 PASS + Docs PASS + `≥75/100`)** before opening `v1.2.0`.
+### v1.1.8 — Arithmetic Closure (published immutable Release ID `480404467`: 2026-12-13; preserved unmodified)
+- [x] Merged PR #33 (`ca67c29`), passed exact-commit `main` CI, and published immutable Release `v1.1.8` (`immutable: true`).
+- [x] **Evaluator Checkpoint #2H:** **`79/100`** (**`5/5` P0 PASS**, **Documentation PASS**, **clean tree & published release integrity PASS** -> **UNCONDITIONAL GO TO ADVANCE TO `v1.2.0`**!).
 
-### v1.2.0 — Commercial Release (P1.1–P1.5) (ON HOLD — strictly gated on Checkpoint #2H GO)
-- [ ] P1.1 Server-side 100k Memory Inspection Dashboard + explainability + guaranteed index-clean mutation.
-- [ ] P1.2 Durable Contradiction Resolution workflow + labeled conflict corpus (`≥90%` P / `≥85%` R).
-- [ ] P1.3 Structured Source Citations & Provenance + revocation propagation.
-- [ ] P1.4 Matched-Task A/B Token & Cost Savings ROI Harness + runtime telemetry.
-- [ ] P1.5 Lossless Cross-Agent Migration (`hive-portable-v1`, 3 ecosystems, 10k lossless round-trip).
+### v1.2.0 — Commercial Release (All 5 P1s: P1.1–P1.5) (in progress — local verification passing 31/31 gates; awaiting PR, publication & Checkpoint #3)
+- [x] P1.1 Server-side 100k Memory Inspection Dashboard (`p95=34.04ms < 500ms`, 12-term score breakdown, `0` post-delete index leaks across SQLite/FTS5/HNSW/token index).
+- [x] P1.2 Durable Contradiction Resolution workflow + SHA-256-locked `100`-pair `conflicts_v1.2.0.json` (`100.0%` P / `92.7%` R / `100.0%` temporal / `100.0%` hard-neg; reversal + restart + backup/restore verified).
+- [x] P1.3 Structured Source Citations & Provenance (`100.0%` citation support, mandatory `recorded_origin_unverified_truth`, `0` external leaks) + multi-hop transitive revocation (`0/0/0` leaks, re-ingest blocked).
+- [x] P1.4 Matched-Task A/B Token & Cost Savings ROI Harness (`-75.3%` net cost vs no-mem, `-68.4%` vs flat RAG, HIVE op deducted, `+10.0pp` quality; explicit simulation caveat) + runtime JSON/CSV telemetry.
+- [x] P1.5 Lossless Cross-Agent Migration (`hive-portable-v1`, `docs/PORTABLE_FORMAT.md`, `10,002`-memory round-trip `100.00%` parity, `0` widenings/losses/creds/dups, `3` external ecosystems `claude_code`/`cursor_rules`/`mem0_jsonl`, resumable + rollback).
+- [ ] Merge `feat/v1.2.0-commercial-release` PR via `pr-automerge`, wait for exact-commit `main` `CI/build` `SUCCESS`, tag & publish immutable Release `v1.2.0`, verify `scripts/verify-checkpoint.py 1.2.0 --check-github-release`, and obtain **Independent Evaluator Checkpoint #3 GO (`≥75/100` + zero failed P0/P1 gates)** before opening `v2.0.0`.
 
 ### v2.0.0 — Enterprise Release (P2 + Enterprise Controls) (ON HOLD — strictly gated on Checkpoint #3 GO)
 - [ ] Enterprise Identity & Deny-by-Default RBAC + Multi-Tenant Isolation + Tamper-Evident Hash-Chained Audit Log + Managed Fleet Administration (1k nodes) + Privacy-Preserving Organizational Learning Analytics + Signed Integration Marketplace + `/metrics`.

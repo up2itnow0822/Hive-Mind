@@ -70,6 +70,110 @@ def host_target() -> str:
     raise RuntimeError(f"Unsupported host platform: {os_name}-{mach}")
 
 
+def verify_release_directory(td: str, tag: str, ver: str, ci_done: str = "offline", pub_at: str = "offline"):
+    expected_assets = {
+        f"hived-{tag}-darwin-arm64.tar.gz",
+        f"hived-{tag}-darwin-x86_64.tar.gz",
+        f"hived-{tag}-linux-x86_64.tar.gz",
+        "install.sh",
+        f"evidence-{tag}.json",
+        "SHA256SUMS.txt",
+    }
+    present = {f for f in os.listdir(td) if os.path.isfile(os.path.join(td, f)) and f in expected_assets}
+    assert present == expected_assets, (
+        f"Release directory asset mismatch: expected {sorted(expected_assets)}, got {sorted(present)}"
+    )
+    sums_path = os.path.join(td, "SHA256SUMS.txt")
+    parsed_sums = {}
+    with open(sums_path, "r", encoding="utf-8") as f:
+        for line in f:
+            parts = line.strip().split()
+            if len(parts) >= 2:
+                parsed_sums[parts[1].lstrip("*")] = parts[0]
+    expected_hashed = expected_assets - {"SHA256SUMS.txt"}
+    assert set(parsed_sums.keys()) == expected_hashed, (
+        f"SHA256SUMS.txt file list mismatch: {sorted(parsed_sums.keys())} != {sorted(expected_hashed)}"
+    )
+    for fname, exp_sha in sorted(parsed_sums.items()):
+        got_sha = sha256_file(os.path.join(td, fname))
+        assert got_sha == exp_sha, f"Asset '{fname}' SHA-256 mismatch: {got_sha} != {exp_sha}"
+
+    assert sha256_file(os.path.join(td, "install.sh")) == sha256_file(os.path.join(REPO_ROOT, "scripts", "install.sh"))
+    assert sha256_file(os.path.join(td, f"evidence-{tag}.json")) == sha256_file(
+        os.path.join(REPO_ROOT, "benchmarks", f"evidence-{tag}.json")
+    )
+
+    expected_magic = {
+        "darwin-arm64": ("Mach-O", "arm64"),
+        "darwin-x86_64": ("Mach-O", "x86_64"),
+        "linux-x86_64": ("ELF", "x86-64"),
+    }
+    ht = host_target()
+    with tempfile.TemporaryDirectory(prefix=f"hive-verify-bin-{tag}-") as work_dir:
+        host_bin_path = None
+        for plat, (fmt_tok, arch_tok) in expected_magic.items():
+            ext_dir = os.path.join(work_dir, f"extract-{plat}")
+            os.makedirs(ext_dir)
+            with tarfile.open(os.path.join(td, f"hived-{tag}-{plat}.tar.gz"), "r:gz") as tf:
+                member = tf.getmember("hived")
+                with tf.extractfile(member) as src, open(os.path.join(ext_dir, "hived"), "wb") as dst:
+                    dst.write(src.read())
+            bpath = os.path.join(ext_dir, "hived")
+            os.chmod(bpath, 0o755)
+            f_out = subprocess.check_output(["file", bpath], text=True).strip()
+            assert fmt_tok in f_out and arch_tok in f_out, f"Unexpected binary format for {plat}: {f_out}"
+            if plat == ht:
+                host_bin_path = bpath
+
+        assert host_bin_path is not None
+        ver_str = subprocess.check_output([host_bin_path, "--version"], text=True).strip()
+        assert ver_str == f"hived {ver}", f"Downloaded binary reported '{ver_str}', expected 'hived {ver}'"
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        proc = subprocess.Popen(
+            [
+                host_bin_path,
+                "--node-id",
+                "published-smoke",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                str(port),
+                "--db",
+                os.path.join(work_dir, "smoke.db"),
+                "--federation-mode",
+                "local-only",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            ready = False
+            for _ in range(60):
+                try:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=1) as resp:
+                        h = json.loads(resp.read().decode())
+                        if h.get("ok") is True and h.get("service") == "hived" and h.get("version") == ver:
+                            ready = True
+                            break
+                except Exception:
+                    time.sleep(0.1)
+            assert ready, f"Published hived {ver} failed health check"
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/federation/consent", timeout=2) as resp:
+                c = json.loads(resp.read().decode())
+                assert c["mode"] == "local_only" and c["allow_peer_recall"] is False, c
+        finally:
+            proc.terminate()
+            proc.wait(timeout=10)
+
+    print(
+        f"[5/5 PASS] Release {tag} assets verified end-to-end (ci={ci_done}, pub={pub_at}): "
+        f"exact 6 assets SHA-256 verified, 3 platform binaries verified, host binary ({ht}) executed live!"
+    )
+
+
 def verify_downloaded_release(tag: str, ver: str):
     expected_assets = {
         f"hived-{tag}-darwin-arm64.tar.gz",
@@ -114,111 +218,20 @@ def verify_downloaded_release(tag: str, ver: str):
     pub_at = rel["publishedAt"]
     assert ci_done < pub_at, f"CI completed ({ci_done}) is NOT strictly before release published ({pub_at})!"
 
-    # Download all 6 published assets, verify byte-for-byte SHA256SUMS.txt, check binary headers,
-    # and smoke-execute the downloaded host-native hived binary!
     with tempfile.TemporaryDirectory(prefix=f"hive-verify-rel-{tag}-") as td:
         subprocess.check_call(
             ["gh", "release", "download", tag, "--dir", td, "--repo", "up2itnow0822/Hive-Mind"],
             cwd=REPO_ROOT,
             stdout=subprocess.DEVNULL,
         )
-        sums_path = os.path.join(td, "SHA256SUMS.txt")
-        parsed_sums = {}
-        with open(sums_path, "r", encoding="utf-8") as f:
-            for line in f:
-                parts = line.strip().split()
-                if len(parts) >= 2:
-                    parsed_sums[parts[1].lstrip("*")] = parts[0]
-        expected_hashed = expected_assets - {"SHA256SUMS.txt"}
-        assert set(parsed_sums.keys()) == expected_hashed, (
-            f"SHA256SUMS.txt file list mismatch: {sorted(parsed_sums.keys())} != {sorted(expected_hashed)}"
-        )
-        for fname, exp_sha in sorted(parsed_sums.items()):
-            got_sha = sha256_file(os.path.join(td, fname))
-            assert got_sha == exp_sha, f"Downloaded asset '{fname}' SHA-256 mismatch: {got_sha} != {exp_sha}"
-
-        # Verify local repo install.sh & evidence JSON match downloaded bytes identically
-        assert sha256_file(os.path.join(td, "install.sh")) == sha256_file(os.path.join(REPO_ROOT, "scripts", "install.sh"))
-        assert sha256_file(os.path.join(td, f"evidence-{tag}.json")) == sha256_file(
-            os.path.join(REPO_ROOT, "benchmarks", f"evidence-{tag}.json")
-        )
-
-        # Verify platform executable formats (Mach-O arm64, Mach-O x86_64, ELF x86_64)
-        expected_magic = {
-            "darwin-arm64": ("Mach-O", "arm64"),
-            "darwin-x86_64": ("Mach-O", "x86_64"),
-            "linux-x86_64": ("ELF", "x86-64"),
-        }
-        host_bin_path = None
-        ht = host_target()
-        for plat, (fmt_tok, arch_tok) in expected_magic.items():
-            ext_dir = os.path.join(td, f"extract-{plat}")
-            os.makedirs(ext_dir)
-            with tarfile.open(os.path.join(td, f"hived-{tag}-{plat}.tar.gz"), "r:gz") as tf:
-                member = tf.getmember("hived")
-                with tf.extractfile(member) as src, open(os.path.join(ext_dir, "hived"), "wb") as dst:
-                    dst.write(src.read())
-            bpath = os.path.join(ext_dir, "hived")
-            os.chmod(bpath, 0o755)
-            f_out = subprocess.check_output(["file", bpath], text=True).strip()
-            assert fmt_tok in f_out and arch_tok in f_out, f"Unexpected binary format for {plat}: {f_out}"
-            if plat == ht:
-                host_bin_path = bpath
-
-        # Execute the downloaded host-native binary and verify exact version + /health + local_only consent!
-        assert host_bin_path is not None
-        ver_str = subprocess.check_output([host_bin_path, "--version"], text=True).strip()
-        assert ver_str == f"hived {ver}", f"Downloaded binary reported '{ver_str}', expected 'hived {ver}'"
-
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.bind(("127.0.0.1", 0))
-            port = s.getsockname()[1]
-        proc = subprocess.Popen(
-            [
-                host_bin_path,
-                "--node-id",
-                "published-smoke",
-                "--host",
-                "127.0.0.1",
-                "--port",
-                str(port),
-                "--db",
-                os.path.join(td, "smoke.db"),
-                "--federation-mode",
-                "local-only",
-            ],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        try:
-            ready = False
-            for _ in range(60):
-                try:
-                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=1) as resp:
-                        h = json.loads(resp.read().decode())
-                        if h.get("ok") is True and h.get("service") == "hived" and h.get("version") == ver:
-                            ready = True
-                            break
-                except Exception:
-                    time.sleep(0.1)
-            assert ready, f"Downloaded published hived {ver} failed health check"
-            with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/federation/consent", timeout=2) as resp:
-                c = json.loads(resp.read().decode())
-                assert c["mode"] == "local_only" and c["allow_peer_recall"] is False, c
-        finally:
-            proc.terminate()
-            proc.wait(timeout=10)
-
-    print(
-        f"[5/5 PASS] Published GitHub release {tag} verified end-to-end: CI done {ci_done} < published {pub_at}, "
-        f"exact 6 assets downloaded & SHA-256 verified, 3 platform binaries verified, host binary ({ht}) executed live!"
-    )
+        verify_release_directory(td, tag, ver, ci_done=ci_done, pub_at=pub_at)
 
 
 def main():
     parser = argparse.ArgumentParser(description="Read-only checkpoint verifier for HIVE MIND releases")
     parser.add_argument("version", help="Release version (e.g. 1.1.7 or v1.1.7)")
     parser.add_argument("--check-github-release", action="store_true", help="Also verify & download published GitHub release assets")
+    parser.add_argument("--offline-release-dir", default=None, help="Verify offline captured release directory (SHA256SUMS + 6 assets + binaries)")
     args = parser.parse_args()
 
     ver = args.version.lstrip("v")
@@ -259,8 +272,10 @@ def main():
 
     if args.check_github_release:
         verify_downloaded_release(tag, ver)
+    elif args.offline_release_dir:
+        verify_release_directory(args.offline_release_dir, tag, ver)
     else:
-        print("[5/5 SKIP] GitHub release download/chronology check skipped (pass --check-github-release after publishing)")
+        print("[5/5 SKIP] GitHub release download/chronology check skipped (pass --check-github-release or --offline-release-dir)")
 
     print("CHECKPOINT VERIFICATION PASSED!")
 

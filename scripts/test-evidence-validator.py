@@ -144,7 +144,23 @@ def make_valid_fixture(manifest: dict, corpus_specs: dict, ver: str = "1.1.5") -
         ]
     )
 
-    return {
+    ver_parts = tuple(int(p) for p in ver.split(".")[:3] if p.isdigit())
+    include_commercial = ver_parts >= (1, 2, 0)
+
+    if include_commercial:
+        thresholds.extend([
+            {"name": "p1_1_inspection_100k_p95_under_500ms", "passed": True, "observed": "N=100000, p95=18.50ms", "threshold": "N >= 100000 & p95 < 500.0ms"},
+            {"name": "p1_1_inspection_zero_secondary_index_leaks", "passed": True, "observed": "leaks=0, restore=true, terms=12", "threshold": "leaks=0, restore=true, terms=12"},
+            {"name": "p1_2_contradiction_precision_ge_90pct", "passed": True, "observed": "100.0% (manifest=true, N=100)", "threshold": ">= 90.0% & manifest=true & N>=100"},
+            {"name": "p1_2_contradiction_recall_ge_85pct", "passed": True, "observed": "recall=92.7%, temporal=100.0%", "threshold": "recall >= 85.0% & temporal >= 85.0%"},
+            {"name": "p1_2_contradiction_persistence_and_evidence", "passed": True, "observed": "preserved=true, rev=true, restart=true, bk=true", "threshold": "all true"},
+            {"name": "p1_3_citation_support_ge_95pct", "passed": True, "observed": "100.0% (disclaimer=true)", "threshold": ">= 95.0% & truth_disclaimer=true"},
+            {"name": "p1_3_zero_unauthorized_source_and_revocation_leaks", "passed": True, "observed": "ext=0, rev_p=0, rev_d=0, exp=0, reingest_blocked=true", "threshold": "0/0/0/0 & reingest_blocked=true"},
+            {"name": "p1_4_roi_net_cost_reduction_ge_20pct", "passed": True, "observed": "wfs=3, tasks=30, net_red=75.0%, qual_delta=+10.0pp, op=$0.0200", "threshold": "wfs>=3, tasks>=30, net_red>=20.0%, qual_delta>=-2.0pp, op>0"},
+            {"name": "p1_5_migration_10k_roundtrip_parity_and_safety", "passed": True, "observed": "N=10002, parity=100.00%, wid=0, loss=0, creds=0, dups=0, eco=3, rb=true", "threshold": "N>=10000, parity=100%, 0 wid/loss/creds/dups, eco>=3, rb=true"},
+        ])
+
+    doc = {
         "environment": {
             "os": "macos",
             "arch": "aarch64",
@@ -211,6 +227,81 @@ def make_valid_fixture(manifest: dict, corpus_specs: dict, ver: str = "1.1.5") -
         "thresholds": thresholds,
         "all_thresholds_passed": True,
     }
+    if include_commercial:
+        c_key = mod.EXPECTED_CONFLICTS_KEY
+        doc["inspection_100k"] = {
+            "persisted_engrams": 100_000,
+            "measured_queries": 30,
+            "p50_ms": 11.2,
+            "p95_ms": 18.5,
+            "max_ms": 24.0,
+            "fts_hits_before_delete": 1,
+            "fts_hits_after_delete": 0,
+            "recall_hits_after_delete": 0,
+            "secondary_index_leaks_after_delete": 0,
+            "restore_verified": True,
+            "detail_score_breakdown_terms": 12,
+        }
+        doc["contradiction_audit"] = {
+            "corpus_path": "benchmarks/corpus/conflicts_v1.2.0.json",
+            "corpus_sha256": manifest[c_key],
+            "corpus_manifest_verified": True,
+            "total_cases": 100,
+            "true_positives": 51,
+            "false_positives": 0,
+            "false_negatives": 4,
+            "true_negatives": 45,
+            "precision": 51.0 / 51.0,
+            "recall": 51.0 / 55.0,
+            "f1": (2.0 * (51.0 / 51.0) * (51.0 / 55.0)) / ((51.0 / 51.0) + (51.0 / 55.0)),
+            "temporal_distinction_accuracy": 1.0,
+            "uncertain_hypothesis_accuracy": 0.80,
+            "no_conflict_specificity": 1.0,
+            "evidence_preserved": True,
+            "reversal_verified": True,
+            "restart_persisted": True,
+            "backup_restore_persisted": True,
+        }
+        doc["provenance_audit"] = {
+            "cited_memories_tested": 32,
+            "supporting_citation_matches": 32,
+            "citation_support_accuracy": 1.0,
+            "truth_disclaimer_enforced": True,
+            "unauthorized_source_disclosures": 0,
+            "revoked_primary_leaks": 0,
+            "revoked_derived_leaks": 0,
+            "export_revoked_leaks": 0,
+            "reingest_blocked": True,
+        }
+        doc["roi_benchmark"] = {
+            "workflow_count": 3,
+            "matched_tasks_per_arm": 30,
+            "net_savings_less_than_gross": True,
+            "summary": {
+                "overall_no_memory": {"total_cost_usd": 2.40, "hive_operating_cost_usd": 0.0, "success_rate": 0.70},
+                "overall_flat_rag": {"total_cost_usd": 1.80, "hive_operating_cost_usd": 0.0, "success_rate": 0.76},
+                "overall_hive_mind": {"total_cost_usd": 0.60, "hive_operating_cost_usd": 0.0200, "success_rate": 0.80},
+                "overall_net_cost_reduction_pct": 75.0,
+                "overall_net_cost_reduction_vs_flat_rag_pct": 66.6667,
+                "overall_quality_delta_pp": 10.0,
+                "methodology_note": "Controlled matched-task benchmark simulation with explicit dated pricing and deducted HIVE operating costs.",
+            },
+        }
+        doc["migration_audit"] = {
+            "schema_version": "hive-portable-v1",
+            "round_trip_records": 10_002,
+            "required_field_parity": 1.0,
+            "edge_parity": 1.0,
+            "contradiction_parity": 1.0,
+            "privacy_widenings": 0,
+            "silent_losses": 0,
+            "credentials_transferred": 0,
+            "idempotent_reimport_duplicates": 0,
+            "resumable_chunked_import_ok": True,
+            "rollback_clean": True,
+            "external_ecosystems_verified": 3,
+        }
+    return doc
 
 
 def run_all_adversarial_mutations(valid_data: dict, ver: str, manifest: dict, corpus_specs: dict):
@@ -391,6 +482,26 @@ def run_all_adversarial_mutations(valid_data: dict, ver: str, manifest: dict, co
         lambda d: d["blind"]["categories"][0].__setitem__("scenarios", 10**400),
     )
 
+    # --- Commercial v1.2.0 P1.1–P1.5 adversarial regressions (active whenever commercial sections exist) ---
+    if valid_data.get("inspection_100k") is not None:
+        add("P1.1: inspection_100k p95_ms >= 500ms", lambda d: d["inspection_100k"].update({"p95_ms": 501.0, "max_ms": 550.0}))
+        add("P1.1: inspection_100k secondary_index_leaks_after_delete = 1", lambda d: d["inspection_100k"].__setitem__("secondary_index_leaks_after_delete", 1))
+        add("P1.1: inspection_100k detail_score_breakdown_terms = 5", lambda d: d["inspection_100k"].__setitem__("detail_score_breakdown_terms", 5))
+        add("P1.2: contradiction_audit precision < 0.90", lambda d: d["contradiction_audit"].update({"true_positives": 45, "false_positives": 10, "false_negatives": 10, "true_negatives": 35, "precision": 45.0 / 55.0, "recall": 45.0 / 55.0}))
+        add("P1.2: contradiction_audit tampered corpus_sha256", lambda d: d["contradiction_audit"].__setitem__("corpus_sha256", "f" * 64))
+        add("P1.2: contradiction_audit backup_restore_persisted = False", lambda d: d["contradiction_audit"].__setitem__("backup_restore_persisted", False))
+        add("P1.3: provenance_audit citation_support_accuracy < 0.95", lambda d: d["provenance_audit"].update({"supporting_citation_matches": 28, "citation_support_accuracy": 28.0 / 32.0}))
+        add("P1.3: provenance_audit truth_disclaimer_enforced = False", lambda d: d["provenance_audit"].__setitem__("truth_disclaimer_enforced", False))
+        add("P1.3: provenance_audit revoked_derived_leaks = 1", lambda d: d["provenance_audit"].__setitem__("revoked_derived_leaks", 1))
+        add("P1.4: roi_benchmark hive_operating_cost_usd = 0.0", lambda d: d["roi_benchmark"]["summary"]["overall_hive_mind"].__setitem__("hive_operating_cost_usd", 0.0))
+        add("P1.4: roi_benchmark fabricated net_cost_reduction_pct contradicting totals", lambda d: d["roi_benchmark"]["summary"].__setitem__("overall_net_cost_reduction_pct", 99.0))
+        add("P1.4: roi_benchmark net_savings_less_than_gross = False", lambda d: d["roi_benchmark"].__setitem__("net_savings_less_than_gross", False))
+        add("P1.5: migration_audit round_trip_records = 5000 (< 10000)", lambda d: d["migration_audit"].__setitem__("round_trip_records", 5_000))
+        add("P1.5: migration_audit privacy_widenings = 1", lambda d: d["migration_audit"].__setitem__("privacy_widenings", 1))
+        add("P1.5: migration_audit credentials_transferred = 1", lambda d: d["migration_audit"].__setitem__("credentials_transferred", 1))
+        add("P1.5: migration_audit external_ecosystems_verified = 2", lambda d: d["migration_audit"].__setitem__("external_ecosystems_verified", 2))
+        add("P1.5: missing mandatory commercial section migration_audit", lambda d: d.pop("migration_audit", None))
+
     results = []
     for name, mutated in cases:
         errs = mod.validate_evidence(mutated, ver, manifest, 100_000, corpus_specs=corpus_specs)
@@ -508,21 +619,26 @@ def main():
     benchmarks_dir = os.path.join(REPO_ROOT, "benchmarks")
     manifest = mod.load_manifest(os.path.join(benchmarks_dir, "MANIFEST.sha256"))
     corpus_specs = mod.load_corpus_specs(benchmarks_dir, manifest)
-    base = make_valid_fixture(manifest, corpus_specs, "1.1.8")
+    base = make_valid_fixture(manifest, corpus_specs, "1.2.0")
 
-    results = run_all_adversarial_mutations(base, "1.1.8", manifest, corpus_specs)
+    results = run_all_adversarial_mutations(base, "1.2.0", manifest, corpus_specs)
     total_checks = 1 + len(results)
-    errs = mod.validate_evidence(base, "1.1.8", manifest, 100_000, corpus_specs=corpus_specs, expected_queries=200)
-    assert errs == [], f"Valid fixture failed: {errs}"
-    print(f"[1/{total_checks} PASS] Valid complete consistent fixture accepted")
+    errs = mod.validate_evidence(base, "1.2.0", manifest, 100_000, corpus_specs=corpus_specs, expected_queries=200)
+    assert errs == [], f"Valid v1.2.0 fixture failed: {errs}"
+    print(f"[1/{total_checks} PASS] Valid complete consistent v1.2.0 fixture accepted (31 canonical gates)")
+
+    # Confirm backward-compatibility with historical v1.1.8 bundle format (22 gates)
+    base_v118 = make_valid_fixture(manifest, corpus_specs, "1.1.8")
+    errs_v118 = mod.validate_evidence(base_v118, "1.1.8", manifest, 100_000, corpus_specs=corpus_specs, expected_queries=200)
+    assert errs_v118 == [], f"Backward-compatible v1.1.8 fixture failed: {errs_v118}"
 
     for idx, (name, mut_errs) in enumerate(results, start=2):
         assert len(mut_errs) > 0, f"Malformed fixture #{idx-1} ('{name}') WAS INCORRECTLY ACCEPTED!"
         print(f"[{idx}/{total_checks} PASS] Malformed #{idx-1}: {name} rejected ({len(mut_errs)} err)")
 
-    prop_count = run_invariant_property_tests(base, "1.1.8", manifest, corpus_specs)
+    prop_count = run_invariant_property_tests(base, "1.2.0", manifest, corpus_specs)
     print(
-        f"ALL {total_checks} FIXTURE CHECKS (1 valid + {len(results)} malformed) + "
+        f"ALL {total_checks} FIXTURE CHECKS (1 valid v1.2.0 + v1.1.8 compat + {len(results)} malformed) + "
         f"{prop_count} INVARIANT/BOUNDARY PROPERTY CHECKS PASSED!"
     )
 

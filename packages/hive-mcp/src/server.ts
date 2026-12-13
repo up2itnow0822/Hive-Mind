@@ -1,5 +1,16 @@
 import readline from "node:readline";
-import { HiveClient, MemoryKind, MemoryTier, PrivacyTier, SlaBudget, TlpMarking } from "@hive-mind/sdk";
+import {
+  ContradictionAction,
+  ContradictionStatus,
+  HiveClient,
+  MemoryKind,
+  MemoryTier,
+  MigrationFormat,
+  PrivacyTier,
+  SlaBudget,
+  SourceType,
+  TlpMarking,
+} from "@hive-mind/sdk";
 import {
   buildSearchProviderFromEnv,
   ForagerCoordinator,
@@ -38,6 +49,14 @@ export const MCP_TOOLS = [
         privacy_tier: { type: "string", enum: ["local_only", "abstract_only", "federated_skill"] },
         tags: { type: "array", items: { type: "string" } },
         importance: { type: "integer", minimum: 1, maximum: 10 },
+        source_id: { type: "string", description: "Optional citation source identifier (e.g. adr:0042 or file path)." },
+        source_type: {
+          type: "string",
+          enum: ["manual", "file", "url", "conversation", "tool_output", "migration", "derived", "federated_peer", "unknown"],
+        },
+        location: { type: "string", description: "Optional supporting location (line range, URL anchor, section)." },
+        author_agent: { type: "string" },
+        derived_from_ids: { type: "array", items: { type: "string" } },
       },
       required: ["content"],
     },
@@ -45,7 +64,7 @@ export const MCP_TOOLS = [
   {
     name: "hive_recall",
     description:
-      "Execute a micro-actor recall auction. Strictly local-only by default (include_peers=false); pass include_peers=true only when the operator has enabled explicit federation consent.",
+      "Execute a micro-actor recall auction returning structured source citations (provenance) and named score breakdowns on every winner. Strictly local-only by default (include_peers=false).",
     inputSchema: {
       type: "object",
       properties: {
@@ -174,6 +193,114 @@ export const MCP_TOOLS = [
       },
     },
   },
+  {
+    name: "hive_inspect",
+    description:
+      "Server-side paginated/filtered/full-text search across all stored memories, or deep single-memory inspection (provenance, score breakdown, reinforcement & tier history, dependencies, audit trail).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        engram_id: { type: "string", description: "If provided, inspects this specific memory in full detail." },
+        q: { type: "string", description: "SQLite FTS5 full-text search query." },
+        tier: { type: "string" },
+        privacy: { type: "string" },
+        source_id: { type: "string" },
+        include_deleted: { type: "boolean" },
+        limit: { type: "integer", minimum: 1, maximum: 500 },
+        offset: { type: "integer", minimum: 0 },
+      },
+    },
+  },
+  {
+    name: "hive_memory_mutate",
+    description:
+      "Authorized audited operator lifecycle action on a memory: correct content/metadata, pin, quarantine, forget, soft_delete, or restore.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        engram_id: { type: "string" },
+        action: { type: "string", enum: ["correct", "pin", "quarantine", "forget", "soft_delete", "restore"] },
+        content: { type: "string" },
+        reason: { type: "string" },
+        actor: { type: "string" },
+      },
+      required: ["engram_id", "action"],
+    },
+  },
+  {
+    name: "hive_contradictions",
+    description:
+      "List competing assertions side-by-side (with sources, dates, and conflict classification) or trigger a non-destructive contradiction scan.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: { type: "string", enum: ["list", "scan"] },
+        status: { type: "string", enum: ["open", "superseded", "merged", "retained_both", "deferred"] },
+      },
+    },
+  },
+  {
+    name: "hive_resolve_contradiction",
+    description:
+      "Resolve or reverse a contradiction without silently destroying competing evidence (supersede, merge, retain_both, defer, or reverse).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        contradiction_id: { type: "string" },
+        action: { type: "string", enum: ["supersede", "merge", "retain_both", "defer", "reverse"] },
+        winning_engram_id: { type: "string" },
+        merged_content: { type: "string" },
+        note: { type: "string" },
+        actor: { type: "string" },
+      },
+      required: ["contradiction_id", "action"],
+    },
+  },
+  {
+    name: "hive_provenance",
+    description:
+      "Trace a memory's derivation chain, list revoked sources, or transitively revoke a source across primary and derived memories, indexes, and exports.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: { type: "string", enum: ["chain", "list_revocations", "revoke_source"] },
+        engram_id: { type: "string" },
+        source_id: { type: "string" },
+        reason: { type: "string" },
+        actor: { type: "string" },
+      },
+      required: ["action"],
+    },
+  },
+  {
+    name: "hive_roi_report",
+    description:
+      "Return the matched-task Token & Cost Savings ROI report (JSON or CSV) comparing no_memory, flat_rag, and hive_mind with explicit dated pricing and HIVE operating costs deducted.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        format: { type: "string", enum: ["json", "csv"] },
+      },
+    },
+  },
+  {
+    name: "hive_migrate",
+    description:
+      "Export, dry-run/import, list jobs, or roll back cross-agent memory migrations across hive_portable_v1, claude_code, cursor_rules, and mem0_jsonl (zero credentials, strict privacy ceiling).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: { type: "string", enum: ["export", "import", "jobs", "rollback"] },
+        format: { type: "string", enum: ["hive_portable_v1", "claude_code", "cursor_rules", "mem0_jsonl"] },
+        payload: { type: "string" },
+        dry_run: { type: "boolean" },
+        max_privacy_tier: { type: "string", enum: ["local_only", "abstract_only", "federated_skill"] },
+        job_id: { type: "string" },
+        actor: { type: "string" },
+      },
+      required: ["action"],
+    },
+  },
 ] as const;
 
 export const MCP_RESOURCES = [
@@ -226,7 +353,7 @@ export class HiveMcpServer {
               },
               serverInfo: {
                 name: "hive-mind-mcp",
-                version: "1.1.8",
+                version: "1.2.0",
               },
             },
           };
@@ -314,6 +441,11 @@ export class HiveMcpServer {
     switch (name) {
       case "hive_ingest": {
         const rawImp = typeof args.importance === "number" && Number.isFinite(args.importance) ? args.importance : 5;
+        const hasProv =
+          typeof args.source_id === "string" ||
+          typeof args.source_type === "string" ||
+          typeof args.location === "string" ||
+          Array.isArray(args.derived_from_ids);
         return this.client.ingest({
           content: String(args.content ?? ""),
           kind: (args.kind as MemoryKind | undefined) ?? "fact",
@@ -321,6 +453,15 @@ export class HiveMcpServer {
           privacy_tier: (args.privacy_tier as PrivacyTier | undefined) ?? "local_only",
           tags: Array.isArray(args.tags) ? args.tags.map(String) : [],
           importance: Math.min(10, Math.max(1, Math.round(rawImp))),
+          provenance: hasProv
+            ? {
+                source_id: typeof args.source_id === "string" ? args.source_id : undefined,
+                source_type: args.source_type as SourceType | undefined,
+                location: typeof args.location === "string" ? args.location : undefined,
+                author_agent: typeof args.author_agent === "string" ? args.author_agent : "mcp-agent",
+                derived_from_ids: Array.isArray(args.derived_from_ids) ? args.derived_from_ids.map(String) : [],
+              }
+            : undefined,
         });
       }
 
@@ -442,6 +583,96 @@ export class HiveMcpServer {
       case "hive_federation_audit": {
         const rawLimit = typeof args.limit === "number" && Number.isFinite(args.limit) ? args.limit : 50;
         return this.client.getEgressAudit(Math.min(500, Math.max(1, Math.round(rawLimit))));
+      }
+
+      case "hive_inspect": {
+        if (typeof args.engram_id === "string" && args.engram_id.trim()) {
+          return this.client.inspectEngram(args.engram_id.trim());
+        }
+        return this.client.inspectEngramsPage({
+          q: typeof args.q === "string" ? args.q : undefined,
+          tier: typeof args.tier === "string" ? args.tier : undefined,
+          privacy: typeof args.privacy === "string" ? args.privacy : undefined,
+          source_id: typeof args.source_id === "string" ? args.source_id : undefined,
+          include_deleted: Boolean(args.include_deleted),
+          limit: typeof args.limit === "number" ? args.limit : 25,
+          offset: typeof args.offset === "number" ? args.offset : 0,
+        });
+      }
+
+      case "hive_memory_mutate": {
+        const eid = String(args.engram_id ?? "");
+        const action = String(args.action ?? "");
+        const reason = typeof args.reason === "string" ? args.reason : `mcp_${action}`;
+        const actor = typeof args.actor === "string" ? args.actor : "mcp-operator";
+        if (action === "correct") {
+          return this.client.correctEngram(eid, {
+            content: typeof args.content === "string" ? args.content : undefined,
+            reason,
+            actor,
+          });
+        }
+        if (action === "pin") return this.client.pinEngram(eid, { actor, reason });
+        if (action === "quarantine") return this.client.quarantineEngram(eid, { actor, reason });
+        if (action === "forget") return this.client.forgetEngram(eid, { actor, reason });
+        if (action === "soft_delete") return this.client.deleteEngram(eid, { hard: false, actor, reason });
+        if (action === "restore") return this.client.restoreEngram(eid, { actor, reason });
+        throw new Error(`Unsupported hive_memory_mutate action: ${action}`);
+      }
+
+      case "hive_contradictions": {
+        if (args.action === "scan") return this.client.scanContradictions();
+        return this.client.listContradictions(args.status as ContradictionStatus | undefined);
+      }
+
+      case "hive_resolve_contradiction":
+        return this.client.resolveContradiction(String(args.contradiction_id ?? ""), {
+          action: String(args.action ?? "defer") as ContradictionAction,
+          winning_engram_id: typeof args.winning_engram_id === "string" ? args.winning_engram_id : undefined,
+          merged_content: typeof args.merged_content === "string" ? args.merged_content : undefined,
+          note: typeof args.note === "string" ? args.note : undefined,
+          actor: typeof args.actor === "string" ? args.actor : "mcp-operator",
+        });
+
+      case "hive_provenance": {
+        const action = String(args.action ?? "chain");
+        if (action === "list_revocations") return this.client.listRevokedSources();
+        if (action === "revoke_source") {
+          return this.client.revokeSource(String(args.source_id ?? ""), {
+            reason: typeof args.reason === "string" ? args.reason : "mcp_source_revocation",
+            actor: typeof args.actor === "string" ? args.actor : "mcp-operator",
+          });
+        }
+        return this.client.getProvenanceChain(String(args.engram_id ?? ""));
+      }
+
+      case "hive_roi_report": {
+        if (args.format === "csv") return { csv: await this.client.exportRoiCsv() };
+        return this.client.getRoiReport();
+      }
+
+      case "hive_migrate": {
+        const action = String(args.action ?? "jobs");
+        if (action === "jobs") return this.client.listMigrationJobs();
+        if (action === "export") {
+          return this.client.exportMigration((args.format as MigrationFormat | undefined) ?? "hive_portable_v1");
+        }
+        if (action === "import") {
+          return this.client.importMigration({
+            format: (args.format as MigrationFormat | undefined) ?? "hive_portable_v1",
+            payload: String(args.payload ?? ""),
+            dry_run: Boolean(args.dry_run),
+            max_privacy_tier: args.max_privacy_tier as PrivacyTier | undefined,
+            actor: typeof args.actor === "string" ? args.actor : "mcp-operator",
+          });
+        }
+        if (action === "rollback") {
+          return this.client.rollbackMigrationJob(
+            String(args.job_id ?? ""),
+            typeof args.actor === "string" ? args.actor : "mcp-operator"
+          );
+        }
+        throw new Error(`Unsupported hive_migrate action: ${action}`);
       }
 
       default:

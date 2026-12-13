@@ -238,6 +238,50 @@ def build_expected_snippets(data: dict) -> list[tuple[str, str]]:
         )
     )
 
+    # 7. Commercial P1.1–P1.5 Evidence Table rows (when commercial sections are present in v1.2.0+)
+    insp = data.get("inspection_100k")
+    ca = data.get("contradiction_audit")
+    pa = data.get("provenance_audit")
+    roi = data.get("roi_benchmark")
+    ma = data.get("migration_audit")
+    if all(isinstance(x, dict) for x in (insp, ca, pa, roi, ma)):
+        rs = roi["summary"]
+        checks.append(
+            (
+                "P1.1 inspection table row",
+                f"| **P1.1 Memory Inspector (`{insp['persisted_engrams']:,}` SQLite + FTS5)** | "
+                f"`p50={insp['p50_ms']:.2f}ms` · **`p95={insp['p95_ms']:.2f}ms`** (`<500ms`) · `{insp['secondary_index_leaks_after_delete']}` post-delete index leaks · `{insp['detail_score_breakdown_terms']}` score terms |",
+            )
+        )
+        checks.append(
+            (
+                "P1.2 contradiction table row",
+                f"| **P1.2 Contradiction Resolution (`{ca['total_cases']}`-pair frozen corpus)** | "
+                f"**Precision `{fmt_pct(ca['precision'])}`** · **Recall `{fmt_pct(ca['recall'])}`** · Temporal `{fmt_pct(ca['temporal_distinction_accuracy'])}` · Hard-Neg `{fmt_pct(ca['no_conflict_specificity'])}` |",
+            )
+        )
+        checks.append(
+            (
+                "P1.3 provenance table row",
+                f"| **P1.3 Provenance & Transitive Revocation** | "
+                f"**Citation support `{fmt_pct(pa['citation_support_accuracy'])}`** (`{pa['supporting_citation_matches']}/{pa['cited_memories_tested']}`) · `{pa['unauthorized_source_disclosures']}` ext leaks · `{pa['revoked_primary_leaks']}/{pa['revoked_derived_leaks']}/{pa['export_revoked_leaks']}` rev leaks |",
+            )
+        )
+        checks.append(
+            (
+                "P1.4 ROI table row",
+                f"| **P1.4 Matched-Task ROI (`{roi['workflow_count']}` workflows × `{roi['matched_tasks_per_arm']}` tasks)** | "
+                f"**Net cost `-{rs['overall_net_cost_reduction_pct']:.1f}%`** vs no-mem (`-{rs['overall_net_cost_reduction_vs_flat_rag_pct']:.1f}%` vs flat RAG; HIVE op `${rs['overall_hive_mind']['hive_operating_cost_usd']:.4f}`) · Quality `{rs['overall_quality_delta_pp']:+.1f}pp` |",
+            )
+        )
+        checks.append(
+            (
+                "P1.5 migration table row",
+                f"| **P1.5 Cross-Agent Migration (`{ma['schema_version']}`)** | "
+                f"**`{ma['round_trip_records']:,}`-memory round-trip `{ma['required_field_parity']*100.0:.2f}%` parity** · `{ma['privacy_widenings']}` widenings · `{ma['credentials_transferred']}` creds · `{ma['external_ecosystems_verified']}` external ecosystems |",
+            )
+        )
+
     return checks
 
 

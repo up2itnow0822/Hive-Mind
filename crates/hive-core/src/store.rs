@@ -1,14 +1,17 @@
 use std::path::Path;
 use std::sync::Mutex;
 
+use rusqlite::types::Value as SqlValue;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 
 use crate::engram::EngramActor;
 use crate::security::DefensiveAntibody;
 use crate::stigmergy::StigmergyField;
 use crate::types::{
-    EgressAuditEntry, EgressLifetimeStats, FederationPolicy, HiveError, HiveResult, MemoryKind,
-    MemoryTier, PrivacyTier, FEATURE_DIM,
+    ContradictionResolution, EgressAuditEntry, EgressLifetimeStats, EngramListPage,
+    EngramQueryFilter, EngramSummary, FederationPolicy, HiveError, HiveResult, MemoryKind,
+    MemoryMutationAudit, MemoryTier, MigrationJobRecord, PrivacyTier, SourceRevocationRecord,
+    UsageTelemetryRecord, FEATURE_DIM,
 };
 use crate::vaccine::{VaccinePackage, VaccineRevocation};
 
@@ -395,32 +398,289 @@ impl HiveStore {
             }
         }
         tx.commit().map_err(|e| HiveError::Storage(e.to_string()))?;
+
+        // Atomic v1.2.0 commercial schema migration (runs in its own transaction strictly AFTER
+        // egress_audit v2 succeeds so historical fault-injection rollback guarantees remain intact).
+        let tx2 = conn
+            .transaction()
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+
+        let v12_version: i64 = tx2
+            .query_row(
+                "SELECT version FROM schema_migrations WHERE name = 'commercial_v1_2'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| HiveError::Storage(e.to_string()))?
+            .unwrap_or(0);
+
+        let engram_cols: Vec<String> = {
+            let mut stmt = tx2
+                .prepare("PRAGMA table_info(engrams)")
+                .map_err(|e| HiveError::Storage(e.to_string()))?;
+            let iter = stmt
+                .query_map([], |r| r.get::<_, String>(1))
+                .map_err(|e| HiveError::Storage(e.to_string()))?;
+            iter.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| HiveError::Storage(e.to_string()))?
+        };
+        let needed_engram_cols: &[(&str, &str)] = &[
+            ("kind", "TEXT NOT NULL DEFAULT 'fact'"),
+            ("privacy_tier", "TEXT NOT NULL DEFAULT 'local_only'"),
+            ("quarantined", "INTEGER NOT NULL DEFAULT 0"),
+            ("pinned", "INTEGER NOT NULL DEFAULT 0"),
+            ("deleted_at", "INTEGER"),
+            ("revoked", "INTEGER NOT NULL DEFAULT 0"),
+            ("superseded_by", "TEXT"),
+            ("source_id", "TEXT NOT NULL DEFAULT 'unknown'"),
+            ("source_type", "TEXT NOT NULL DEFAULT 'unknown'"),
+            ("author_agent", "TEXT NOT NULL DEFAULT 'unknown'"),
+            ("confidence", "REAL NOT NULL DEFAULT 0.5"),
+            ("created_at", "INTEGER NOT NULL DEFAULT 0"),
+        ];
+        for (col_name, col_def) in needed_engram_cols {
+            if !engram_cols.iter().any(|c| c == col_name) {
+                tx2.execute(
+                    &format!("ALTER TABLE engrams ADD COLUMN {col_name} {col_def}"),
+                    [],
+                )
+                .map_err(|e| {
+                    HiveError::Storage(format!(
+                        "commercial_v1_2 migration ALTER TABLE engrams ADD {col_name} failed: {e}"
+                    ))
+                })?;
+            }
+        }
+
+        tx2.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_engrams_active_updated
+                 ON engrams(deleted_at, revoked, updated_at DESC, id);
+             CREATE INDEX IF NOT EXISTS idx_engrams_active_created
+                 ON engrams(deleted_at, revoked, created_at DESC, id);
+             CREATE INDEX IF NOT EXISTS idx_engrams_active_confidence
+                 ON engrams(deleted_at, revoked, confidence DESC, id);
+             CREATE INDEX IF NOT EXISTS idx_engrams_filter
+                 ON engrams(deleted_at, revoked, quarantined, tier, privacy_tier, kind);
+             CREATE INDEX IF NOT EXISTS idx_engrams_source_id
+                 ON engrams(source_id);
+
+             CREATE VIRTUAL TABLE IF NOT EXISTS engrams_fts USING fts5(
+                 engram_id UNINDEXED,
+                 content,
+                 tags,
+                 source_id
+             );
+
+             CREATE TABLE IF NOT EXISTS memory_mutation_audit (
+                 id TEXT PRIMARY KEY,
+                 timestamp INTEGER NOT NULL,
+                 engram_id TEXT NOT NULL,
+                 action TEXT NOT NULL,
+                 payload_json TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_mutation_audit_engram
+                 ON memory_mutation_audit(engram_id, timestamp DESC);
+             CREATE INDEX IF NOT EXISTS idx_mutation_audit_ts
+                 ON memory_mutation_audit(timestamp DESC);
+
+             CREATE TABLE IF NOT EXISTS contradiction_resolutions (
+                 id TEXT PRIMARY KEY,
+                 status TEXT NOT NULL,
+                 updated_at INTEGER NOT NULL,
+                 payload_json TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_contradictions_status
+                 ON contradiction_resolutions(status, updated_at DESC);
+
+             CREATE TABLE IF NOT EXISTS revoked_sources (
+                 source_id TEXT PRIMARY KEY,
+                 revoked_at INTEGER NOT NULL,
+                 payload_json TEXT NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS usage_telemetry (
+                 task_id TEXT NOT NULL,
+                 arm TEXT NOT NULL,
+                 timestamp INTEGER NOT NULL,
+                 payload_json TEXT NOT NULL,
+                 PRIMARY KEY (task_id, arm)
+             );
+             CREATE INDEX IF NOT EXISTS idx_usage_telemetry_ts
+                 ON usage_telemetry(timestamp DESC);
+
+             CREATE TABLE IF NOT EXISTS migration_jobs (
+                 job_id TEXT PRIMARY KEY,
+                 updated_at INTEGER NOT NULL,
+                 payload_json TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_migration_jobs_ts
+                 ON migration_jobs(updated_at DESC);",
+        )
+        .map_err(|e| HiveError::Storage(format!("commercial_v1_2 schema creation failed: {e}")))?;
+
+        if v12_version < 2 {
+            let existing_engrams: Vec<(i64, String, String)> = {
+                let mut stmt = tx2
+                    .prepare("SELECT rowid, id, payload_json FROM engrams")
+                    .map_err(|e| HiveError::Storage(e.to_string()))?;
+                let iter = stmt
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                        ))
+                    })
+                    .map_err(|e| HiveError::Storage(e.to_string()))?;
+                iter.collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| HiveError::Storage(e.to_string()))?
+            };
+            if !existing_engrams.is_empty() {
+                tx2.execute("DELETE FROM engrams_fts", [])
+                    .map_err(|e| HiveError::Storage(e.to_string()))?;
+                let mut upd = tx2
+                    .prepare_cached(
+                        "UPDATE engrams SET
+                           kind = ?1,
+                           privacy_tier = ?2,
+                           quarantined = ?3,
+                           pinned = ?4,
+                           deleted_at = ?5,
+                           revoked = ?6,
+                           superseded_by = ?7,
+                           source_id = ?8,
+                           source_type = ?9,
+                           author_agent = ?10,
+                           confidence = ?11,
+                           created_at = ?12
+                         WHERE id = ?13",
+                    )
+                    .map_err(|e| HiveError::Storage(e.to_string()))?;
+                let mut fts_ins = tx2
+                    .prepare_cached(
+                        "INSERT INTO engrams_fts (rowid, engram_id, content, tags, source_id)
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                    )
+                    .map_err(|e| HiveError::Storage(e.to_string()))?;
+                for (rowid, id, payload) in existing_engrams {
+                    if let Ok(actor) = serde_json::from_str::<EngramActor>(&payload) {
+                        upd.execute(params![
+                            actor.kind.as_str(),
+                            actor.privacy_tier.as_str(),
+                            if actor.quarantined { 1 } else { 0 },
+                            if actor.tier_locked { 1 } else { 0 },
+                            actor.deleted_at,
+                            if actor.provenance.revoked { 1 } else { 0 },
+                            actor.superseded_by,
+                            actor.provenance.source_id,
+                            actor.provenance.source_type.as_str(),
+                            actor.provenance.author_agent,
+                            actor.q_value as f64,
+                            actor.created_at,
+                            id
+                        ])
+                        .map_err(|e| HiveError::Storage(e.to_string()))?;
+                        if actor.deleted_at.is_none() && !actor.provenance.revoked {
+                            fts_ins
+                                .execute(params![
+                                    rowid,
+                                    actor.id,
+                                    actor.content,
+                                    actor.tags.join(" "),
+                                    actor.provenance.source_id
+                                ])
+                                .map_err(|e| HiveError::Storage(e.to_string()))?;
+                        }
+                    }
+                }
+            }
+            tx2.execute(
+                "INSERT INTO schema_migrations (name, version) VALUES ('commercial_v1_2', 2)
+                 ON CONFLICT(name) DO UPDATE SET version = excluded.version",
+                [],
+            )
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        }
+        tx2.commit()
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
         Ok(())
     }
 
     pub fn upsert_engram(&self, actor: &EngramActor) -> HiveResult<()> {
         let json = serde_json::to_string(actor)?;
-        let conn = self
+        let mut conn = self
             .conn
             .lock()
             .map_err(|e| HiveError::Storage(e.to_string()))?;
-        conn.execute(
-            "INSERT INTO engrams (id, payload_json, tier, is_active, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
+        let tx = conn
+            .transaction()
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        let rowid: i64 = tx
+            .query_row(
+                "INSERT INTO engrams (
+                     id, payload_json, tier, is_active, updated_at,
+                     kind, privacy_tier, quarantined, pinned, deleted_at,
+                     revoked, superseded_by, source_id, source_type, author_agent, confidence, created_at
+                 )
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
                  ON CONFLICT(id) DO UPDATE SET
                    payload_json = excluded.payload_json,
                    tier = excluded.tier,
                    is_active = excluded.is_active,
-                   updated_at = excluded.updated_at",
-            params![
-                actor.id,
-                json,
-                actor.tier.as_str(),
-                if actor.is_active { 1 } else { 0 },
-                actor.last_activated_at
-            ],
-        )
-        .map_err(|e| HiveError::Storage(e.to_string()))?;
+                   updated_at = excluded.updated_at,
+                   kind = excluded.kind,
+                   privacy_tier = excluded.privacy_tier,
+                   quarantined = excluded.quarantined,
+                   pinned = excluded.pinned,
+                   deleted_at = excluded.deleted_at,
+                   revoked = excluded.revoked,
+                   superseded_by = excluded.superseded_by,
+                   source_id = excluded.source_id,
+                   source_type = excluded.source_type,
+                   author_agent = excluded.author_agent,
+                   confidence = excluded.confidence,
+                   created_at = excluded.created_at
+                 RETURNING rowid",
+                params![
+                    actor.id,
+                    json,
+                    actor.tier.as_str(),
+                    if actor.is_active { 1 } else { 0 },
+                    actor.last_activated_at,
+                    actor.kind.as_str(),
+                    actor.privacy_tier.as_str(),
+                    if actor.quarantined { 1 } else { 0 },
+                    if actor.tier_locked { 1 } else { 0 },
+                    actor.deleted_at,
+                    if actor.provenance.revoked { 1 } else { 0 },
+                    actor.superseded_by,
+                    actor.provenance.source_id,
+                    actor.provenance.source_type.as_str(),
+                    actor.provenance.author_agent,
+                    actor.q_value as f64,
+                    actor.created_at
+                ],
+                |r| r.get(0),
+            )
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        tx.execute("DELETE FROM engrams_fts WHERE rowid = ?1", params![rowid])
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        if actor.deleted_at.is_none() && !actor.provenance.revoked {
+            tx.execute(
+                "INSERT INTO engrams_fts (rowid, engram_id, content, tags, source_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    rowid,
+                    actor.id,
+                    actor.content,
+                    actor.tags.join(" "),
+                    actor.provenance.source_id
+                ],
+            )
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        }
+        tx.commit().map_err(|e| HiveError::Storage(e.to_string()))?;
         Ok(())
     }
 
@@ -438,29 +698,280 @@ impl HiveStore {
         {
             let mut stmt = tx
                 .prepare_cached(
-                    "INSERT INTO engrams (id, payload_json, tier, is_active, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5)
+                    "INSERT INTO engrams (
+                         id, payload_json, tier, is_active, updated_at,
+                         kind, privacy_tier, quarantined, pinned, deleted_at,
+                         revoked, superseded_by, source_id, source_type, author_agent, confidence, created_at
+                     )
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
                      ON CONFLICT(id) DO UPDATE SET
                        payload_json = excluded.payload_json,
                        tier = excluded.tier,
                        is_active = excluded.is_active,
-                       updated_at = excluded.updated_at",
+                       updated_at = excluded.updated_at,
+                       kind = excluded.kind,
+                       privacy_tier = excluded.privacy_tier,
+                       quarantined = excluded.quarantined,
+                       pinned = excluded.pinned,
+                       deleted_at = excluded.deleted_at,
+                       revoked = excluded.revoked,
+                       superseded_by = excluded.superseded_by,
+                       source_id = excluded.source_id,
+                       source_type = excluded.source_type,
+                       author_agent = excluded.author_agent,
+                       confidence = excluded.confidence,
+                       created_at = excluded.created_at
+                     RETURNING rowid",
+                )
+                .map_err(|e| HiveError::Storage(e.to_string()))?;
+            let mut fts_del = tx
+                .prepare_cached("DELETE FROM engrams_fts WHERE rowid = ?1")
+                .map_err(|e| HiveError::Storage(e.to_string()))?;
+            let mut fts_ins = tx
+                .prepare_cached(
+                    "INSERT INTO engrams_fts (rowid, engram_id, content, tags, source_id)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
                 )
                 .map_err(|e| HiveError::Storage(e.to_string()))?;
             for actor in actors {
                 let json = serde_json::to_string(actor)?;
-                stmt.execute(params![
-                    actor.id,
-                    json,
-                    actor.tier.as_str(),
-                    if actor.is_active { 1 } else { 0 },
-                    actor.last_activated_at
-                ])
-                .map_err(|e| HiveError::Storage(e.to_string()))?;
+                let rowid: i64 = stmt
+                    .query_row(
+                        params![
+                            actor.id,
+                            json,
+                            actor.tier.as_str(),
+                            if actor.is_active { 1 } else { 0 },
+                            actor.last_activated_at,
+                            actor.kind.as_str(),
+                            actor.privacy_tier.as_str(),
+                            if actor.quarantined { 1 } else { 0 },
+                            if actor.tier_locked { 1 } else { 0 },
+                            actor.deleted_at,
+                            if actor.provenance.revoked { 1 } else { 0 },
+                            actor.superseded_by,
+                            actor.provenance.source_id,
+                            actor.provenance.source_type.as_str(),
+                            actor.provenance.author_agent,
+                            actor.q_value as f64,
+                            actor.created_at
+                        ],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| HiveError::Storage(e.to_string()))?;
+                fts_del
+                    .execute(params![rowid])
+                    .map_err(|e| HiveError::Storage(e.to_string()))?;
+                if actor.deleted_at.is_none() && !actor.provenance.revoked {
+                    fts_ins
+                        .execute(params![
+                            rowid,
+                            actor.id,
+                            actor.content,
+                            actor.tags.join(" "),
+                            actor.provenance.source_id
+                        ])
+                        .map_err(|e| HiveError::Storage(e.to_string()))?;
+                }
             }
         }
         tx.commit().map_err(|e| HiveError::Storage(e.to_string()))?;
         Ok(())
+    }
+
+    pub fn delete_engram_hard(&self, id: &str) -> HiveResult<bool> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        tx.execute(
+            "DELETE FROM engrams_fts WHERE rowid IN (SELECT rowid FROM engrams WHERE id = ?1)",
+            params![id],
+        )
+        .map_err(|e| HiveError::Storage(e.to_string()))?;
+        let deleted = tx
+            .execute("DELETE FROM engrams WHERE id = ?1", params![id])
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        tx.commit().map_err(|e| HiveError::Storage(e.to_string()))?;
+        Ok(deleted > 0)
+    }
+
+    pub fn fts_contains_engram(&self, id: &str) -> HiveResult<bool> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM engrams_fts WHERE engram_id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        Ok(count > 0)
+    }
+
+    /// Server-side paginated, filtered, full-text searchable inspection across the entire dataset.
+    pub fn query_engrams_page(&self, filter: &EngramQueryFilter) -> HiveResult<EngramListPage> {
+        let started = std::time::Instant::now();
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+
+        let limit = filter.limit.unwrap_or(50).clamp(1, 500);
+        let offset = filter.offset.unwrap_or(0);
+
+        let fts_query = filter.q.as_deref().and_then(build_safe_fts5_query);
+        let has_fts = fts_query.is_some();
+
+        let mut from_clause = String::from("FROM engrams e");
+        if has_fts {
+            from_clause.push_str(" JOIN engrams_fts f ON f.rowid = e.rowid");
+        }
+
+        let mut where_parts: Vec<String> = Vec::new();
+        let mut bind_values: Vec<SqlValue> = Vec::new();
+
+        if let Some(ref fq) = fts_query {
+            bind_values.push(SqlValue::Text(fq.clone()));
+            where_parts.push(format!("engrams_fts MATCH ?{}", bind_values.len()));
+        }
+        if !filter.include_deleted {
+            where_parts.push("e.deleted_at IS NULL".to_string());
+            where_parts.push("e.revoked = 0".to_string());
+        }
+        if !filter.include_archived {
+            where_parts.push("e.tier != 'archived'".to_string());
+        }
+        if let Some(ref tier) = filter.tier {
+            let t = tier.trim().to_ascii_lowercase();
+            if !t.is_empty() && t != "all" {
+                bind_values.push(SqlValue::Text(t));
+                where_parts.push(format!("e.tier = ?{}", bind_values.len()));
+            }
+        }
+        if let Some(ref privacy) = filter.privacy {
+            let p = privacy.trim().to_ascii_lowercase();
+            if !p.is_empty() && p != "all" {
+                bind_values.push(SqlValue::Text(p));
+                where_parts.push(format!("e.privacy_tier = ?{}", bind_values.len()));
+            }
+        }
+        if let Some(ref kind) = filter.kind {
+            let k = kind.trim().to_ascii_lowercase();
+            if !k.is_empty() && k != "all" {
+                bind_values.push(SqlValue::Text(k));
+                where_parts.push(format!("e.kind = ?{}", bind_values.len()));
+            }
+        }
+        if let Some(q_flag) = filter.quarantined {
+            bind_values.push(SqlValue::Integer(if q_flag { 1 } else { 0 }));
+            where_parts.push(format!("e.quarantined = ?{}", bind_values.len()));
+        }
+        if let Some(ref src_id) = filter.source_id {
+            if !src_id.trim().is_empty() {
+                bind_values.push(SqlValue::Text(src_id.trim().to_string()));
+                where_parts.push(format!("e.source_id = ?{}", bind_values.len()));
+            }
+        }
+        if let Some(ref author) = filter.author {
+            if !author.trim().is_empty() {
+                bind_values.push(SqlValue::Text(author.trim().to_string()));
+                where_parts.push(format!("e.author_agent = ?{}", bind_values.len()));
+            }
+        }
+
+        let where_sql = if where_parts.is_empty() {
+            String::new()
+        } else {
+            format!(" WHERE {}", where_parts.join(" AND "))
+        };
+
+        let order_sql = match filter.sort_by.as_deref() {
+            Some("created_at") | Some("created_desc") => "ORDER BY e.created_at DESC, e.id ASC",
+            Some("created_asc") => "ORDER BY e.created_at ASC, e.id ASC",
+            Some("confidence") | Some("q_value") | Some("q_desc") => {
+                "ORDER BY e.confidence DESC, e.id ASC"
+            }
+            Some("q_asc") => "ORDER BY e.confidence ASC, e.id ASC",
+            Some("id") => "ORDER BY e.id ASC",
+            _ => "ORDER BY e.updated_at DESC, e.id ASC",
+        };
+
+        let count_sql = format!("SELECT COUNT(*) {from_clause}{where_sql}");
+        let total_matching: i64 = conn
+            .query_row(
+                &count_sql,
+                rusqlite::params_from_iter(bind_values.iter()),
+                |r| r.get(0),
+            )
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+
+        let total_in_store: i64 = conn
+            .query_row("SELECT COUNT(*) FROM engrams", [], |r| r.get(0))
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+
+        let mut page_binds = bind_values;
+        page_binds.push(SqlValue::Integer(limit as i64));
+        let limit_idx = page_binds.len();
+        page_binds.push(SqlValue::Integer(offset as i64));
+        let offset_idx = page_binds.len();
+
+        let select_sql = format!(
+            "SELECT e.payload_json {from_clause}{where_sql} {order_sql} LIMIT ?{limit_idx} OFFSET ?{offset_idx}"
+        );
+        let mut stmt = conn
+            .prepare(&select_sql)
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(page_binds.iter()), |r| {
+                r.get::<_, String>(0)
+            })
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+
+        let mut items = Vec::with_capacity(limit.min(64));
+        for r in rows {
+            let raw = r.map_err(|e| HiveError::Storage(e.to_string()))?;
+            let actor: EngramActor = serde_json::from_str(&raw)?;
+            items.push(EngramSummary {
+                id: actor.id,
+                node_id: actor.node_id,
+                kind: actor.kind,
+                tier: actor.tier,
+                tier_locked: actor.tier_locked,
+                privacy_tier: actor.privacy_tier,
+                content: actor.content,
+                tags: actor.tags,
+                importance: actor.importance,
+                q_value: actor.q_value,
+                access_count: actor.access_count,
+                corroboration_count: actor.corroboration_count,
+                quarantined: actor.quarantined,
+                is_active: actor.is_active,
+                deleted_at: actor.deleted_at,
+                superseded_by: actor.superseded_by,
+                created_at: actor.created_at,
+                last_activated_at: actor.last_activated_at,
+                provenance: actor.provenance,
+                edge_count: actor.edges.len(),
+            });
+        }
+
+        let returned = items.len();
+        let total_matching_usize = total_matching.max(0) as usize;
+        Ok(EngramListPage {
+            items,
+            total_matching: total_matching_usize,
+            total_in_store: total_in_store.max(0) as usize,
+            offset,
+            limit,
+            has_more: offset.saturating_add(returned) < total_matching_usize,
+            query_ms: started.elapsed().as_secs_f64() * 1000.0,
+        })
     }
 
     pub fn load_all_engrams(&self) -> HiveResult<Vec<EngramActor>> {
@@ -954,6 +1465,254 @@ impl HiveStore {
             )));
         }
         Ok(())
+    }
+
+    pub fn append_mutation_audit(&self, entry: &MemoryMutationAudit) -> HiveResult<()> {
+        let json = serde_json::to_string(entry)?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        conn.execute(
+            "INSERT INTO memory_mutation_audit (id, timestamp, engram_id, action, payload_json)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                entry.id,
+                entry.timestamp,
+                entry.engram_id,
+                entry.action,
+                json
+            ],
+        )
+        .map_err(|e| HiveError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn load_mutation_audit(
+        &self,
+        engram_id: Option<&str>,
+        limit: usize,
+    ) -> HiveResult<Vec<MemoryMutationAudit>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        let capped = limit.clamp(1, 5000) as i64;
+        let mut out = Vec::new();
+        if let Some(eid) = engram_id {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT payload_json FROM memory_mutation_audit
+                     WHERE engram_id = ?1
+                     ORDER BY timestamp DESC, rowid DESC
+                     LIMIT ?2",
+                )
+                .map_err(|e| HiveError::Storage(e.to_string()))?;
+            let rows = stmt
+                .query_map(params![eid, capped], |r| r.get::<_, String>(0))
+                .map_err(|e| HiveError::Storage(e.to_string()))?;
+            for r in rows {
+                out.push(serde_json::from_str(
+                    &r.map_err(|e| HiveError::Storage(e.to_string()))?,
+                )?);
+            }
+        } else {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT payload_json FROM memory_mutation_audit
+                     ORDER BY timestamp DESC, rowid DESC
+                     LIMIT ?1",
+                )
+                .map_err(|e| HiveError::Storage(e.to_string()))?;
+            let rows = stmt
+                .query_map(params![capped], |r| r.get::<_, String>(0))
+                .map_err(|e| HiveError::Storage(e.to_string()))?;
+            for r in rows {
+                out.push(serde_json::from_str(
+                    &r.map_err(|e| HiveError::Storage(e.to_string()))?,
+                )?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_contradiction(&self, item: &ContradictionResolution) -> HiveResult<()> {
+        let json = serde_json::to_string(item)?;
+        let updated_at = item.resolved_at.unwrap_or(item.detected_at);
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        conn.execute(
+            "INSERT INTO contradiction_resolutions (id, status, updated_at, payload_json)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(id) DO UPDATE SET
+               status = excluded.status,
+               updated_at = excluded.updated_at,
+               payload_json = excluded.payload_json",
+            params![item.id, item.status.as_str(), updated_at, json],
+        )
+        .map_err(|e| HiveError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn delete_contradiction(&self, id: &str) -> HiveResult<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        conn.execute("DELETE FROM contradiction_resolutions WHERE id = ?1", params![id])
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn load_all_contradictions(&self) -> HiveResult<Vec<ContradictionResolution>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        let mut stmt = conn
+            .prepare("SELECT payload_json FROM contradiction_resolutions ORDER BY updated_at DESC")
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(serde_json::from_str(
+                &r.map_err(|e| HiveError::Storage(e.to_string()))?,
+            )?);
+        }
+        Ok(out)
+    }
+
+    pub fn save_revoked_source(&self, rec: &SourceRevocationRecord) -> HiveResult<()> {
+        let json = serde_json::to_string(rec)?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        conn.execute(
+            "INSERT INTO revoked_sources (source_id, revoked_at, payload_json)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(source_id) DO UPDATE SET
+               revoked_at = excluded.revoked_at,
+               payload_json = excluded.payload_json",
+            params![rec.source_id, rec.revoked_at, json],
+        )
+        .map_err(|e| HiveError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn load_all_revoked_sources(&self) -> HiveResult<Vec<SourceRevocationRecord>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        let mut stmt = conn
+            .prepare("SELECT payload_json FROM revoked_sources ORDER BY revoked_at DESC")
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(serde_json::from_str(
+                &r.map_err(|e| HiveError::Storage(e.to_string()))?,
+            )?);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_usage_telemetry(&self, rec: &UsageTelemetryRecord) -> HiveResult<()> {
+        let json = serde_json::to_string(rec)?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        conn.execute(
+            "INSERT INTO usage_telemetry (task_id, arm, timestamp, payload_json)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(task_id, arm) DO UPDATE SET
+               timestamp = excluded.timestamp,
+               payload_json = excluded.payload_json",
+            params![rec.task_id, rec.arm, rec.timestamp, json],
+        )
+        .map_err(|e| HiveError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn load_all_usage_telemetry(&self) -> HiveResult<Vec<UsageTelemetryRecord>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        let mut stmt = conn
+            .prepare("SELECT payload_json FROM usage_telemetry ORDER BY timestamp ASC")
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(serde_json::from_str(
+                &r.map_err(|e| HiveError::Storage(e.to_string()))?,
+            )?);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_migration_job(&self, job: &MigrationJobRecord) -> HiveResult<()> {
+        let json = serde_json::to_string(job)?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        conn.execute(
+            "INSERT INTO migration_jobs (job_id, updated_at, payload_json)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(job_id) DO UPDATE SET
+               updated_at = excluded.updated_at,
+               payload_json = excluded.payload_json",
+            params![job.job_id, job.updated_at, json],
+        )
+        .map_err(|e| HiveError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn load_all_migration_jobs(&self) -> HiveResult<Vec<MigrationJobRecord>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        let mut stmt = conn
+            .prepare("SELECT payload_json FROM migration_jobs ORDER BY updated_at DESC")
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(serde_json::from_str(
+                &r.map_err(|e| HiveError::Storage(e.to_string()))?,
+            )?);
+        }
+        Ok(out)
+    }
+}
+
+/// Converts arbitrary user search text into a safe, injection-proof FTS5 prefix query.
+fn build_safe_fts5_query(raw: &str) -> Option<String> {
+    let tokens: Vec<String> = raw
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|tok| !tok.is_empty())
+        .take(12)
+        .map(|tok| format!("\"{}\"*", tok.replace('"', "")))
+        .collect();
+    if tokens.is_empty() {
+        None
+    } else {
+        Some(tokens.join(" AND "))
     }
 }
 

@@ -65,7 +65,16 @@ Every allowed governed outbound HTTP transmission executes a 6-step sequence ins
 
 ---
 
-## 4. Known Limitations & Honest Boundaries
+## 4. Provenance Boundaries, Transitive Source Revocation & Migration Safety (`v1.2.0+`)
+
+1. **Recorded Origin ≠ Verified Factual Truth (`MemoryProvenance`):** Every memory provenance record carries `verification_status: "recorded_origin_unverified_truth"`. Source URIs, file paths, commit hashes, or node Ed25519 signatures establish **recorded origin and tamper evidence**, never factual truth of the underlying claim.
+2. **External Caller Metadata Scrubbing:** When `recall`, `inspect`, or `provenance` responses cross an external/federated boundary (`caller_zone != Local`), local file paths (`location`, local `source_uri`) and internal `author_agent` identifiers are redacted (`"[redacted-local-path]"`, `"[redacted-agent]"`) before serialization (`provenance_audit.unauthorized_source_disclosures == 0`).
+3. **Transitive Multi-Hop Source Revocation:** Calling `POST /v1/provenance/sources/revoke` (or `hive revoke-source <source_id>`) persists the revocation in SQLite (`revoked_sources`), computes the transitive closure across `derived_from_ids`, removes primary and derived memories from live recall, SQLite FTS5 (`engrams_fts`), `HnswIndex`, `DiscriminativeTokenIndex`, and portable migration exports, and blocks re-ingestion from the revoked `source_id` (`provenance_audit`: `0` primary / `0` derived / `0` export leaks, `reingest_blocked == true`).
+4. **Migration Non-Widening & Zero-Credential Guarantee (`hive-portable-v1`):** Portable exports and imports enforce a strict `privacy_ceiling` (records are clamped downward, never promoted to a wider tier), exclude node Ed25519 signing keys, and scan all content/metadata with `contains_credential_or_private_key` to block raw private keys and API tokens (`migration_audit`: `0` privacy widenings, `0` credentials transferred).
+
+---
+
+## 5. Known Limitations & Honest Boundaries
 
 1. **SQLite Durability Mode (`PRAGMA synchronous=NORMAL`):** SQLite WAL with `synchronous=NORMAL` is crash-safe against process crashes and OS-level exits while maintaining low write latency, but is not an unconditional sudden power-loss fsync guarantee (`synchronous=FULL` or verified off-host snapshots should be used where sudden host power loss is in threat scope).
 2. **Regex-Based Redaction (`PrivacySentry`):** `PrivacySentry` strips common secrets (`sk-*`, bearer/API keys, AWS prefixes), emails, phone numbers, IPv4 addresses, and home paths before abstract sharing or outbound query forwarding. Regex redaction is **defense-in-depth**, not a complete natural-language DLP classifier — sensitive domain text placed in `abstract_only` or `federated_skill` memories or typed into opted-in peer queries can still convey semantic meaning. Keep sensitive knowledge in `local_only`.
