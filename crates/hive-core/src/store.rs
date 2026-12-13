@@ -1860,9 +1860,50 @@ impl HiveStore {
             Self::upsert_engram_in_tx(&tx, neighbor)?;
         }
         let deleted = Self::delete_engram_hard_in_tx(&tx, id)?;
+        if !deleted {
+            return Err(HiveError::Storage(format!(
+                "hard_delete_engram_atomic: target engram '{id}' matched 0 rows in SQLite"
+            )));
+        }
         Self::append_mutation_audit_in_tx(&tx, audit)?;
         tx.commit().map_err(|e| HiveError::Storage(e.to_string()))?;
         Ok(deleted)
+    }
+
+    /// Loads every persisted primary engram ID and every FTS5 engram_id in one locked read
+    /// for exhaustive (zero-sampling) secondary-index verification (B09 closure).
+    pub fn load_all_engram_ids_and_fts_ids(
+        &self,
+    ) -> HiveResult<(std::collections::HashSet<String>, std::collections::HashSet<String>)> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        let mut primary = std::collections::HashSet::new();
+        {
+            let mut stmt = conn
+                .prepare("SELECT id FROM engrams")
+                .map_err(|e| HiveError::Storage(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(|e| HiveError::Storage(e.to_string()))?;
+            for r in rows {
+                primary.insert(r.map_err(|e| HiveError::Storage(e.to_string()))?);
+            }
+        }
+        let mut fts = std::collections::HashSet::new();
+        {
+            let mut stmt = conn
+                .prepare("SELECT engram_id FROM engrams_fts")
+                .map_err(|e| HiveError::Storage(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(|e| HiveError::Storage(e.to_string()))?;
+            for r in rows {
+                fts.insert(r.map_err(|e| HiveError::Storage(e.to_string()))?);
+            }
+        }
+        Ok((primary, fts))
     }
 
     /// Atomically persists contradiction resolution updates (parent/merged engrams + contradiction row + audits)

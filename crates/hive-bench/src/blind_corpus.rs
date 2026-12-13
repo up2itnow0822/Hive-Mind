@@ -307,7 +307,8 @@ pub fn run_blind_retrieval_benchmark(
             importance: d.importance,
             source_peer: None,
             ..Default::default()
-        });
+        })
+        .expect("distractor bulk ingest");
     }
 
     let mut evals: Vec<EvalRecord> = Vec::with_capacity(corpus.scenarios.len());

@@ -109,6 +109,7 @@ pub struct ProvenanceAuditReport {
     pub export_revoked_leaks: usize,
     pub reingest_blocked: bool,
     pub revoked_import_blocked: bool,
+    pub peer_cross_identity_blocked: bool,
     pub true_cold_restart_revocation_verified: bool,
     pub backup_restore_revocation_verified: bool,
 }
@@ -133,11 +134,19 @@ pub struct MigrationAuditReport {
     pub required_field_parity: f64,
     pub edge_parity: f64,
     pub contradiction_parity: f64,
+    pub exact_f32_bit_parity: bool,
+    pub all_seven_edge_types_verified: bool,
+    pub edge_types_verified: Vec<String>,
+    pub one_ulp_mutation_rejected: bool,
     pub weak_edge_and_timestamp_preserved: bool,
     pub bound_resume_verified: bool,
+    pub legacy_unbound_resume_rejected: bool,
+    pub fresh_nonzero_offset_rejected: bool,
+    pub cross_restart_resumed_remap_verified: bool,
     pub privacy_widenings: usize,
     pub all_privacy_ceilings_verified: bool,
     pub silent_losses: usize,
+    pub canary_records_planted: usize,
     pub credentials_transferred: usize,
     pub canary_serialized_scan_leaks: usize,
     pub secrets_blocked_on_export: usize,
@@ -145,6 +154,9 @@ pub struct MigrationAuditReport {
     pub resumable_chunked_import_ok: bool,
     pub rollback_clean: bool,
     pub full_scale_10k_rollback_verified: bool,
+    pub exhaustive_rollback_ids_checked: usize,
+    pub surviving_inbound_edges_cleaned: bool,
+    pub surviving_superseded_by_cleaned: bool,
     pub post_rollback_cold_restart_clean: bool,
     pub external_ecosystems_verified: usize,
     pub external_ecosystems: Vec<String>,
@@ -303,7 +315,7 @@ pub fn run_live_100k_inspection_audit(
                 }
             }
             "fts_broad" => {
-                ok &= total_matching >= items.len();
+                ok &= !items.is_empty() && total_matching >= items.len();
                 for it in items {
                     let hay = format!(
                         "{} {}",
@@ -1281,6 +1293,61 @@ pub fn bench_p1_3_provenance_audit(quiet: bool) -> ProvenanceAuditReport {
         })
         .is_err();
 
+    // B05 cross-identity peer admission check: revoked peer + benign explicit provenance,
+    // revoked explicit provenance + benign peer, AND ingest_fast_bulk fail-closed (0 leaks)!
+    let peer_cross_identity_blocked = {
+        let p_db = tmp.join("prov_peer_cross.db");
+        let mut pn = HiveNode::open_persistent("bench-prov-peer", &p_db).unwrap();
+        pn.ingest(IngestRequest {
+            content: "Seed from revoked peer".into(),
+            source_peer: Some("bad-peer-bench".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        pn.revoke_source("peer:bad-peer-bench", "compromised", "bench")
+            .unwrap();
+        pn.revoke_source("doc:bad-doc-bench", "retracted", "bench")
+            .unwrap();
+        let before = pn.engrams.len();
+        let b1 = pn
+            .ingest(IngestRequest {
+                content: "Benign explicit source with revoked peer".into(),
+                source_peer: Some("bad-peer-bench".into()),
+                provenance: Some(ProvenanceInput {
+                    source_id: Some("doc:benign-explicit".into()),
+                    source_type: Some(SourceType::File),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .is_err();
+        let b2 = pn
+            .ingest(IngestRequest {
+                content: "Revoked explicit source with benign peer".into(),
+                source_peer: Some("good-peer-bench".into()),
+                provenance: Some(ProvenanceInput {
+                    source_id: Some("doc:bad-doc-bench".into()),
+                    source_type: Some(SourceType::File),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .is_err();
+        let b3 = pn
+            .ingest_fast_bulk(IngestRequest {
+                content: "Bulk attempt with revoked peer".into(),
+                source_peer: Some("bad-peer-bench".into()),
+                provenance: Some(ProvenanceInput {
+                    source_id: Some("doc:benign-bulk".into()),
+                    source_type: Some(SourceType::File),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .is_err();
+        b1 && b2 && b3 && pn.engrams.len() == before
+    };
+
     // Backup BEFORE true cold restart, then check ALL revoked surfaces on live + cold-restarted + restored!
     let bk = create_verified_backup_from_node(&node, &bdir, true).unwrap();
 
@@ -1379,6 +1446,7 @@ pub fn bench_p1_3_provenance_audit(quiet: bool) -> ProvenanceAuditReport {
         export_revoked_leaks: le + re + be,
         reingest_blocked,
         revoked_import_blocked,
+        peer_cross_identity_blocked,
         true_cold_restart_revocation_verified: cold_restart_rev_ok,
         backup_restore_revocation_verified: backup_restore_rev_ok,
     };
@@ -1471,7 +1539,8 @@ pub fn bench_p1_4_roi_benchmark(quiet: bool) -> RoiBenchmarkReport {
             tier: MemoryTier::Medium,
             tags: vec!["routine".into()],
             ..Default::default()
-        });
+        })
+        .expect("roi noise bulk ingest");
     }
 
     let mut good_ids: HashMap<&str, String> = HashMap::new();
@@ -1672,14 +1741,14 @@ pub fn bench_p1_4_roi_benchmark(quiet: bool) -> RoiBenchmarkReport {
     report
 }
 
-fn canonical_sorted_edges(edges: &[EngramEdge]) -> Vec<(String, String, i64, i64)> {
-    let mut v: Vec<(String, String, i64, i64)> = edges
+fn canonical_sorted_edges(edges: &[EngramEdge]) -> Vec<(String, String, u32, i64)> {
+    let mut v: Vec<(String, String, u32, i64)> = edges
         .iter()
         .map(|e| {
             (
                 e.target_id.clone(),
                 format!("{:?}", e.edge_type),
-                (e.weight * 1_000_000.0).round() as i64,
+                e.weight.to_bits(),
                 e.updated_at,
             )
         })
@@ -1723,49 +1792,58 @@ pub fn bench_p1_5_migration_audit(quiet: bool) -> MigrationAuditReport {
             1 => PrivacyTier::AbstractOnly,
             _ => PrivacyTier::FederatedSkill,
         };
-        let id = src.ingest_fast_bulk(IngestRequest {
-            content: format!(
-                "Service shard-{} policy revision {} enforces retention window {} days",
-                i,
-                (i % 7) + 1,
-                30 + (i % 90)
-            ),
-            kind: MemoryKind::Fact,
-            tier,
-            privacy_tier: priv_t,
-            tags: vec![format!("svc:{}", i % 64), "portable-bench".into()],
-            importance: ((i % 9) + 1) as u8,
-            provenance: Some(ProvenanceInput {
-                source_id: Some(format!("repo:svc-{}", i % 100)),
-                source_type: Some(SourceType::File),
-                source_uri: None,
-                revision: Some("v1".into()),
-                location: Some(format!("docs/svc-{}.md#L{}", i % 100, (i % 50) + 1)),
-                author_agent: Some("bench-architect".into()),
-                derived_from_ids: Vec::new(),
-                is_inferred: false,
-            }),
-            ..Default::default()
-        });
+        let id = src
+            .ingest_fast_bulk(IngestRequest {
+                content: format!(
+                    "Service shard-{} policy revision {} enforces retention window {} days",
+                    i,
+                    (i % 7) + 1,
+                    30 + (i % 90)
+                ),
+                kind: MemoryKind::Fact,
+                tier,
+                privacy_tier: priv_t,
+                tags: vec![format!("svc:{}", i % 64), "portable-bench".into()],
+                importance: ((i % 9) + 1) as u8,
+                provenance: Some(ProvenanceInput {
+                    source_id: Some(format!("repo:svc-{}", i % 100)),
+                    source_type: Some(SourceType::File),
+                    source_uri: None,
+                    revision: Some("v1".into()),
+                    location: Some(format!("docs/svc-{}.md#L{}", i % 100, (i % 50) + 1)),
+                    author_agent: Some("bench-architect".into()),
+                    derived_from_ids: Vec::new(),
+                    is_inferred: false,
+                }),
+                ..Default::default()
+            })
+            .expect("migration bulk ingest");
         expected_ids.push(id);
     }
 
-    // Add 120 edges including weak <0.08 edges, historical updated_at timestamps, multiple edge types,
-    // AND cross-chunk forward edges (index i < 4000 -> index 5000 + i in chunk 2)!
+    // Add 140 edges exercising ALL 7 EdgeType variants (20 per variant), weak <0.08 weights,
+    // non-power-of-two f32 bit patterns, exact historical updated_at timestamps, AND 70 cross-chunk
+    // forward references (index i < 70 -> index 5000 + i in chunk 2) (B02/B03 closure)!
     let historical_ts = 1_700_000_123_i64;
-    for i in 0..120usize {
+    let all_seven_specs = [
+        (EdgeType::Associates, 0.03_f32),      // Below 0.08 normal prune threshold!
+        (EdgeType::Causes, 0.8512345_f32),
+        (EdgeType::Refines, 0.6200001_f32),
+        (EdgeType::DerivedFrom, 0.4500003_f32),
+        (EdgeType::Contradicts, 0.7777777_f32),
+        (EdgeType::CoUseful, 0.33333334_f32),
+        (EdgeType::Shortcut, 0.01999999_f32),  // Below 0.08 normal prune threshold!
+    ];
+    let mut edge_types_seen = std::collections::BTreeSet::new();
+    for i in 0..140usize {
         let from_id = expected_ids[i].clone();
-        let to_id = if i < 60 {
+        let to_id = if i < 70 {
             expected_ids[5_000 + i].clone() // Forward cross-chunk reference!
         } else {
             expected_ids[i + 1].clone()
         };
-        let (etype, wt) = match i % 4 {
-            0 => (EdgeType::Associates, 0.03_f32), // Below 0.08 normal prune threshold!
-            1 => (EdgeType::Causes, 0.85_f32),
-            2 => (EdgeType::Refines, 0.62_f32),
-            _ => (EdgeType::DerivedFrom, 0.45_f32),
-        };
+        let (etype, wt) = all_seven_specs[i % all_seven_specs.len()];
+        edge_types_seen.insert(format!("{etype:?}"));
         let a = src.engrams.get_mut(&from_id).unwrap();
         a.edges.push(EngramEdge {
             target_id: to_id,
@@ -1826,20 +1904,23 @@ pub fn bench_p1_5_migration_audit(quiet: bool) -> MigrationAuditReport {
         ("can-uri", "Clean uri text", None, vec!["t".into()], Some("https://vault.local?k=AKIA1234567890ABCDEF"), None, "bench"),
         ("can-loc", "Clean loc text", None, vec!["t".into()], None, Some("api_secret=benchCanaryLocSecret"), "ed25519_secret_key_bench"),
     ];
+    let canary_records_planted = canary_specs.len();
     for (sid, content, abs, tags, uri, loc, author) in canary_specs {
-        let id = src.ingest_fast_bulk(IngestRequest {
-            content: content.into(),
-            tags,
-            provenance: Some(ProvenanceInput {
-                source_id: Some(sid.into()),
-                source_type: Some(SourceType::Manual),
-                source_uri: uri.map(str::to_string),
-                location: loc.map(str::to_string),
-                author_agent: Some(author.into()),
+        let id = src
+            .ingest_fast_bulk(IngestRequest {
+                content: content.into(),
+                tags,
+                provenance: Some(ProvenanceInput {
+                    source_id: Some(sid.into()),
+                    source_type: Some(SourceType::Manual),
+                    source_uri: uri.map(str::to_string),
+                    location: loc.map(str::to_string),
+                    author_agent: Some(author.into()),
+                    ..Default::default()
+                }),
                 ..Default::default()
-            }),
-            ..Default::default()
-        });
+            })
+            .expect("canary bulk ingest");
         if let Some(raw_abs) = abs {
             let a = src.engrams.get_mut(&id).unwrap();
             a.abstract_form = Some(raw_abs.to_string());
@@ -1861,6 +1942,59 @@ pub fn bench_p1_5_migration_audit(quiet: bool) -> MigrationAuditReport {
         .filter(|needle| export.payload.contains(*needle))
         .count();
 
+    // Verify B10 negative resume guards (fresh nonzero offset + persisted legacy empty SHA-256)!
+    let (fresh_nonzero_offset_rejected, legacy_unbound_resume_rejected) = {
+        let guard_db = tmp.join("mig_guard.db");
+        let mut gn = HiveNode::open_persistent("mig-guard", &guard_db).unwrap();
+        let fresh_rej = gn
+            .import_migration(MigrationImportRequest {
+                format: MigrationFormat::HivePortableV1,
+                payload: export.payload.clone(),
+                dry_run: false,
+                max_privacy_tier: None,
+                resume_job_id: None,
+                resume_offset: Some(1),
+                max_items_per_batch: Some(10),
+                actor: Some("bench".into()),
+            })
+            .is_err();
+        let legacy_job = hive_core::MigrationJobRecord {
+            job_id: "legacy-empty-sha".into(),
+            format: MigrationFormat::HivePortableV1,
+            direction: "import".into(),
+            status: "in_progress".into(),
+            created_at: now_unix_secs(),
+            updated_at: now_unix_secs(),
+            payload_sha256: String::new(),
+            total_records: expected_ids.len(),
+            processed_records: 1,
+            imported_count: 1,
+            skipped_duplicates: 0,
+            rejected_secrets_or_revoked: 0,
+            contradiction_count: 0,
+            imported_engram_ids: vec![expected_ids[0].clone()],
+            imported_contradiction_ids: Vec::new(),
+            id_mappings: HashMap::new(),
+            lossy_mappings: Vec::new(),
+            privacy_widening_blocked: 0,
+        };
+        gn.migration_jobs
+            .insert(legacy_job.job_id.clone(), legacy_job);
+        let legacy_rej = gn
+            .import_migration(MigrationImportRequest {
+                format: MigrationFormat::HivePortableV1,
+                payload: export.payload.clone(),
+                dry_run: false,
+                max_privacy_tier: None,
+                resume_job_id: Some("legacy-empty-sha".into()),
+                resume_offset: Some(1),
+                max_items_per_batch: Some(10),
+                actor: Some("bench".into()),
+            })
+            .is_err();
+        (fresh_rej && gn.engrams.is_empty(), legacy_rej)
+    };
+
     // Destination node with a pre-existing surviving baseline memory BEFORE importing 10,002 records!
     let mut dst = HiveNode::open_persistent("mig-bench-dst", &dst_db).unwrap();
     let baseline = dst
@@ -1875,7 +2009,7 @@ pub fn bench_p1_5_migration_audit(quiet: bool) -> MigrationAuditReport {
         })
         .unwrap();
 
-    // Interrupted 2-chunk import (4,000 + remaining 6,002) with bound-resume check!
+    // Interrupted 2-chunk import (4,000 + TRUE COLD RESTART + tampered-SHA check + remaining 6,002)!
     let j1 = dst
         .import_migration(MigrationImportRequest {
             format: MigrationFormat::HivePortableV1,
@@ -1888,6 +2022,14 @@ pub fn bench_p1_5_migration_audit(quiet: bool) -> MigrationAuditReport {
             actor: Some("bench".into()),
         })
         .unwrap();
+    let chunk1_persisted_full_map = j1.id_mappings.len() == expected_ids.len();
+
+    // TRUE COLD RESTART between chunk 1 and chunk 2 to prove durable bound remap continuity (B10)!
+    let arc_mid = Arc::new(dst);
+    let weak_mid = Arc::downgrade(&arc_mid);
+    drop(arc_mid);
+    assert_eq!(weak_mid.strong_count(), 0);
+    let mut dst = HiveNode::open_persistent("mig-bench-dst", &dst_db).unwrap();
 
     // Tampered payload SHA-256 on resume MUST fail closed (B10)!
     let bound_resume_verified = dst
@@ -1916,19 +2058,25 @@ pub fn bench_p1_5_migration_audit(quiet: bool) -> MigrationAuditReport {
         })
         .unwrap();
     let resumable_ok = j1.status == "in_progress" && j2.status == "completed";
+    let cross_restart_resumed_remap_verified =
+        chunk1_persisted_full_map && resumable_ok && j2.id_mappings == j1.id_mappings;
 
-    // DEEP CANONICAL STRUCTURAL EQUALITY on ALL 10,002 records, ALL edges, AND ALL contradictions (B02/B03)!
+    // BIT-EXACT DEEP CANONICAL STRUCTURAL EQUALITY on ALL 10,002 records, ALL 7 edge variants, AND ALL contradictions (B02/B03)!
     let mut field_matches = 0usize;
     let mut edge_total = 0usize;
     let mut edge_matches = 0usize;
     let mut privacy_widenings = 0usize;
     let mut weak_edge_and_ts_ok = true;
+    let mut exact_f32_bit_parity = true;
+    let mut one_ulp_mutation_rejected = false;
 
     for (idx, eid) in expected_ids.iter().enumerate() {
         let orig = &src.engrams[eid];
         let orig_edges = canonical_sorted_edges(&orig.edges);
         edge_total += orig_edges.len();
         if let Some(copy) = dst.engrams.get(eid) {
+            let q_bit_eq = copy.q_value.to_bits() == orig.q_value.to_bits();
+            exact_f32_bit_parity &= q_bit_eq;
             let fields_ok = copy.id == orig.id
                 && copy.kind == orig.kind
                 && copy.tier == orig.tier
@@ -1938,7 +2086,7 @@ pub fn bench_p1_5_migration_audit(quiet: bool) -> MigrationAuditReport {
                 && copy.abstract_form == orig.abstract_form
                 && copy.tags == orig.tags
                 && copy.importance == orig.importance
-                && (copy.q_value - orig.q_value).abs() < 1e-6
+                && q_bit_eq
                 && copy.access_count == orig.access_count
                 && copy.corroboration_count == orig.corroboration_count
                 && copy.quarantined == orig.quarantined
@@ -1969,24 +2117,36 @@ pub fn bench_p1_5_migration_audit(quiet: bool) -> MigrationAuditReport {
             let copy_edges = canonical_sorted_edges(&copy.edges);
             if copy_edges == orig_edges {
                 edge_matches += orig_edges.len();
-            } else if idx < 120 {
-                weak_edge_and_ts_ok = false;
+            } else {
+                exact_f32_bit_parity = false;
+                if idx < 140 {
+                    weak_edge_and_ts_ok = false;
+                }
             }
             if idx == 0 {
-                // Explicitly confirm weak edge 0.03 + exact historical timestamp survived!
+                // Explicitly confirm weak edge 0.03 + exact historical timestamp survived BIT-EXACTLY
+                // AND demonstrate that a 1-ULP weight mutation fails canonical_sorted_edges!
                 weak_edge_and_ts_ok &= copy.edges.iter().any(|e| {
                     e.edge_type == EdgeType::Associates
-                        && (e.weight - 0.03).abs() < 1e-6
+                        && e.weight.to_bits() == 0.03_f32.to_bits()
                         && e.updated_at == historical_ts
                 });
+                let mut ulp_mut = copy.edges.clone();
+                ulp_mut[0].weight = f32::from_bits(ulp_mut[0].weight.to_bits() + 1);
+                one_ulp_mutation_rejected = canonical_sorted_edges(&ulp_mut) != orig_edges;
             }
             if copy.privacy_tier > orig.privacy_tier {
                 privacy_widenings += 1;
             }
-        } else if idx < 120 {
-            weak_edge_and_ts_ok = false;
+        } else {
+            exact_f32_bit_parity = false;
+            if idx < 140 {
+                weak_edge_and_ts_ok = false;
+            }
         }
     }
+    let edge_types_verified: Vec<String> = edge_types_seen.into_iter().collect();
+    let all_seven_edge_types_verified = edge_types_verified.len() == 7 && edge_matches == edge_total;
 
     let contra_matches = src
         .contradictions
@@ -2012,27 +2172,68 @@ pub fn bench_p1_5_migration_audit(quiet: bool) -> MigrationAuditReport {
         })
         .unwrap();
 
-    // FULL-SCALE 10,002-RECORD ATOMIC ROLLBACK + TRUE COLD RESTART VERIFICATION (B09)!
+    // Attach surviving baseline cross-references TO imported records BEFORE full 10,002-record rollback (B09):
+    // 1) `baseline` has an inbound/outgoing edge pointing to imported `expected_ids[0]`
+    // 2) `baseline_sup` (local surviving memory) is superseded by imported `cb` via public contradiction resolution!
+    dst.link_engrams(&baseline.id, &expected_ids[0], EdgeType::Causes, 0.9)
+        .unwrap();
+    let baseline_sup = dst
+        .ingest(IngestRequest {
+            content: "Production cache must always use Redis on port 6379 for sessions".into(),
+            kind: MemoryKind::Fact,
+            tier: MemoryTier::Long,
+            privacy_tier: PrivacyTier::LocalOnly,
+            tags: vec!["cache".into(), "production".into(), "baseline".into()],
+            importance: 8,
+            ..Default::default()
+        })
+        .unwrap();
+    let sup_cid = dst
+        .contradictions
+        .values()
+        .find(|c| {
+            (c.engram_a_id == baseline_sup.id && c.engram_b_id == cb.id)
+                || (c.engram_b_id == baseline_sup.id && c.engram_a_id == cb.id)
+        })
+        .map(|c| c.id.clone())
+        .expect("contradiction between surviving baseline_sup and imported cb must exist");
+    let _ = dst
+        .resolve_contradiction(
+            &sup_cid,
+            ResolveContradictionRequest {
+                action: ContradictionResolutionAction::Supersede,
+                winning_engram_id: Some(cb.id.clone()),
+                merged_content: None,
+                note: Some("surviving_superseded_by_rollback_check".into()),
+                actor: Some("bench".into()),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        dst.engrams[&baseline_sup.id].superseded_by.as_deref(),
+        Some(cb.id.as_str())
+    );
+
+    // FULL-SCALE EXHAUSTIVE 10,002-RECORD ATOMIC ROLLBACK + SURVIVING CROSS-REF CLEANUP + COLD RESTART (B09)!
     let rb_10k = dst.rollback_migration_job("bench-10k-job", "bench").unwrap();
-    let sample_check_ids = [
-        expected_ids[0].as_str(),
-        expected_ids[4_999].as_str(),
-        expected_ids[9_999].as_str(),
-        ca.id.as_str(),
-        cb.id.as_str(),
-    ];
-    let mut rollback_index_clean = rb_10k.status == "rolled_back"
-        && dst.engrams.len() == 1
-        && dst.engrams.contains_key(&baseline.id)
-        && dst.contradictions.is_empty();
-    for sid in &sample_check_ids {
-        let (h, t, f) = dst.secondary_index_presence(sid).unwrap();
-        if h || t || f {
-            rollback_index_clean = false;
-        }
-    }
+    let live_counts = dst.exhaustive_index_presence_counts(&expected_ids).unwrap();
+    let live_inbound_cleaned = !dst.engrams[&baseline.id]
+        .edges
+        .iter()
+        .any(|e| e.target_id == expected_ids[0]);
+    let live_sup_cleaned = dst.engrams[&baseline_sup.id].superseded_by.is_none();
     let (bh, bt, bf) = dst.secondary_index_presence(&baseline.id).unwrap();
-    rollback_index_clean &= bh && bt && bf;
+    let rollback_index_clean = rb_10k.status == "rolled_back"
+        && live_counts == (0, 0, 0, 0, 0)
+        && dst.engrams.len() == 2
+        && dst.engrams.contains_key(&baseline.id)
+        && dst.engrams.contains_key(&baseline_sup.id)
+        && !dst.contradictions.contains_key(&pair_cid)
+        && live_inbound_cleaned
+        && live_sup_cleaned
+        && bh
+        && bt
+        && bf;
 
     // True cold restart after full 10,002-record rollback (Weak::strong_count == 0)!
     let arc_dst = Arc::new(dst);
@@ -2040,19 +2241,25 @@ pub fn bench_p1_5_migration_audit(quiet: bool) -> MigrationAuditReport {
     drop(arc_dst);
     assert_eq!(weak_dst.strong_count(), 0);
     let mut dst = HiveNode::open_persistent("mig-bench-dst", &dst_db).unwrap();
-    let mut post_rollback_cold_clean = dst.engrams.len() == 1
+    let cold_counts = dst.exhaustive_index_presence_counts(&expected_ids).unwrap();
+    let cold_inbound_cleaned = !dst.engrams[&baseline.id]
+        .edges
+        .iter()
+        .any(|e| e.target_id == expected_ids[0]);
+    let cold_sup_cleaned = dst.engrams[&baseline_sup.id].superseded_by.is_none();
+    let post_rollback_cold_clean = cold_counts == (0, 0, 0, 0, 0)
+        && dst.engrams.len() == 2
         && dst.engrams.contains_key(&baseline.id)
-        && dst.contradictions.is_empty()
+        && dst.engrams.contains_key(&baseline_sup.id)
+        && !dst.contradictions.contains_key(&pair_cid)
+        && cold_inbound_cleaned
+        && cold_sup_cleaned
         && dst
             .migration_jobs
             .get("bench-10k-job")
             .is_some_and(|j| j.status == "rolled_back");
-    for sid in &sample_check_ids {
-        let (h, t, f) = dst.secondary_index_presence(sid).unwrap();
-        if h || t || f {
-            post_rollback_cold_clean = false;
-        }
-    }
+    let surviving_inbound_edges_cleaned = live_inbound_cleaned && cold_inbound_cleaned;
+    let surviving_superseded_by_cleaned = live_sup_cleaned && cold_sup_cleaned;
 
     // Exercise ALL 3 privacy ceilings (`local_only`, `abstract_only`, `federated_skill`)!
     let mut all_ceilings_ok = true;
@@ -2176,10 +2383,18 @@ pub fn bench_p1_5_migration_audit(quiet: bool) -> MigrationAuditReport {
             0.0
         },
         weak_edge_and_timestamp_preserved: weak_edge_and_ts_ok,
+        exact_f32_bit_parity,
+        all_seven_edge_types_verified,
+        edge_types_verified,
+        one_ulp_mutation_rejected,
         bound_resume_verified,
+        legacy_unbound_resume_rejected,
+        fresh_nonzero_offset_rejected,
+        cross_restart_resumed_remap_verified,
         privacy_widenings,
         all_privacy_ceilings_verified: all_ceilings_ok,
         silent_losses,
+        canary_records_planted,
         credentials_transferred: canary_serialized_scan_leaks,
         canary_serialized_scan_leaks,
         secrets_blocked_on_export: export.excluded_revoked_or_deleted,
@@ -2187,6 +2402,9 @@ pub fn bench_p1_5_migration_audit(quiet: bool) -> MigrationAuditReport {
         resumable_chunked_import_ok: resumable_ok,
         rollback_clean: rollback_index_clean && post_rollback_cold_clean,
         full_scale_10k_rollback_verified: rollback_index_clean,
+        exhaustive_rollback_ids_checked: expected_ids.len(),
+        surviving_inbound_edges_cleaned,
+        surviving_superseded_by_cleaned,
         post_rollback_cold_restart_clean: post_rollback_cold_clean,
         external_ecosystems_verified: verified_ecosystems.len(),
         external_ecosystems: verified_ecosystems,

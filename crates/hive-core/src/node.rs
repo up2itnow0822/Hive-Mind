@@ -635,6 +635,41 @@ impl HiveNode {
 
     /// Directly inspects all three secondary indexes (`HnswIndex`, `DiscriminativeTokenIndex`, SQLite FTS5)
     /// to verify whether an engram ID is present in any secondary index.
+    /// Exhaustively counts how many of the given `ids` appear in each store/index:
+    /// `(ram_engrams, sqlite_engrams, hnsw, token_index, sqlite_fts5)` — zero sampling (B09 closure).
+    pub fn exhaustive_index_presence_counts(
+        &self,
+        ids: &[String],
+    ) -> HiveResult<(usize, usize, usize, usize, usize)> {
+        let (sqlite_ids, fts_ids) = match &self.store {
+            Some(store) => store.load_all_engram_ids_and_fts_ids()?,
+            None => (HashSet::new(), HashSet::new()),
+        };
+        let mut ram_hits = 0usize;
+        let mut sqlite_hits = 0usize;
+        let mut hnsw_hits = 0usize;
+        let mut token_hits = 0usize;
+        let mut fts_hits = 0usize;
+        for id in ids {
+            if self.engrams.contains_key(id) {
+                ram_hits += 1;
+            }
+            if sqlite_ids.contains(id) {
+                sqlite_hits += 1;
+            }
+            if self.hnsw.contains_active(id) {
+                hnsw_hits += 1;
+            }
+            if self.token_index.contains_doc(id) {
+                token_hits += 1;
+            }
+            if fts_ids.contains(id) {
+                fts_hits += 1;
+            }
+        }
+        Ok((ram_hits, sqlite_hits, hnsw_hits, token_hits, fts_hits))
+    }
+
     pub fn secondary_index_presence(&self, id: &str) -> HiveResult<(bool, bool, bool)> {
         let in_hnsw = self.hnsw.contains_active(id);
         let in_token = self.token_index.contains_doc(id);
@@ -757,7 +792,7 @@ impl HiveNode {
         };
 
         prov.enforce_canonical_verification_status();
-        self.check_provenance_admission(&prov, &[])?;
+        self.check_provenance_and_peer_admission(&prov, source_peer, &[])?;
         Ok(prov)
     }
 
@@ -914,7 +949,13 @@ impl HiveNode {
     }
 
     /// Fast bulk ingest helper (skips O(N) pairwise auto-link) for scale benchmarking.
-    pub fn ingest_fast_bulk(&mut self, req: IngestRequest) -> String {
+    /// Enforces identical fail-closed provenance and peer-revocation admission as `ingest()` (B05 closure).
+    pub fn ingest_fast_bulk(&mut self, req: IngestRequest) -> HiveResult<String> {
+        let provenance = self.resolve_ingest_provenance(
+            &req.content,
+            req.source_peer.as_deref(),
+            req.provenance,
+        )?;
         let id = uuid::Uuid::new_v4().to_string();
         let vec = self.embedder.embed(&req.content);
         let abstract_form = if req.privacy_tier != PrivacyTier::LocalOnly {
@@ -923,15 +964,6 @@ impl HiveNode {
             req.abstract_form
         };
         let sig = self.signer.sign(&id);
-        let provenance = self
-            .resolve_ingest_provenance(&req.content, req.source_peer.as_deref(), req.provenance)
-            .unwrap_or_else(|_| MemoryProvenance {
-                source_id: "manual:unknown".into(),
-                source_type: SourceType::Unknown,
-                content_digest: sha256_hex_str(&req.content),
-                acquired_at: now_unix_secs(),
-                ..Default::default()
-            });
         let mut actor = EngramActor::new(
             id.clone(),
             self.node_id.clone(),
@@ -950,7 +982,7 @@ impl HiveNode {
         self.sync_secondary_indexes_for(&actor, true);
         self.engrams.insert(id.clone(), actor);
         self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
-        id
+        Ok(id)
     }
 
     /// Explicitly links two engrams (e.g., causal chain or manual relationship).
