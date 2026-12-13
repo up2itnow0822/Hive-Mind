@@ -607,6 +607,9 @@ impl HiveNode {
         }
         node.mutation_audit = store.load_mutation_audit(None, MAX_INMEM_MUTATION_AUDIT)?;
         node.store = Some(store);
+        // Crash-recovery convergence: ensure any previously recorded revoked source has its
+        // full transitive closure redacted & purged across SQLite, FTS5, HNSW, and token index.
+        node.reconcile_revoked_sources()?;
         Ok(node)
     }
 
@@ -679,7 +682,7 @@ impl HiveNode {
     ) -> HiveResult<MemoryProvenance> {
         let now = now_unix_secs();
         let digest = sha256_hex_str(content);
-        let prov = match input {
+        let mut prov = match input {
             Some(p) => {
                 let sid = p
                     .source_id
@@ -753,22 +756,8 @@ impl HiveNode {
             }
         };
 
-        if self.revoked_sources.contains_key(&prov.source_id) {
-            return Err(HiveError::Security(format!(
-                "source '{}' has been revoked and cannot be ingested",
-                prov.source_id
-            )));
-        }
-        for parent_id in &prov.derived_from_ids {
-            if let Some(parent) = self.engrams.get(parent_id) {
-                if parent.provenance.revoked {
-                    return Err(HiveError::Security(format!(
-                        "parent memory '{parent_id}' comes from revoked source '{}' and cannot be derived from",
-                        parent.provenance.source_id
-                    )));
-                }
-            }
-        }
+        prov.enforce_canonical_verification_status();
+        self.check_provenance_admission(&prov, &[])?;
         Ok(prov)
     }
 
@@ -832,36 +821,61 @@ impl HiveNode {
             }
         }
 
-        // Auto-link top semantic neighbors & detect non-destructive conflicts (bounded for bulk speed)
+        // Auto-link top semantic neighbors & detect non-destructive conflicts:
+        // linear scan for small graphs (<= 2,500), O(log N) HNSW top-24 candidates at scale (> 2,500).
         let mut new_conflicts: Vec<(String, crate::contradiction::ConflictAssessment)> = Vec::new();
-        if self.engrams.len() <= 2_500 {
-            let mut sims: Vec<(f32, String, bool, Option<crate::contradiction::ConflictAssessment>)> = self
-                .engrams
+        let candidate_ids: Vec<String> = if self.engrams.len() <= 2_500 {
+            self.engrams
                 .values()
                 .filter(|e| e.is_active && !e.quarantined && e.deleted_at.is_none() && !e.provenance.revoked)
-                .map(|e| {
-                    let s = cosine_f32(&actor.embedding, &e.embedding);
-                    let assess = if s >= 0.25 {
-                        let a = classify_conflict_pair(
-                            &e.content,
-                            &actor.content,
-                            Some(e.created_at),
-                            Some(actor.created_at),
-                        );
-                        if a.is_actionable_conflict() {
-                            Some(a)
+                .map(|e| e.id.clone())
+                .collect()
+        } else {
+            let engrams_ref = &self.engrams;
+            self.hnsw
+                .search(&actor.quantized, 24, |cid| {
+                    engrams_ref
+                        .get(cid)
+                        .map(|e| {
+                            e.is_active
+                                && !e.quarantined
+                                && e.deleted_at.is_none()
+                                && !e.provenance.revoked
+                        })
+                        .unwrap_or(false)
+                })
+                .into_iter()
+                .map(|(_, cid)| cid)
+                .collect()
+        };
+        if !candidate_ids.is_empty() {
+            let mut sims: Vec<(f32, String, bool, Option<crate::contradiction::ConflictAssessment>)> =
+                candidate_ids
+                    .iter()
+                    .filter_map(|cid| self.engrams.get(cid))
+                    .map(|e| {
+                        let s = cosine_f32(&actor.embedding, &e.embedding);
+                        let assess = if s >= 0.25 {
+                            let a = classify_conflict_pair(
+                                &e.content,
+                                &actor.content,
+                                Some(e.created_at),
+                                Some(actor.created_at),
+                            );
+                            if a.is_actionable_conflict() {
+                                Some(a)
+                            } else {
+                                None
+                            }
                         } else {
                             None
-                        }
-                    } else {
-                        None
-                    };
-                    let contra = assess.is_some()
-                        || (s >= 0.42 && looks_contradictory(&actor.content, &e.content));
-                    (s, e.id.clone(), contra, assess)
-                })
-                .filter(|(s, _, contra, _)| *s >= 0.35 || *contra)
-                .collect();
+                        };
+                        let contra = assess.is_some()
+                            || (s >= 0.42 && looks_contradictory(&actor.content, &e.content));
+                        (s, e.id.clone(), contra, assess)
+                    })
+                    .filter(|(s, _, contra, _)| *s >= 0.35 || *contra)
+                    .collect();
             sims.sort_by(|a, b| b.0.total_cmp(&a.0));
             for (s, peer_engram_id, contra, assess) in sims.into_iter().take(4) {
                 let etype = if contra {
@@ -893,7 +907,7 @@ impl HiveNode {
         self.sync_secondary_indexes_for(&actor, true);
         self.engrams.insert(actor.id.clone(), actor.clone());
         for (peer_id, assess) in new_conflicts {
-            let _ = self.register_detected_conflict(&peer_id, &actor.id, &assess);
+            self.register_detected_conflict(&peer_id, &actor.id, &assess)?;
         }
         self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
         Ok(actor)

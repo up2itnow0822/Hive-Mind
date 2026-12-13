@@ -40,6 +40,7 @@ import sys
 EXPECTED_BLIND_KEY = "corpus/blind_v1.1.1.json"
 EXPECTED_HOLDOUT_KEY = "corpus/holdout_v1.1.2.json"
 EXPECTED_CONFLICTS_KEY = "corpus/conflicts_v1.2.0.json"
+MAX_U64 = (1 << 64) - 1
 PRESCRIBED_SCALE_LADDER = (1_000, 10_000, 50_000, 100_000)
 MANDATORY_ARMS = (
     "flat_text_only",
@@ -1138,7 +1139,7 @@ def validate_evidence(
     )
     if require_commercial:
         validate_commercial_sections(
-            data, min_e2e_n, manifest, corpus_specs, errors, expected_thresholds
+            data, min_e2e_n, manifest, corpus_specs, errors, expected_thresholds, ver_parts
         )
 
     # 8. Exact canonical threshold set + EXACT (passed, observed, threshold) triple reconciliation!
@@ -1206,7 +1207,10 @@ def validate_commercial_sections(
     corpus_specs: dict,
     errors: list,
     expected_thresholds: dict,
+    ver_parts: tuple = (1, 2, 1),
 ):
+    strict_v121 = ver_parts >= (1, 2, 1)
+
     # P1.1: Live 100k Server-Side Memory Inspection
     insp = data.get("inspection_100k")
     if not isinstance(insp, dict):
@@ -1223,10 +1227,11 @@ def validate_commercial_sections(
         leaks = insp.get("secondary_index_leaks_after_delete")
         rest = insp.get("restore_verified")
         terms = insp.get("detail_score_breakdown_terms")
+        min_mq = 100 if strict_v121 else 20
         if not is_bounded_int(pn, min_e2e_n, MAX_POPULATION_N):
             errors.append(f"inspection_100k.persisted_engrams must be >= {min_e2e_n}, got {safe_repr(pn)}")
-        if not is_bounded_int(mq, 20, MAX_MEASURED_QUERIES):
-            errors.append(f"inspection_100k.measured_queries must be >= 20, got {safe_repr(mq)}")
+        if not is_bounded_int(mq, min_mq, MAX_MEASURED_QUERIES):
+            errors.append(f"inspection_100k.measured_queries must be >= {min_mq}, got {safe_repr(mq)}")
         if p50 is None or p95 is None or pmax is None or not (0.0 < p50 <= p95 <= pmax):
             errors.append(f"inspection_100k latency quantiles invalid/out-of-order: p50={p50} p95={p95} max={pmax}")
         elif p95 >= 500.0:
@@ -1240,18 +1245,48 @@ def validate_commercial_sections(
             errors.append(f"inspection_100k.restore_verified must be true, got {safe_repr(rest)}")
         if not is_exact_int(terms) or terms != 12:
             errors.append(f"inspection_100k.detail_score_breakdown_terms must be 12, got {safe_repr(terms)}")
-        if is_exact_int(pn) and p95 is not None:
-            expected_thresholds["p1_1_inspection_100k_p95_under_500ms"] = (
-                pn >= min_e2e_n and p95 < 500.0,
-                f"N={pn}, p95={p95:.2f}ms",
-                f"N >= {min_e2e_n} & p95 < 500.0ms",
-            )
-        if is_exact_int(fts_b) and is_exact_int(leaks) and isinstance(rest, bool) and is_exact_int(terms):
-            expected_thresholds["p1_1_inspection_zero_secondary_index_leaks"] = (
-                fts_b >= 1 and leaks == 0 and rest is True and terms == 12,
-                f"leaks={leaks}, restore={'true' if rest else 'false'}, terms={terms}",
-                "leaks=0, restore=true, terms=12",
-            )
+
+        if strict_v121:
+            fpc = insp.get("filtered_pages_checked")
+            fpp = insp.get("filtered_page_assertions_passed")
+            fml = insp.get("full_mutation_lifecycle_verified")
+            rcv = insp.get("restart_consistency_verified")
+            dsc = insp.get("detail_score_context")
+            if not is_bounded_int(fpc, 100, MAX_MEASURED_QUERIES) or not is_bounded_int(fpp, 100, MAX_MEASURED_QUERIES):
+                errors.append(f"inspection_100k filtered page counts must be >= 100, got checked={safe_repr(fpc)} passed={safe_repr(fpp)}")
+            elif fpp != fpc or (is_exact_int(mq) and fpc != mq):
+                errors.append(f"inspection_100k filtered_page_assertions_passed ({fpp}) must equal filtered_pages_checked ({fpc}) == measured_queries ({mq})")
+            if fml is not True:
+                errors.append(f"inspection_100k.full_mutation_lifecycle_verified must be true, got {safe_repr(fml)}")
+            if rcv is not True:
+                errors.append(f"inspection_100k.restart_consistency_verified must be true, got {safe_repr(rcv)}")
+            if dsc != "hypothetical_self_match":
+                errors.append(f"inspection_100k.detail_score_context must be 'hypothetical_self_match', got {safe_repr(dsc)}")
+            if is_exact_int(pn) and is_exact_int(mq) and is_exact_int(fpc) and is_exact_int(fpp) and p95 is not None:
+                expected_thresholds["p1_1_inspection_100k_p95_under_500ms"] = (
+                    pn >= min_e2e_n and mq >= 100 and fpc >= 100 and fpp == fpc and p95 < 500.0,
+                    f"N={pn}, q={mq}, pages={fpp}/{fpc}, p95={p95:.2f}ms",
+                    f"N >= {min_e2e_n} & q >= 100 & pages=100% & p95 < 500.0ms",
+                )
+            if is_exact_int(fts_b) and is_exact_int(leaks) and isinstance(rest, bool) and isinstance(fml, bool) and isinstance(rcv, bool) and is_exact_int(terms):
+                expected_thresholds["p1_1_inspection_zero_secondary_index_leaks"] = (
+                    fts_b >= 1 and leaks == 0 and rest is True and fml is True and rcv is True and terms == 12 and dsc == "hypothetical_self_match",
+                    f"leaks={leaks}, restore={'true' if rest else 'false'}, lifecycle={'true' if fml else 'false'}, restart={'true' if rcv else 'false'}, terms={terms}",
+                    "leaks=0, restore=true, lifecycle=true, restart=true, terms=12",
+                )
+        else:
+            if is_exact_int(pn) and p95 is not None:
+                expected_thresholds["p1_1_inspection_100k_p95_under_500ms"] = (
+                    pn >= min_e2e_n and p95 < 500.0,
+                    f"N={pn}, p95={p95:.2f}ms",
+                    f"N >= {min_e2e_n} & p95 < 500.0ms",
+                )
+            if is_exact_int(fts_b) and is_exact_int(leaks) and isinstance(rest, bool) and is_exact_int(terms):
+                expected_thresholds["p1_1_inspection_zero_secondary_index_leaks"] = (
+                    fts_b >= 1 and leaks == 0 and rest is True and terms == 12,
+                    f"leaks={leaks}, restore={'true' if rest else 'false'}, terms={terms}",
+                    "leaks=0, restore=true, terms=12",
+                )
 
     # P1.2: Contradiction Detection & Persistence Audit
     ca = data.get("contradiction_audit")
@@ -1264,7 +1299,17 @@ def validate_commercial_sections(
         tp, fp, fn_, tn = ca.get("true_positives"), ca.get("false_positives"), ca.get("false_negatives"), ca.get("true_negatives")
         prec = to_finite_float(ca.get("precision"))
         rec = to_finite_float(ca.get("recall"))
+        f1 = to_finite_float(ca.get("f1"))
+        t_cases = ca.get("temporal_cases")
+        t_corr = ca.get("temporal_correct")
         t_acc = to_finite_float(ca.get("temporal_distinction_accuracy"))
+        u_cases = ca.get("uncertain_cases")
+        u_corr = ca.get("uncertain_correct")
+        u_acc = to_finite_float(ca.get("uncertainty_distinction_accuracy"))
+        nc_cases = ca.get("no_conflict_cases")
+        nc_corr = ca.get("no_conflict_correct")
+        nc_spec = to_finite_float(ca.get("no_conflict_specificity"))
+
         if cmv is not True:
             errors.append("contradiction_audit.corpus_manifest_verified must be true")
         if not isinstance(csha, str) or len(csha) != 64:
@@ -1276,15 +1321,80 @@ def validate_commercial_sections(
             errors.append(f"contradiction_audit.total_cases must be >= 100, got {safe_repr(tc)}")
         elif cspec and tc != cspec["total_cases"]:
             errors.append(f"contradiction_audit.total_cases ({tc}) != disk corpus ({cspec['total_cases']})")
+
+        # Reconcile temporal, uncertain, and no_conflict numerators/denominators unconditionally (closes Evaluator Mutation #6!)
+        for lbl, n_cases, n_corr, rate, corpus_k in (
+            ("temporal_distinction_accuracy", t_cases, t_corr, t_acc, "temporal_supersession"),
+            ("uncertainty_distinction_accuracy", u_cases, u_corr, u_acc, "uncertain_hypothesis"),
+            ("no_conflict_specificity", nc_cases, nc_corr, nc_spec, "no_conflict"),
+        ):
+            if not is_bounded_int(n_cases, 1, MAX_SCENARIO_COUNT) or not is_bounded_int(n_corr, 0, MAX_SCENARIO_COUNT):
+                errors.append(f"contradiction_audit counts missing/invalid for {lbl}: {safe_repr(n_corr)}/{safe_repr(n_cases)}")
+            else:
+                if n_corr > n_cases:
+                    errors.append(f"contradiction_audit {lbl}: correct ({n_corr}) > cases ({n_cases})")
+                if cspec and corpus_k in cspec.get("kind_counts", {}) and n_cases != cspec["kind_counts"][corpus_k]:
+                    errors.append(f"contradiction_audit {corpus_k} case count ({n_cases}) != disk corpus ({cspec['kind_counts'][corpus_k]})")
+                exp_rate = n_corr / n_cases
+                if rate is None or abs(rate - exp_rate) > 1e-6:
+                    errors.append(f"contradiction_audit.{lbl} ({rate}) disagrees with {n_corr}/{n_cases} ({exp_rate})")
+
+        # Full 4x4 confusion matrix reconciliation for v1.2.1+
+        if strict_v121:
+            mat = ca.get("four_class_confusion_matrix")
+            classes = ("direct_contradiction", "temporal_supersession", "uncertain_hypothesis", "no_conflict")
+            if not isinstance(mat, dict) or set(mat.keys()) != set(classes):
+                errors.append("contradiction_audit.four_class_confusion_matrix missing or incomplete")
+            else:
+                mat_ok = True
+                m_sum = 0
+                for exp_c in classes:
+                    row = mat.get(exp_c)
+                    if not isinstance(row, dict) or set(row.keys()) != set(classes):
+                        errors.append(f"four_class_confusion_matrix[{exp_c}] invalid")
+                        mat_ok = False
+                        continue
+                    row_sum = 0
+                    for pred_c in classes:
+                        v = row.get(pred_c)
+                        if not is_bounded_int(v, 0, MAX_SCENARIO_COUNT):
+                            errors.append(f"four_class_confusion_matrix[{exp_c}][{pred_c}] must be non-negative int")
+                            mat_ok = False
+                        else:
+                            row_sum += v
+                    m_sum += row_sum
+                    if cspec and exp_c in cspec.get("kind_counts", {}) and row_sum != cspec["kind_counts"][exp_c]:
+                        errors.append(f"four_class_confusion_matrix row '{exp_c}' sum ({row_sum}) != disk corpus ({cspec['kind_counts'][exp_c]})")
+                if mat_ok:
+                    if is_exact_int(tc) and m_sum != tc:
+                        errors.append(f"four_class_confusion_matrix total ({m_sum}) != total_cases ({tc})")
+                    pos_set = ("direct_contradiction", "temporal_supersession")
+                    neg_set = ("uncertain_hypothesis", "no_conflict")
+                    m_tp = sum(mat[e][p] for e in pos_set for p in pos_set)
+                    m_fn = sum(mat[e][p] for e in pos_set for p in neg_set)
+                    m_fp = sum(mat[e][p] for e in neg_set for p in pos_set)
+                    m_tn = sum(mat[e][p] for e in neg_set for p in neg_set)
+                    if (tp, fp, fn_, tn) != (m_tp, m_fp, m_fn, m_tn):
+                        errors.append(f"binary confusion matrix ({tp},{fp},{fn_},{tn}) disagrees with 4x4 collapse ({m_tp},{m_fp},{m_fn},{m_tn})")
+                    if t_corr != mat["temporal_supersession"]["temporal_supersession"]:
+                        errors.append("temporal_correct disagrees with 4x4 diagonal")
+                    if u_corr != mat["uncertain_hypothesis"]["uncertain_hypothesis"]:
+                        errors.append("uncertain_correct disagrees with 4x4 diagonal")
+                    if nc_corr != mat["no_conflict"]["no_conflict"]:
+                        errors.append("no_conflict_correct disagrees with 4x4 diagonal")
+
         if all(is_bounded_int(x, 0, MAX_SCENARIO_COUNT) for x in (tp, fp, fn_, tn)):
             if is_exact_int(tc) and tp + fp + fn_ + tn != tc:
                 errors.append(f"contradiction_audit confusion matrix sum != total_cases ({tc})")
             exp_p = tp / (tp + fp) if (tp + fp) > 0 else 0.0
             exp_r = tp / (tp + fn_) if (tp + fn_) > 0 else 0.0
+            exp_f1 = (2.0 * exp_p * exp_r / (exp_p + exp_r)) if (exp_p + exp_r) > 0.0 else 0.0
             if prec is None or abs(prec - exp_p) > 1e-6:
                 errors.append(f"contradiction_audit.precision ({prec}) disagrees with tp/(tp+fp) ({exp_p})")
             if rec is None or abs(rec - exp_r) > 1e-6:
                 errors.append(f"contradiction_audit.recall ({rec}) disagrees with tp/(tp+fn) ({exp_r})")
+            if f1 is None or abs(f1 - exp_f1) > 1e-6:
+                errors.append(f"contradiction_audit.f1 ({f1}) disagrees with harmonic mean ({exp_f1})")
         else:
             errors.append("contradiction_audit confusion matrix counts must be bounded non-negative integers")
         if prec is None or prec < 0.90:
@@ -1300,6 +1410,7 @@ def validate_commercial_sections(
         for k, v in (("evidence_preserved", ep), ("reversal_verified", rv), ("restart_persisted", rp), ("backup_restore_persisted", bp)):
             if v is not True:
                 errors.append(f"contradiction_audit.{k} must be true, got {safe_repr(v)}")
+
         if prec is not None and isinstance(cmv, bool) and is_exact_int(tc):
             expected_thresholds["p1_2_contradiction_precision_ge_90pct"] = (
                 cmv is True and tc >= 100 and prec >= 0.90,
@@ -1312,12 +1423,32 @@ def validate_commercial_sections(
                 f"recall={rec * 100.0:.1f}%, temporal={t_acc * 100.0:.1f}%",
                 "recall >= 85.0% & temporal >= 85.0%",
             )
-        if all(isinstance(v, bool) for v in (ep, rv, rp, bp)):
-            expected_thresholds["p1_2_contradiction_persistence_and_evidence"] = (
-                ep is True and rv is True and rp is True and bp is True,
-                f"preserved={'true' if ep else 'false'}, rev={'true' if rv else 'false'}, restart={'true' if rp else 'false'}, bk={'true' if bp else 'false'}",
-                "all true",
-            )
+        if strict_v121:
+            feq = ca.get("full_evidence_equality_verified")
+            a5 = ca.get("all_five_actions_verified")
+            ori = ca.get("overlapping_reversal_isolated")
+            tcr = ca.get("true_cold_restart_verified")
+            for k, v in (
+                ("full_evidence_equality_verified", feq),
+                ("all_five_actions_verified", a5),
+                ("overlapping_reversal_isolated", ori),
+                ("true_cold_restart_verified", tcr),
+            ):
+                if v is not True:
+                    errors.append(f"contradiction_audit.{k} must be true, got {safe_repr(v)}")
+            if all(isinstance(v, bool) for v in (ep, feq, a5, ori, rv, rp, tcr, bp)):
+                expected_thresholds["p1_2_contradiction_persistence_and_evidence"] = (
+                    all((ep, feq, a5, ori, rv, rp, tcr, bp)),
+                    f"preserved={'true' if ep else 'false'}, full_eq={'true' if feq else 'false'}, 5act={'true' if a5 else 'false'}, overlap={'true' if ori else 'false'}, cold={'true' if (tcr and rp) else 'false'}, bk={'true' if bp else 'false'}",
+                    "all true",
+                )
+        else:
+            if all(isinstance(v, bool) for v in (ep, rv, rp, bp)):
+                expected_thresholds["p1_2_contradiction_persistence_and_evidence"] = (
+                    ep is True and rv is True and rp is True and bp is True,
+                    f"preserved={'true' if ep else 'false'}, rev={'true' if rv else 'false'}, restart={'true' if rp else 'false'}, bk={'true' if bp else 'false'}",
+                    "all true",
+                )
 
     # P1.3: Provenance Citations & Transitive Revocation
     pa = data.get("provenance_audit")
@@ -1328,6 +1459,10 @@ def validate_commercial_sections(
         scm = pa.get("supporting_citation_matches")
         csa = to_finite_float(pa.get("citation_support_accuracy"))
         tde = pa.get("truth_disclaimer_enforced")
+        erc = pa.get("external_recalls_checked")
+        rsc = pa.get("revoked_sources_count")
+        rpc = pa.get("revoked_primary_count")
+        rdc = pa.get("revoked_derived_count")
         usd = pa.get("unauthorized_source_disclosures")
         rpl = pa.get("revoked_primary_leaks")
         rdl = pa.get("revoked_derived_leaks")
@@ -1341,25 +1476,75 @@ def validate_commercial_sections(
             errors.append(f"provenance_audit.citation_support_accuracy must be >= 0.95, got {csa}")
         if tde is not True:
             errors.append("provenance_audit.truth_disclaimer_enforced must be true")
+        # Enforce non-vacuous exercised populations (closes Evaluator Mutations #7 & #8!)
+        if not is_bounded_int(erc, 16, MAX_SCENARIO_COUNT):
+            errors.append(f"provenance_audit.external_recalls_checked must be >= 16, got {safe_repr(erc)}")
+        if not is_bounded_int(rsc, 3, MAX_SCENARIO_COUNT):
+            errors.append(f"provenance_audit.revoked_sources_count must be >= 3, got {safe_repr(rsc)}")
+        if not is_bounded_int(rpc, 3, MAX_SCENARIO_COUNT):
+            errors.append(f"provenance_audit.revoked_primary_count must be >= 3, got {safe_repr(rpc)}")
+        min_derived = 9 if strict_v121 else 6
+        if not is_bounded_int(rdc, min_derived, MAX_SCENARIO_COUNT):
+            errors.append(f"provenance_audit.revoked_derived_count must be >= {min_derived}, got {safe_repr(rdc)}")
         for k, v in (("unauthorized_source_disclosures", usd), ("revoked_primary_leaks", rpl), ("revoked_derived_leaks", rdl), ("export_revoked_leaks", erl)):
             if not is_exact_int(v) or v != 0:
                 errors.append(f"provenance_audit.{k} must be 0, got {safe_repr(v)}")
         if rib is not True:
             errors.append("provenance_audit.reingest_blocked must be true")
-        if csa is not None and isinstance(tde, bool):
-            expected_thresholds["p1_3_citation_support_ge_95pct"] = (
-                csa >= 0.95 and tde is True,
-                f"{csa * 100.0:.1f}% (disclaimer={'true' if tde else 'false'})",
-                ">= 95.0% & truth_disclaimer=true",
-            )
-        if all(is_exact_int(v) for v in (usd, rpl, rdl, erl)) and isinstance(rib, bool):
-            expected_thresholds["p1_3_zero_unauthorized_source_and_revocation_leaks"] = (
-                usd == 0 and rpl == 0 and rdl == 0 and erl == 0 and rib is True,
-                f"ext={usd}, rev_p={rpl}, rev_d={rdl}, exp={erl}, reingest_blocked={'true' if rib else 'false'}",
-                "0/0/0/0 & reingest_blocked=true",
-            )
 
-    # P1.4: Matched-Task ROI & Cost Savings
+        if strict_v121:
+            cie = pa.get("canonical_verification_enforced_on_import")
+            mgd = pa.get("multigen_depth")
+            dil = pa.get("direct_inspect_revoked_leaks")
+            rimpb = pa.get("revoked_import_blocked")
+            tcrr = pa.get("true_cold_restart_revocation_verified")
+            brr = pa.get("backup_restore_revocation_verified")
+            if cie is not True:
+                errors.append(f"provenance_audit.canonical_verification_enforced_on_import must be true, got {safe_repr(cie)}")
+            if not is_bounded_int(mgd, 3, 64):
+                errors.append(f"provenance_audit.multigen_depth must be >= 3, got {safe_repr(mgd)}")
+            if not is_exact_int(dil) or dil != 0:
+                errors.append(f"provenance_audit.direct_inspect_revoked_leaks must be 0, got {safe_repr(dil)}")
+            for k, v in (
+                ("revoked_import_blocked", rimpb),
+                ("true_cold_restart_revocation_verified", tcrr),
+                ("backup_restore_revocation_verified", brr),
+            ):
+                if v is not True:
+                    errors.append(f"provenance_audit.{k} must be true, got {safe_repr(v)}")
+            if csa is not None and isinstance(tde, bool) and isinstance(cie, bool):
+                expected_thresholds["p1_3_citation_support_ge_95pct"] = (
+                    csa >= 0.95 and tde is True and cie is True,
+                    f"{csa * 100.0:.1f}% (disclaimer={'true' if tde else 'false'}, canonical_import={'true' if cie else 'false'})",
+                    ">= 95.0% & truth_disclaimer=true & canonical_import=true",
+                )
+            if all(is_exact_int(v) for v in (erc, rsc, rpc, rdc, mgd, usd, rpl, rdl, dil, erl)) and all(
+                isinstance(v, bool) for v in (rib, rimpb, tcrr, brr)
+            ):
+                expected_thresholds["p1_3_zero_unauthorized_source_and_revocation_leaks"] = (
+                    erc >= 16 and rsc >= 3 and rpc >= 3 and rdc >= 9 and mgd >= 3
+                    and usd == 0 and rpl == 0 and rdl == 0 and dil == 0 and erl == 0
+                    and rib is True and rimpb is True and tcrr is True and brr is True,
+                    f"ext={usd}, rev_p={rpl}, rev_d={rdl}, insp={dil}, exp={erl}, reingest={'true' if rib else 'false'}, imp_blk={'true' if rimpb else 'false'}, cold={'true' if tcrr else 'false'}, bk={'true' if brr else 'false'}",
+                    "0/0/0/0/0 & reingest/imp_blk/cold/bk=true",
+                )
+        else:
+            if csa is not None and isinstance(tde, bool):
+                expected_thresholds["p1_3_citation_support_ge_95pct"] = (
+                    csa >= 0.95 and tde is True,
+                    f"{csa * 100.0:.1f}% (disclaimer={'true' if tde else 'false'})",
+                    ">= 95.0% & truth_disclaimer=true",
+                )
+            if all(is_exact_int(v) for v in (usd, rpl, rdl, erl)) and isinstance(rib, bool):
+                expected_thresholds["p1_3_zero_unauthorized_source_and_revocation_leaks"] = (
+                    usd == 0 and rpl == 0 and rdl == 0 and erl == 0 and rib is True,
+                    f"ext={usd}, rev_p={rpl}, rev_d={rdl}, exp={erl}, reingest_blocked={'true' if rib else 'false'}",
+                    "0/0/0/0 & reingest_blocked=true",
+                )
+
+    # P1.4: Matched-Task ROI & Cost Savings — FULL INDEPENDENT 3-ARM RECONSTRUCTION!
+    # Closes Evaluator Mutations #1 (empty workflows), #2 (empty pricing), #3 (empty flat_rag),
+    # #4 (fabricated net_savings=$9,999), and #5 (telemetry_records_count=0)!
     roi = data.get("roi_benchmark")
     if not isinstance(roi, dict):
         errors.append("Mandatory commercial section 'roi_benchmark' missing")
@@ -1377,35 +1562,233 @@ def validate_commercial_sections(
         if not isinstance(summ, dict):
             errors.append("roi_benchmark.summary missing")
         else:
-            op_usd = to_finite_float((summ.get("overall_hive_mind") or {}).get("hive_operating_cost_usd"))
+            # 1. Verify dated pricing assumptions object (Mutation #2)
+            pricing = summ.get("pricing")
+            pricing_rates = None
+            if not isinstance(pricing, dict) or not pricing:
+                errors.append("roi_benchmark.summary.pricing missing or empty")
+            else:
+                if not is_nonempty_str(pricing.get("effective_date")):
+                    errors.append("roi_benchmark.summary.pricing.effective_date missing or empty")
+                if not is_nonempty_str(pricing.get("model_name")):
+                    errors.append("roi_benchmark.summary.pricing.model_name missing or empty")
+                rates_ok = True
+                parsed_rates = {}
+                for pk in (
+                    "input_usd_per_1m_tokens",
+                    "cached_input_usd_per_1m_tokens",
+                    "output_usd_per_1m_tokens",
+                    "embedding_usd_per_1m_tokens",
+                    "hive_infra_usd_per_1k_ops",
+                ):
+                    pv = to_finite_float(pricing.get(pk))
+                    if pv is None or pv <= 0.0:
+                        errors.append(f"roi_benchmark.summary.pricing.{pk} must be > 0, got {safe_repr(pricing.get(pk))}")
+                        rates_ok = False
+                    else:
+                        parsed_rates[pk] = pv
+                if rates_ok:
+                    pricing_rates = parsed_rates
+
+            # 2. Verify total_telemetry_records == matched_tasks_per_arm * 3 >= 90 (Mutation #5)
+            trc = summ.get("total_telemetry_records")
+            if not is_bounded_int(trc, 90, MAX_SCENARIO_COUNT * 10):
+                errors.append(f"roi_benchmark.summary.total_telemetry_records must be >= 90, got {safe_repr(trc)}")
+            elif is_exact_int(mtpa) and trc != mtpa * 3:
+                errors.append(f"roi_benchmark.summary.total_telemetry_records ({trc}) != matched_tasks_per_arm*3 ({mtpa * 3})")
+
+            def check_arm_agg(arm_obj, label: str, min_tasks: int):
+                if not isinstance(arm_obj, dict) or not arm_obj:
+                    errors.append(f"{label} missing or empty")
+                    return None
+                te = arm_obj.get("tasks_evaluated")
+                ts = arm_obj.get("tasks_succeeded")
+                if not is_bounded_int(te, min_tasks, MAX_SCENARIO_COUNT):
+                    errors.append(f"{label}.tasks_evaluated must be >= {min_tasks}, got {safe_repr(te)}")
+                    return None
+                if not is_bounded_int(ts, 0, te):
+                    errors.append(f"{label}.tasks_succeeded must be in [0, {te}], got {safe_repr(ts)}")
+                    return None
+                llm_c = to_finite_float(arm_obj.get("llm_cost_usd"))
+                op_c = to_finite_float(arm_obj.get("hive_operating_cost_usd"))
+                tot_c = to_finite_float(arm_obj.get("total_cost_usd"))
+                sr = to_finite_float(arm_obj.get("success_rate"))
+                tin = arm_obj.get("total_input_tokens")
+                tcin = arm_obj.get("total_cached_input_tokens", 0)
+                tout = arm_obj.get("total_output_tokens")
+                temb = arm_obj.get("total_embedding_tokens", 0)
+                if (
+                    None in (llm_c, op_c, tot_c, sr)
+                    or not is_bounded_int(tin, 1, MAX_U64)
+                    or not is_bounded_int(tcin, 0, MAX_U64)
+                    or not is_bounded_int(tout, 1, MAX_U64)
+                    or not is_bounded_int(temb, 0, MAX_U64)
+                ):
+                    errors.append(f"{label} has missing/invalid numeric fields")
+                    return None
+                if llm_c < 0.0 or op_c < 0.0 or tot_c <= 0.0 or not (0.0 <= sr <= 1.0):
+                    errors.append(f"{label} has out-of-range cost or success_rate")
+                    return None
+                if abs(sr - (ts / te)) > 1e-6:
+                    errors.append(f"{label}.success_rate ({sr}) != tasks_succeeded/tasks_evaluated ({ts}/{te})")
+                if abs((llm_c + op_c) - tot_c) > 1e-4:
+                    errors.append(f"{label}.total_cost_usd ({tot_c}) != llm_cost_usd ({llm_c}) + hive_operating_cost_usd ({op_c})")
+                if pricing_rates is not None:
+                    exp_llm = (
+                        tin * pricing_rates["input_usd_per_1m_tokens"]
+                        + tcin * pricing_rates["cached_input_usd_per_1m_tokens"]
+                        + tout * pricing_rates["output_usd_per_1m_tokens"]
+                        + temb * pricing_rates["embedding_usd_per_1m_tokens"]
+                    ) / 1_000_000.0
+                    if abs(llm_c - exp_llm) > 1e-4:
+                        errors.append(f"{label}.llm_cost_usd ({llm_c}) disagrees with token×pricing recomputation ({exp_llm})")
+                return {
+                    "tasks": te,
+                    "succ": ts,
+                    "in_tok": tin,
+                    "cached_tok": tcin,
+                    "out_tok": tout,
+                    "emb_tok": temb,
+                    "llm": llm_c,
+                    "op": op_c,
+                    "tot": tot_c,
+                    "sr": sr,
+                }
+
+            # 3. Verify all 3 overall arms present & valid (Mutation #3: empty overall_flat_rag!)
+            ov_nm = check_arm_agg(summ.get("overall_no_memory"), "roi.overall_no_memory", 30)
+            ov_fr = check_arm_agg(summ.get("overall_flat_rag"), "roi.overall_flat_rag", 30)
+            ov_hm = check_arm_agg(summ.get("overall_hive_mind"), "roi.overall_hive_mind", 30)
+
+            # 4. Verify non-empty workflows array & reconstruct overall sums from workflows (Mutation #1!)
+            wfs = summ.get("workflows")
+            if not isinstance(wfs, list) or len(wfs) < 3:
+                errors.append(f"roi_benchmark.summary.workflows must be a list of >= 3 workflows, got {safe_repr(type(wfs).__name__)} len={len(wfs) if isinstance(wfs, list) else 0}")
+            else:
+                if is_exact_int(wfc) and len(wfs) != wfc:
+                    errors.append(f"roi_benchmark.summary.workflows len ({len(wfs)}) != workflow_count ({wfc})")
+                agg_sums = {
+                    k: {"tasks": 0, "succ": 0, "in_tok": 0, "cached_tok": 0, "out_tok": 0, "emb_tok": 0, "llm": 0.0, "op": 0.0, "tot": 0.0}
+                    for k in ("no_memory", "flat_rag", "hive_mind")
+                }
+                wfs_valid = True
+                for wi, wf in enumerate(wfs):
+                    if not isinstance(wf, dict) or not is_nonempty_str(wf.get("workflow")):
+                        errors.append(f"roi.workflows[{wi}] missing workflow name")
+                        wfs_valid = False
+                        continue
+                    wnm = check_arm_agg(wf.get("no_memory"), f"roi.workflows[{wi}].no_memory", 1)
+                    wfr = check_arm_agg(wf.get("flat_rag"), f"roi.workflows[{wi}].flat_rag", 1)
+                    whm = check_arm_agg(wf.get("hive_mind"), f"roi.workflows[{wi}].hive_mind", 1)
+                    if None in (wnm, wfr, whm):
+                        wfs_valid = False
+                        continue
+                    if not (wnm["tasks"] == wfr["tasks"] == whm["tasks"]):
+                        errors.append(f"roi.workflows[{wi}] unmatched task counts across 3 arms")
+                    wf_gross = to_finite_float(wf.get("gross_savings_vs_no_memory_usd"))
+                    wf_net = to_finite_float(wf.get("net_savings_vs_no_memory_usd"))
+                    wf_red = to_finite_float(wf.get("net_cost_reduction_vs_no_memory_pct"))
+                    wf_red_fr = to_finite_float(wf.get("net_cost_reduction_vs_flat_rag_pct"))
+                    wf_qd = to_finite_float(wf.get("quality_delta_vs_no_memory_pp"))
+                    exp_wf_gross = wnm["tot"] - whm["llm"]
+                    exp_wf_net = wnm["tot"] - whm["tot"]
+                    exp_wf_red = (exp_wf_net / wnm["tot"]) * 100.0 if wnm["tot"] > 0 else 0.0
+                    exp_wf_red_fr = ((wfr["tot"] - whm["tot"]) / wfr["tot"]) * 100.0 if wfr["tot"] > 0 else 0.0
+                    exp_wf_qd = (whm["sr"] - wnm["sr"]) * 100.0
+                    if wf_gross is None or abs(wf_gross - exp_wf_gross) > 1e-4:
+                        errors.append(f"roi.workflows[{wi}].gross_savings_vs_no_memory_usd ({wf_gross}) != {exp_wf_gross}")
+                    if wf_net is None or abs(wf_net - exp_wf_net) > 1e-4:
+                        errors.append(f"roi.workflows[{wi}].net_savings_vs_no_memory_usd ({wf_net}) != {exp_wf_net}")
+                    if wf_red is None or abs(wf_red - exp_wf_red) > 1e-3:
+                        errors.append(f"roi.workflows[{wi}].net_cost_reduction_vs_no_memory_pct ({wf_red}) != {exp_wf_red}")
+                    if wf_red_fr is None or abs(wf_red_fr - exp_wf_red_fr) > 1e-3:
+                        errors.append(f"roi.workflows[{wi}].net_cost_reduction_vs_flat_rag_pct ({wf_red_fr}) != {exp_wf_red_fr}")
+                    if wf_qd is None or abs(wf_qd - exp_wf_qd) > 1e-3:
+                        errors.append(f"roi.workflows[{wi}].quality_delta_vs_no_memory_pp ({wf_qd}) != {exp_wf_qd}")
+                    for arm_k, d_arm in (("no_memory", wnm), ("flat_rag", wfr), ("hive_mind", whm)):
+                        agg_sums[arm_k]["tasks"] += d_arm["tasks"]
+                        agg_sums[arm_k]["succ"] += d_arm["succ"]
+                        agg_sums[arm_k]["in_tok"] += d_arm["in_tok"]
+                        agg_sums[arm_k]["cached_tok"] += d_arm["cached_tok"]
+                        agg_sums[arm_k]["out_tok"] += d_arm["out_tok"]
+                        agg_sums[arm_k]["emb_tok"] += d_arm["emb_tok"]
+                        agg_sums[arm_k]["llm"] += d_arm["llm"]
+                        agg_sums[arm_k]["op"] += d_arm["op"]
+                        agg_sums[arm_k]["tot"] += d_arm["tot"]
+
+                if wfs_valid and None not in (ov_nm, ov_fr, ov_hm):
+                    for arm_k, ov_arm in (("no_memory", ov_nm), ("flat_rag", ov_fr), ("hive_mind", ov_hm)):
+                        s = agg_sums[arm_k]
+                        if (
+                            ov_arm["tasks"] != s["tasks"]
+                            or ov_arm["succ"] != s["succ"]
+                            or ov_arm["in_tok"] != s["in_tok"]
+                            or ov_arm["cached_tok"] != s["cached_tok"]
+                            or ov_arm["out_tok"] != s["out_tok"]
+                            or ov_arm["emb_tok"] != s["emb_tok"]
+                        ):
+                            errors.append(f"roi.overall_{arm_k} task/token totals disagree with sum of workflows")
+                        if abs(ov_arm["llm"] - s["llm"]) > 1e-4 or abs(ov_arm["op"] - s["op"]) > 1e-4 or abs(ov_arm["tot"] - s["tot"]) > 1e-4:
+                            errors.append(f"roi.overall_{arm_k} costs disagree with sum of workflows")
+
+            # 5. Independently verify gross/net savings & reductions (closes Mutation #4: net_savings=$9,999!)
+            op_usd = ov_hm["op"] if ov_hm else None
+            gross_sav = to_finite_float(summ.get("overall_gross_savings_usd"))
+            net_sav = to_finite_float(summ.get("overall_net_savings_usd"))
             net_red = to_finite_float(summ.get("overall_net_cost_reduction_pct"))
+            net_red_fr = to_finite_float(summ.get("overall_net_cost_reduction_vs_flat_rag_pct"))
             q_delta = to_finite_float(summ.get("overall_quality_delta_pp"))
-            nomem_tot = to_finite_float((summ.get("overall_no_memory") or {}).get("total_cost_usd"))
-            hive_tot = to_finite_float((summ.get("overall_hive_mind") or {}).get("total_cost_usd"))
             if op_usd is None or op_usd <= 0.0:
                 errors.append(f"roi_benchmark hive_operating_cost_usd must be > 0, got {op_usd}")
+            if ov_nm and ov_hm:
+                exp_gross = ov_nm["tot"] - ov_hm["llm"]
+                exp_net = ov_nm["tot"] - ov_hm["tot"]
+                exp_red = (exp_net / ov_nm["tot"]) * 100.0 if ov_nm["tot"] > 0 else 0.0
+                exp_qd = (ov_hm["sr"] - ov_nm["sr"]) * 100.0
+                if gross_sav is None or abs(gross_sav - exp_gross) > 1e-4:
+                    errors.append(f"roi.overall_gross_savings_usd ({gross_sav}) disagrees with no_mem.total - hive.llm ({exp_gross})")
+                if net_sav is None or abs(net_sav - exp_net) > 1e-4:
+                    errors.append(f"roi.overall_net_savings_usd ({net_sav}) disagrees with no_mem.total - hive.total ({exp_net})")
+                if gross_sav is not None and net_sav is not None and not (net_sav < gross_sav):
+                    errors.append(f"roi.overall_net_savings_usd ({net_sav}) must be strictly < overall_gross_savings_usd ({gross_sav})")
+                if net_red is None or abs(net_red - exp_red) > 1e-3:
+                    errors.append(f"roi.overall_net_cost_reduction_pct ({net_red}) disagrees with recomputed ({exp_red})")
+                if q_delta is None or abs(q_delta - exp_qd) > 1e-3:
+                    errors.append(f"roi.overall_quality_delta_pp ({q_delta}) disagrees with recomputed ({exp_qd})")
+            if ov_fr and ov_hm:
+                exp_red_fr = ((ov_fr["tot"] - ov_hm["tot"]) / ov_fr["tot"]) * 100.0 if ov_fr["tot"] > 0 else 0.0
+                if net_red_fr is None or abs(net_red_fr - exp_red_fr) > 1e-3:
+                    errors.append(f"roi.overall_net_cost_reduction_vs_flat_rag_pct ({net_red_fr}) disagrees with recomputed ({exp_red_fr})")
             if net_red is None or net_red < 20.0 or net_red > 100.0:
                 errors.append(f"roi_benchmark overall_net_cost_reduction_pct must be in [20, 100], got {net_red}")
             if q_delta is None or q_delta < -2.0 or q_delta > 100.0:
                 errors.append(f"roi_benchmark overall_quality_delta_pp must be >= -2.0, got {q_delta}")
-            if nomem_tot and nomem_tot > 0.0 and hive_tot is not None and net_red is not None:
-                exp_red = ((nomem_tot - hive_tot) / nomem_tot) * 100.0
-                if abs(net_red - exp_red) > 1e-4:
-                    errors.append(f"roi_benchmark net_cost_reduction_pct ({net_red}) disagrees with (no_mem - hive)/no_mem ({exp_red})")
-            if is_exact_int(wfc) and is_exact_int(mtpa) and isinstance(nltg, bool) and None not in (op_usd, net_red, q_delta):
-                expected_thresholds["p1_4_roi_net_cost_reduction_ge_20pct"] = (
-                    wfc >= 3 and mtpa >= 30 and nltg is True and op_usd > 0.0 and net_red >= 20.0 and q_delta >= -2.0,
-                    f"wfs={wfc}, tasks={mtpa}, net_red={net_red:.1f}%, qual_delta={q_delta:+.1f}pp, op=${op_usd:.4f}",
-                    "wfs>=3, tasks>=30, net_red>=20.0%, qual_delta>=-2.0pp, op>0",
-                )
+
+            if strict_v121:
+                if is_exact_int(wfc) and is_exact_int(mtpa) and is_exact_int(trc) and isinstance(nltg, bool) and None not in (op_usd, net_red, q_delta):
+                    expected_thresholds["p1_4_roi_net_cost_reduction_ge_20pct"] = (
+                        wfc >= 3 and mtpa >= 30 and trc >= 90 and nltg is True and op_usd > 0.0 and net_red >= 20.0 and q_delta >= -2.0,
+                        f"wfs={wfc}, tasks={mtpa}, recs={trc}, net_red={net_red:.1f}%, qual_delta={q_delta:+.1f}pp, op=${op_usd:.4f}",
+                        "wfs>=3, tasks>=30, recs>=90, net_red>=20.0%, qual_delta>=-2.0pp, op>0",
+                    )
+            else:
+                if is_exact_int(wfc) and is_exact_int(mtpa) and isinstance(nltg, bool) and None not in (op_usd, net_red, q_delta):
+                    expected_thresholds["p1_4_roi_net_cost_reduction_ge_20pct"] = (
+                        wfc >= 3 and mtpa >= 30 and nltg is True and op_usd > 0.0 and net_red >= 20.0 and q_delta >= -2.0,
+                        f"wfs={wfc}, tasks={mtpa}, net_red={net_red:.1f}%, qual_delta={q_delta:+.1f}pp, op=${op_usd:.4f}",
+                        "wfs>=3, tasks>=30, net_red>=20.0%, qual_delta>=-2.0pp, op>0",
+                    )
 
     # P1.5: 10k Migration Round-Trip & 3 External Ecosystems
+    # Closes Evaluator Mutations #9 (empty external_ecosystems) & #10 (imported_records=0)!
     ma = data.get("migration_audit")
     if not isinstance(ma, dict):
         errors.append("Mandatory commercial section 'migration_audit' missing")
     else:
         sv = ma.get("schema_version")
         rtr = ma.get("round_trip_records")
+        exp_rec = ma.get("exported_records")
+        imp_rec = ma.get("imported_records")
         rfp = to_finite_float(ma.get("required_field_parity"))
         ep = to_finite_float(ma.get("edge_parity"))
         cp = to_finite_float(ma.get("contradiction_parity"))
@@ -1416,10 +1799,17 @@ def validate_commercial_sections(
         res_ok = ma.get("resumable_chunked_import_ok")
         rb = ma.get("rollback_clean")
         eco = ma.get("external_ecosystems_verified")
+        eco_list = ma.get("external_ecosystems")
+
         if sv != "hive-portable-v1":
             errors.append(f"migration_audit.schema_version must be 'hive-portable-v1', got {sv!r}")
         if not is_bounded_int(rtr, 10_000, MAX_POPULATION_N):
             errors.append(f"migration_audit.round_trip_records must be >= 10000, got {safe_repr(rtr)}")
+        # Enforce exported_records == imported_records == round_trip_records (closes Mutation #10!)
+        if not is_bounded_int(exp_rec, 10_000, MAX_POPULATION_N) or (is_exact_int(rtr) and exp_rec != rtr):
+            errors.append(f"migration_audit.exported_records ({safe_repr(exp_rec)}) must equal round_trip_records ({safe_repr(rtr)}) >= 10000")
+        if not is_bounded_int(imp_rec, 10_000, MAX_POPULATION_N) or (is_exact_int(rtr) and imp_rec != rtr):
+            errors.append(f"migration_audit.imported_records ({safe_repr(imp_rec)}) must equal round_trip_records ({safe_repr(rtr)}) >= 10000")
         for k, v in (("required_field_parity", rfp), ("edge_parity", ep), ("contradiction_parity", cp)):
             if v is None or abs(v - 1.0) > 1e-9:
                 errors.append(f"migration_audit.{k} must be 1.0, got {v}")
@@ -1430,30 +1820,80 @@ def validate_commercial_sections(
             errors.append("migration_audit resumable_chunked_import_ok and rollback_clean must be true")
         if not is_bounded_int(eco, 3, 100):
             errors.append(f"migration_audit.external_ecosystems_verified must be >= 3, got {safe_repr(eco)}")
-        if (
-            is_exact_int(rtr)
-            and rfp is not None
-            and ep is not None
-            and cp is not None
-            and all(is_exact_int(v) for v in (pw, sl, ct, ird, eco))
-            and isinstance(res_ok, bool)
-            and isinstance(rb, bool)
-        ):
-            expected_thresholds["p1_5_migration_10k_roundtrip_parity_and_safety"] = (
-                rtr >= 10_000
-                and rfp == 1.0
-                and ep == 1.0
-                and cp == 1.0
-                and pw == 0
-                and sl == 0
-                and ct == 0
-                and ird == 0
-                and res_ok is True
-                and rb is True
-                and eco >= 3,
-                f"N={rtr}, parity={rfp * 100.0:.2f}%, wid={pw}, loss={sl}, creds={ct}, dups={ird}, eco={eco}, rb={'true' if rb else 'false'}",
-                "N>=10000, parity=100%, 0 wid/loss/creds/dups, eco>=3, rb=true",
-            )
+        # Enforce exact external ecosystem identities (closes Mutation #9!)
+        required_ecos = {"claude_code", "cursor_rules", "mem0_jsonl"}
+        if not isinstance(eco_list, list) or not all(is_nonempty_str(x) for x in eco_list):
+            errors.append(f"migration_audit.external_ecosystems must be a non-empty list of strings, got {safe_repr(eco_list)}")
+        else:
+            if len(set(eco_list)) != len(eco_list) or (is_exact_int(eco) and len(eco_list) != eco):
+                errors.append(f"migration_audit.external_ecosystems ({eco_list}) must be unique with len == external_ecosystems_verified ({eco})")
+            if not required_ecos.issubset(set(eco_list)):
+                errors.append(f"migration_audit.external_ecosystems ({eco_list}) missing required adapters {sorted(required_ecos)}")
+
+        if strict_v121:
+            ec = ma.get("edges_compared")
+            cc = ma.get("contradictions_compared")
+            wt_ok = ma.get("weak_edge_and_timestamp_preserved")
+            br_ok = ma.get("bound_resume_verified")
+            apc_ok = ma.get("all_privacy_ceilings_verified")
+            csl = ma.get("canary_serialized_scan_leaks")
+            rb10k = ma.get("full_scale_10k_rollback_verified")
+            cold_rb = ma.get("post_rollback_cold_restart_clean")
+            if not is_bounded_int(ec, 100, MAX_POPULATION_N * 10):
+                errors.append(f"migration_audit.edges_compared must be >= 100 (anti-vacuous), got {safe_repr(ec)}")
+            if not is_bounded_int(cc, 1, MAX_SCENARIO_COUNT):
+                errors.append(f"migration_audit.contradictions_compared must be >= 1 (anti-vacuous), got {safe_repr(cc)}")
+            if not is_exact_int(csl) or csl != 0:
+                errors.append(f"migration_audit.canary_serialized_scan_leaks must be 0, got {safe_repr(csl)}")
+            for k, v in (
+                ("weak_edge_and_timestamp_preserved", wt_ok),
+                ("bound_resume_verified", br_ok),
+                ("all_privacy_ceilings_verified", apc_ok),
+                ("full_scale_10k_rollback_verified", rb10k),
+                ("post_rollback_cold_restart_clean", cold_rb),
+            ):
+                if v is not True:
+                    errors.append(f"migration_audit.{k} must be true, got {safe_repr(v)}")
+            if (
+                all(is_exact_int(v) for v in (rtr, exp_rec, imp_rec, ec, cc, pw, sl, ct, csl, ird, eco))
+                and None not in (rfp, ep, cp)
+                and all(isinstance(v, bool) for v in (wt_ok, br_ok, apc_ok, res_ok, rb, rb10k, cold_rb))
+                and isinstance(eco_list, list)
+            ):
+                expected_thresholds["p1_5_migration_10k_roundtrip_parity_and_safety"] = (
+                    rtr >= 10_000 and exp_rec == rtr and imp_rec == rtr and ec >= 100 and cc >= 1
+                    and rfp == 1.0 and ep == 1.0 and cp == 1.0
+                    and wt_ok is True and br_ok is True and pw == 0 and apc_ok is True and sl == 0
+                    and ct == 0 and csl == 0 and ird == 0 and res_ok is True and rb is True
+                    and rb10k is True and cold_rb is True and eco >= 3 and len(eco_list) == eco,
+                    f"N={rtr}, edges={ec}, parity={rfp * 100.0:.2f}%, weak_ts={'true' if wt_ok else 'false'}, wid={pw}, creds={csl}, dups={ird}, eco={eco}, rb10k={'true' if rb10k else 'false'}, cold={'true' if cold_rb else 'false'}",
+                    "N>=10000, edges>=100, parity=100%, weak_ts=true, 0 wid/creds/dups, eco>=3, rb10k=true, cold=true",
+                )
+        else:
+            if (
+                is_exact_int(rtr)
+                and rfp is not None
+                and ep is not None
+                and cp is not None
+                and all(is_exact_int(v) for v in (pw, sl, ct, ird, eco))
+                and isinstance(res_ok, bool)
+                and isinstance(rb, bool)
+            ):
+                expected_thresholds["p1_5_migration_10k_roundtrip_parity_and_safety"] = (
+                    rtr >= 10_000
+                    and rfp == 1.0
+                    and ep == 1.0
+                    and cp == 1.0
+                    and pw == 0
+                    and sl == 0
+                    and ct == 0
+                    and ird == 0
+                    and res_ok is True
+                    and rb is True
+                    and eco >= 3,
+                    f"N={rtr}, parity={rfp * 100.0:.2f}%, wid={pw}, loss={sl}, creds={ct}, dups={ird}, eco={eco}, rb={'true' if rb else 'false'}",
+                    "N>=10000, parity=100%, 0 wid/loss/creds/dups, eco>=3, rb=true",
+                )
 
 
 def main():

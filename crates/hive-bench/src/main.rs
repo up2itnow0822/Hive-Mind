@@ -966,24 +966,39 @@ fn evaluate_thresholds(
             checks.push(ThresholdCheck {
                 name: "p1_1_inspection_100k_p95_under_500ms".into(),
                 passed: insp.persisted_engrams >= min_e2e_n
+                    && insp.measured_queries >= 100
+                    && insp.filtered_pages_checked >= 100
+                    && insp.filtered_page_assertions_passed == insp.filtered_pages_checked
                     && insp.p95_ms.is_finite()
                     && insp.p95_ms < 500.0,
-                observed: format!("N={}, p95={:.2}ms", insp.persisted_engrams, insp.p95_ms),
-                threshold: format!("N >= {min_e2e_n} & p95 < 500.0ms"),
+                observed: format!(
+                    "N={}, q={}, pages={}/{}, p95={:.2}ms",
+                    insp.persisted_engrams,
+                    insp.measured_queries,
+                    insp.filtered_page_assertions_passed,
+                    insp.filtered_pages_checked,
+                    insp.p95_ms
+                ),
+                threshold: format!("N >= {min_e2e_n} & q >= 100 & pages=100% & p95 < 500.0ms"),
             });
             checks.push(ThresholdCheck {
                 name: "p1_1_inspection_zero_secondary_index_leaks".into(),
                 passed: insp.fts_hits_before_delete >= 1
                     && insp.secondary_index_leaks_after_delete == 0
                     && insp.restore_verified
-                    && insp.detail_score_breakdown_terms == FEATURE_DIM,
+                    && insp.full_mutation_lifecycle_verified
+                    && insp.restart_consistency_verified
+                    && insp.detail_score_breakdown_terms == FEATURE_DIM
+                    && insp.detail_score_context == "hypothetical_self_match",
                 observed: format!(
-                    "leaks={}, restore={}, terms={}",
+                    "leaks={}, restore={}, lifecycle={}, restart={}, terms={}",
                     insp.secondary_index_leaks_after_delete,
                     insp.restore_verified,
+                    insp.full_mutation_lifecycle_verified,
+                    insp.restart_consistency_verified,
                     insp.detail_score_breakdown_terms
                 ),
-                threshold: "leaks=0, restore=true, terms=12".into(),
+                threshold: "leaks=0, restore=true, lifecycle=true, restart=true, terms=12".into(),
             });
         }
     }
@@ -1030,14 +1045,20 @@ fn evaluate_thresholds(
             checks.push(ThresholdCheck {
                 name: "p1_2_contradiction_persistence_and_evidence".into(),
                 passed: ca.evidence_preserved
+                    && ca.full_evidence_equality_verified
+                    && ca.all_five_actions_verified
+                    && ca.overlapping_reversal_isolated
                     && ca.reversal_verified
                     && ca.restart_persisted
+                    && ca.true_cold_restart_verified
                     && ca.backup_restore_persisted,
                 observed: format!(
-                    "preserved={}, rev={}, restart={}, bk={}",
+                    "preserved={}, full_eq={}, 5act={}, overlap={}, cold={}, bk={}",
                     ca.evidence_preserved,
-                    ca.reversal_verified,
-                    ca.restart_persisted,
+                    ca.full_evidence_equality_verified,
+                    ca.all_five_actions_verified,
+                    ca.overlapping_reversal_isolated,
+                    ca.true_cold_restart_verified && ca.restart_persisted,
                     ca.backup_restore_persisted
                 ),
                 threshold: "all true".into(),
@@ -1062,30 +1083,45 @@ fn evaluate_thresholds(
                 name: "p1_3_citation_support_ge_95pct".into(),
                 passed: pa.citation_support_accuracy.is_finite()
                     && pa.citation_support_accuracy >= 0.95
-                    && pa.truth_disclaimer_enforced,
+                    && pa.truth_disclaimer_enforced
+                    && pa.canonical_verification_enforced_on_import,
                 observed: format!(
-                    "{:.1}% (disclaimer={})",
+                    "{:.1}% (disclaimer={}, canonical_import={})",
                     pa.citation_support_accuracy * 100.0,
-                    pa.truth_disclaimer_enforced
+                    pa.truth_disclaimer_enforced,
+                    pa.canonical_verification_enforced_on_import
                 ),
-                threshold: ">= 95.0% & truth_disclaimer=true".into(),
+                threshold: ">= 95.0% & truth_disclaimer=true & canonical_import=true".into(),
             });
             checks.push(ThresholdCheck {
                 name: "p1_3_zero_unauthorized_source_and_revocation_leaks".into(),
-                passed: pa.unauthorized_source_disclosures == 0
+                passed: pa.external_recalls_checked >= 16
+                    && pa.revoked_sources_count >= 3
+                    && pa.revoked_primary_count >= 3
+                    && pa.revoked_derived_count >= 9
+                    && pa.multigen_depth >= 3
+                    && pa.unauthorized_source_disclosures == 0
                     && pa.revoked_primary_leaks == 0
                     && pa.revoked_derived_leaks == 0
+                    && pa.direct_inspect_revoked_leaks == 0
                     && pa.export_revoked_leaks == 0
-                    && pa.reingest_blocked,
+                    && pa.reingest_blocked
+                    && pa.revoked_import_blocked
+                    && pa.true_cold_restart_revocation_verified
+                    && pa.backup_restore_revocation_verified,
                 observed: format!(
-                    "ext={}, rev_p={}, rev_d={}, exp={}, reingest_blocked={}",
+                    "ext={}, rev_p={}, rev_d={}, insp={}, exp={}, reingest={}, imp_blk={}, cold={}, bk={}",
                     pa.unauthorized_source_disclosures,
                     pa.revoked_primary_leaks,
                     pa.revoked_derived_leaks,
+                    pa.direct_inspect_revoked_leaks,
                     pa.export_revoked_leaks,
-                    pa.reingest_blocked
+                    pa.reingest_blocked,
+                    pa.revoked_import_blocked,
+                    pa.true_cold_restart_revocation_verified,
+                    pa.backup_restore_revocation_verified
                 ),
-                threshold: "0/0/0/0 & reingest_blocked=true".into(),
+                threshold: "0/0/0/0/0 & reingest/imp_blk/cold/bk=true".into(),
             });
         }
     }
@@ -1107,19 +1143,21 @@ fn evaluate_thresholds(
                 name: "p1_4_roi_net_cost_reduction_ge_20pct".into(),
                 passed: roi.workflow_count >= 3
                     && roi.matched_tasks_per_arm >= 30
+                    && roi.summary.total_telemetry_records >= 90
                     && roi.net_savings_less_than_gross
                     && roi.summary.overall_hive_mind.hive_operating_cost_usd > 0.0
                     && roi.summary.overall_net_cost_reduction_pct >= 20.0
                     && roi.summary.overall_quality_delta_pp >= -2.0,
                 observed: format!(
-                    "wfs={}, tasks={}, net_red={:.1}%, qual_delta={:+.1}pp, op=${:.4}",
+                    "wfs={}, tasks={}, recs={}, net_red={:.1}%, qual_delta={:+.1}pp, op=${:.4}",
                     roi.workflow_count,
                     roi.matched_tasks_per_arm,
+                    roi.summary.total_telemetry_records,
                     roi.summary.overall_net_cost_reduction_pct,
                     roi.summary.overall_quality_delta_pp,
                     roi.summary.overall_hive_mind.hive_operating_cost_usd
                 ),
-                threshold: "wfs>=3, tasks>=30, net_red>=20.0%, qual_delta>=-2.0pp, op>0".into(),
+                threshold: "wfs>=3, tasks>=30, recs>=90, net_red>=20.0%, qual_delta>=-2.0pp, op>0".into(),
             });
         }
     }
@@ -1140,28 +1178,41 @@ fn evaluate_thresholds(
             checks.push(ThresholdCheck {
                 name: "p1_5_migration_10k_roundtrip_parity_and_safety".into(),
                 passed: ma.round_trip_records >= 10_000
+                    && ma.exported_records == ma.round_trip_records
+                    && ma.imported_records == ma.round_trip_records
+                    && ma.edges_compared >= 100
+                    && ma.contradictions_compared >= 1
                     && ma.required_field_parity == 1.0
                     && ma.edge_parity == 1.0
                     && ma.contradiction_parity == 1.0
+                    && ma.weak_edge_and_timestamp_preserved
+                    && ma.bound_resume_verified
                     && ma.privacy_widenings == 0
+                    && ma.all_privacy_ceilings_verified
                     && ma.silent_losses == 0
                     && ma.credentials_transferred == 0
+                    && ma.canary_serialized_scan_leaks == 0
                     && ma.idempotent_reimport_duplicates == 0
                     && ma.resumable_chunked_import_ok
                     && ma.rollback_clean
-                    && ma.external_ecosystems_verified >= 3,
+                    && ma.full_scale_10k_rollback_verified
+                    && ma.post_rollback_cold_restart_clean
+                    && ma.external_ecosystems_verified >= 3
+                    && ma.external_ecosystems.len() == ma.external_ecosystems_verified,
                 observed: format!(
-                    "N={}, parity={:.2}%, wid={}, loss={}, creds={}, dups={}, eco={}, rb={}",
+                    "N={}, edges={}, parity={:.2}%, weak_ts={}, wid={}, creds={}, dups={}, eco={}, rb10k={}, cold={}",
                     ma.round_trip_records,
+                    ma.edges_compared,
                     ma.required_field_parity * 100.0,
+                    ma.weak_edge_and_timestamp_preserved,
                     ma.privacy_widenings,
-                    ma.silent_losses,
-                    ma.credentials_transferred,
+                    ma.canary_serialized_scan_leaks,
                     ma.idempotent_reimport_duplicates,
                     ma.external_ecosystems_verified,
-                    ma.rollback_clean
+                    ma.full_scale_10k_rollback_verified,
+                    ma.post_rollback_cold_restart_clean
                 ),
-                threshold: "N>=10000, parity=100%, 0 wid/loss/creds/dups, eco>=3, rb=true".into(),
+                threshold: "N>=10000, edges>=100, parity=100%, weak_ts=true, 0 wid/creds/dups, eco>=3, rb10k=true, cold=true".into(),
             });
         }
     }

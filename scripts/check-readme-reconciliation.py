@@ -270,17 +270,27 @@ def build_expected_snippets(data: dict) -> list[tuple[str, str]]:
         checks.append(
             (
                 "P1.4 ROI table row",
-                f"| **P1.4 Matched-Task ROI (`{roi['workflow_count']}` workflows × `{roi['matched_tasks_per_arm']}` tasks)** | "
-                f"**Net cost `-{rs['overall_net_cost_reduction_pct']:.1f}%`** vs no-mem (`-{rs['overall_net_cost_reduction_vs_flat_rag_pct']:.1f}%` vs flat RAG; HIVE op `${rs['overall_hive_mind']['hive_operating_cost_usd']:.4f}`) · Quality `{rs['overall_quality_delta_pp']:+.1f}pp` |",
+                f"| **P1.4 Matched-Task ROI (`{roi['workflow_count']}` workflows, `{roi['matched_tasks_per_arm'] // roi['workflow_count']}` tasks/workflow/arm, `{roi['matched_tasks_per_arm']}` tasks/arm, `{rs['total_telemetry_records']}` total arm executions)** | "
+                f"**Modeled net cost `-{rs['overall_net_cost_reduction_pct']:.1f}%`** vs no-mem (`-{rs['overall_net_cost_reduction_vs_flat_rag_pct']:.1f}%` vs flat RAG; HIVE op `${rs['overall_hive_mind']['hive_operating_cost_usd']:.4f}`) · Quality `{rs['overall_quality_delta_pp']:+.1f}pp` |",
             )
         )
-        checks.append(
-            (
-                "P1.5 migration table row",
-                f"| **P1.5 Cross-Agent Migration (`{ma['schema_version']}`)** | "
-                f"**`{ma['round_trip_records']:,}`-memory round-trip `{ma['required_field_parity']*100.0:.2f}%` parity** · `{ma['privacy_widenings']}` widenings · `{ma['credentials_transferred']}` creds · `{ma['external_ecosystems_verified']}` external ecosystems |",
+        edges_cmp = ma.get("edges_compared")
+        if isinstance(edges_cmp, int) and edges_cmp >= 100:
+            checks.append(
+                (
+                    "P1.5 migration table row",
+                    f"| **P1.5 Cross-Agent Migration (`{ma['schema_version']}`)** | "
+                    f"**`{ma['round_trip_records']:,}`-memory deep canonical parity `{ma['required_field_parity']*100.0:.2f}%`** (`{edges_cmp}` edges w/ timestamps & weak weights) · `{ma['privacy_widenings']}` widenings · `{ma['credentials_transferred']}` canary leaks · full `10k` rollback + cold restart · `{ma['external_ecosystems_verified']}` external adapters |",
+                )
             )
-        )
+        else:
+            checks.append(
+                (
+                    "P1.5 migration table row",
+                    f"| **P1.5 Cross-Agent Migration (`{ma['schema_version']}`)** | "
+                    f"**`{ma['round_trip_records']:,}`-memory round-trip `{ma['required_field_parity']*100.0:.2f}%` parity** · `{ma['privacy_widenings']}` widenings · `{ma['credentials_transferred']}` creds · `{ma['external_ecosystems_verified']}` external ecosystems |",
+                )
+            )
 
     return checks
 

@@ -146,19 +146,33 @@ def make_valid_fixture(manifest: dict, corpus_specs: dict, ver: str = "1.1.5") -
 
     ver_parts = tuple(int(p) for p in ver.split(".")[:3] if p.isdigit())
     include_commercial = ver_parts >= (1, 2, 0)
+    strict_v121 = ver_parts >= (1, 2, 1)
 
     if include_commercial:
-        thresholds.extend([
-            {"name": "p1_1_inspection_100k_p95_under_500ms", "passed": True, "observed": "N=100000, p95=18.50ms", "threshold": "N >= 100000 & p95 < 500.0ms"},
-            {"name": "p1_1_inspection_zero_secondary_index_leaks", "passed": True, "observed": "leaks=0, restore=true, terms=12", "threshold": "leaks=0, restore=true, terms=12"},
-            {"name": "p1_2_contradiction_precision_ge_90pct", "passed": True, "observed": "100.0% (manifest=true, N=100)", "threshold": ">= 90.0% & manifest=true & N>=100"},
-            {"name": "p1_2_contradiction_recall_ge_85pct", "passed": True, "observed": "recall=92.7%, temporal=100.0%", "threshold": "recall >= 85.0% & temporal >= 85.0%"},
-            {"name": "p1_2_contradiction_persistence_and_evidence", "passed": True, "observed": "preserved=true, rev=true, restart=true, bk=true", "threshold": "all true"},
-            {"name": "p1_3_citation_support_ge_95pct", "passed": True, "observed": "100.0% (disclaimer=true)", "threshold": ">= 95.0% & truth_disclaimer=true"},
-            {"name": "p1_3_zero_unauthorized_source_and_revocation_leaks", "passed": True, "observed": "ext=0, rev_p=0, rev_d=0, exp=0, reingest_blocked=true", "threshold": "0/0/0/0 & reingest_blocked=true"},
-            {"name": "p1_4_roi_net_cost_reduction_ge_20pct", "passed": True, "observed": "wfs=3, tasks=30, net_red=75.0%, qual_delta=+10.0pp, op=$0.0200", "threshold": "wfs>=3, tasks>=30, net_red>=20.0%, qual_delta>=-2.0pp, op>0"},
-            {"name": "p1_5_migration_10k_roundtrip_parity_and_safety", "passed": True, "observed": "N=10002, parity=100.00%, wid=0, loss=0, creds=0, dups=0, eco=3, rb=true", "threshold": "N>=10000, parity=100%, 0 wid/loss/creds/dups, eco>=3, rb=true"},
-        ])
+        if strict_v121:
+            thresholds.extend([
+                {"name": "p1_1_inspection_100k_p95_under_500ms", "passed": True, "observed": "N=100000, q=120, pages=120/120, p95=18.50ms", "threshold": "N >= 100000 & q >= 100 & pages=100% & p95 < 500.0ms"},
+                {"name": "p1_1_inspection_zero_secondary_index_leaks", "passed": True, "observed": "leaks=0, restore=true, lifecycle=true, restart=true, terms=12", "threshold": "leaks=0, restore=true, lifecycle=true, restart=true, terms=12"},
+                {"name": "p1_2_contradiction_precision_ge_90pct", "passed": True, "observed": "100.0% (manifest=true, N=100)", "threshold": ">= 90.0% & manifest=true & N>=100"},
+                {"name": "p1_2_contradiction_recall_ge_85pct", "passed": True, "observed": "recall=92.7%, temporal=100.0%", "threshold": "recall >= 85.0% & temporal >= 85.0%"},
+                {"name": "p1_2_contradiction_persistence_and_evidence", "passed": True, "observed": "preserved=true, full_eq=true, 5act=true, overlap=true, cold=true, bk=true", "threshold": "all true"},
+                {"name": "p1_3_citation_support_ge_95pct", "passed": True, "observed": "100.0% (disclaimer=true, canonical_import=true)", "threshold": ">= 95.0% & truth_disclaimer=true & canonical_import=true"},
+                {"name": "p1_3_zero_unauthorized_source_and_revocation_leaks", "passed": True, "observed": "ext=0, rev_p=0, rev_d=0, insp=0, exp=0, reingest=true, imp_blk=true, cold=true, bk=true", "threshold": "0/0/0/0/0 & reingest/imp_blk/cold/bk=true"},
+                {"name": "p1_4_roi_net_cost_reduction_ge_20pct", "passed": True, "observed": "wfs=3, tasks=30, recs=90, net_red=75.0%, qual_delta=+10.0pp, op=$0.0150", "threshold": "wfs>=3, tasks>=30, recs>=90, net_red>=20.0%, qual_delta>=-2.0pp, op>0"},
+                {"name": "p1_5_migration_10k_roundtrip_parity_and_safety", "passed": True, "observed": "N=10002, edges=120, parity=100.00%, weak_ts=true, wid=0, creds=0, dups=0, eco=3, rb10k=true, cold=true", "threshold": "N>=10000, edges>=100, parity=100%, weak_ts=true, 0 wid/creds/dups, eco>=3, rb10k=true, cold=true"},
+            ])
+        else:
+            thresholds.extend([
+                {"name": "p1_1_inspection_100k_p95_under_500ms", "passed": True, "observed": "N=100000, p95=18.50ms", "threshold": "N >= 100000 & p95 < 500.0ms"},
+                {"name": "p1_1_inspection_zero_secondary_index_leaks", "passed": True, "observed": "leaks=0, restore=true, terms=12", "threshold": "leaks=0, restore=true, terms=12"},
+                {"name": "p1_2_contradiction_precision_ge_90pct", "passed": True, "observed": "100.0% (manifest=true, N=100)", "threshold": ">= 90.0% & manifest=true & N>=100"},
+                {"name": "p1_2_contradiction_recall_ge_85pct", "passed": True, "observed": "recall=92.7%, temporal=100.0%", "threshold": "recall >= 85.0% & temporal >= 85.0%"},
+                {"name": "p1_2_contradiction_persistence_and_evidence", "passed": True, "observed": "preserved=true, rev=true, restart=true, bk=true", "threshold": "all true"},
+                {"name": "p1_3_citation_support_ge_95pct", "passed": True, "observed": "100.0% (disclaimer=true)", "threshold": ">= 95.0% & truth_disclaimer=true"},
+                {"name": "p1_3_zero_unauthorized_source_and_revocation_leaks", "passed": True, "observed": "ext=0, rev_p=0, rev_d=0, exp=0, reingest_blocked=true", "threshold": "0/0/0/0 & reingest_blocked=true"},
+                {"name": "p1_4_roi_net_cost_reduction_ge_20pct", "passed": True, "observed": "wfs=3, tasks=30, net_red=75.0%, qual_delta=+10.0pp, op=$0.0150", "threshold": "wfs>=3, tasks>=30, net_red>=20.0%, qual_delta>=-2.0pp, op>0"},
+                {"name": "p1_5_migration_10k_roundtrip_parity_and_safety", "passed": True, "observed": "N=10002, parity=100.00%, wid=0, loss=0, creds=0, dups=0, eco=3, rb=true", "threshold": "N>=10000, parity=100%, 0 wid/loss/creds/dups, eco>=3, rb=true"},
+            ])
 
     doc = {
         "environment": {
@@ -231,22 +245,33 @@ def make_valid_fixture(manifest: dict, corpus_specs: dict, ver: str = "1.1.5") -
         c_key = mod.EXPECTED_CONFLICTS_KEY
         doc["inspection_100k"] = {
             "persisted_engrams": 100_000,
-            "measured_queries": 30,
+            "measured_queries": 120,
             "p50_ms": 11.2,
             "p95_ms": 18.5,
             "max_ms": 24.0,
+            "filtered_pages_checked": 120,
+            "filtered_page_assertions_passed": 120,
             "fts_hits_before_delete": 1,
             "fts_hits_after_delete": 0,
             "recall_hits_after_delete": 0,
             "secondary_index_leaks_after_delete": 0,
             "restore_verified": True,
+            "full_mutation_lifecycle_verified": True,
+            "restart_consistency_verified": True,
             "detail_score_breakdown_terms": 12,
+            "detail_score_context": "hypothetical_self_match",
         }
         doc["contradiction_audit"] = {
             "corpus_path": "benchmarks/corpus/conflicts_v1.2.0.json",
             "corpus_sha256": manifest[c_key],
             "corpus_manifest_verified": True,
             "total_cases": 100,
+            "four_class_confusion_matrix": {
+                "direct_contradiction": {"direct_contradiction": 31, "temporal_supersession": 0, "uncertain_hypothesis": 0, "no_conflict": 4},
+                "temporal_supersession": {"direct_contradiction": 0, "temporal_supersession": 20, "uncertain_hypothesis": 0, "no_conflict": 0},
+                "uncertain_hypothesis": {"direct_contradiction": 0, "temporal_supersession": 0, "uncertain_hypothesis": 12, "no_conflict": 3},
+                "no_conflict": {"direct_contradiction": 0, "temporal_supersession": 0, "uncertain_hypothesis": 0, "no_conflict": 30},
+            },
             "true_positives": 51,
             "false_positives": 0,
             "false_negatives": 4,
@@ -254,52 +279,125 @@ def make_valid_fixture(manifest: dict, corpus_specs: dict, ver: str = "1.1.5") -
             "precision": 51.0 / 51.0,
             "recall": 51.0 / 55.0,
             "f1": (2.0 * (51.0 / 51.0) * (51.0 / 55.0)) / ((51.0 / 51.0) + (51.0 / 55.0)),
+            "temporal_cases": 20,
+            "temporal_correct": 20,
             "temporal_distinction_accuracy": 1.0,
-            "uncertain_hypothesis_accuracy": 0.80,
+            "uncertain_cases": 15,
+            "uncertain_correct": 12,
+            "uncertainty_distinction_accuracy": 0.80,
+            "no_conflict_cases": 30,
+            "no_conflict_correct": 30,
             "no_conflict_specificity": 1.0,
             "evidence_preserved": True,
+            "full_evidence_equality_verified": True,
+            "all_five_actions_verified": True,
+            "overlapping_reversal_isolated": True,
             "reversal_verified": True,
             "restart_persisted": True,
+            "true_cold_restart_verified": True,
             "backup_restore_persisted": True,
         }
         doc["provenance_audit"] = {
             "cited_memories_tested": 32,
             "supporting_citation_matches": 32,
             "citation_support_accuracy": 1.0,
+            "manual_unknown_labeled": 8,
             "truth_disclaimer_enforced": True,
+            "canonical_verification_enforced_on_import": True,
+            "external_recalls_checked": 16,
             "unauthorized_source_disclosures": 0,
+            "revoked_sources_count": 3,
+            "revoked_primary_count": 3,
+            "revoked_derived_count": 9,
+            "multigen_depth": 3,
             "revoked_primary_leaks": 0,
             "revoked_derived_leaks": 0,
+            "direct_inspect_revoked_leaks": 0,
             "export_revoked_leaks": 0,
             "reingest_blocked": True,
+            "revoked_import_blocked": True,
+            "true_cold_restart_revocation_verified": True,
+            "backup_restore_revocation_verified": True,
         }
+        # Exact mathematically reconciled 3-workflow x 10-task/arm ROI fixture!
+        # Pricing: input=$3/1M, cached=$0.30/1M, output=$15/1M, emb=$0.02/1M, hive_infra=$0.05/1k ops
+        # Per workflow (10 tasks/arm):
+        #   no_memory: in=200000, out=13333 -> llm = (600000 + 200000)/1e6 = $0.80, op=$0 -> total=$0.80 (succ=9/10)
+        #   flat_rag:  in=150000, out=10000 -> llm = (450000 + 150000)/1e6 = $0.60, op=$0 -> total=$0.60 (succ=8/10)
+        #   hive_mind: in=40000,  out=5000  -> llm = (120000 + 75000)/1e6  = $0.195, op=$0.005 -> total=$0.20 (succ=10/10)
+        def mk_wf(name: str):
+            nm = {"arm": "no_memory", "tasks_evaluated": 10, "tasks_succeeded": 9, "success_rate": 0.9, "total_input_tokens": 200_000, "total_cached_input_tokens": 0, "total_output_tokens": 13_333, "total_embedding_tokens": 0, "llm_cost_usd": 0.799995, "hive_operating_cost_usd": 0.0, "total_cost_usd": 0.799995}
+            fr = {"arm": "flat_rag", "tasks_evaluated": 10, "tasks_succeeded": 8, "success_rate": 0.8, "total_input_tokens": 150_000, "total_cached_input_tokens": 0, "total_output_tokens": 10_000, "total_embedding_tokens": 0, "llm_cost_usd": 0.60, "hive_operating_cost_usd": 0.0, "total_cost_usd": 0.60}
+            hm = {"arm": "hive_mind", "tasks_evaluated": 10, "tasks_succeeded": 10, "success_rate": 1.0, "total_input_tokens": 40_000, "total_cached_input_tokens": 0, "total_output_tokens": 5_000, "total_embedding_tokens": 0, "llm_cost_usd": 0.195, "hive_operating_cost_usd": 0.005, "total_cost_usd": 0.20}
+            return {
+                "workflow": name,
+                "no_memory": nm,
+                "flat_rag": fr,
+                "hive_mind": hm,
+                "gross_savings_vs_no_memory_usd": nm["total_cost_usd"] - hm["llm_cost_usd"],
+                "net_savings_vs_no_memory_usd": nm["total_cost_usd"] - hm["total_cost_usd"],
+                "net_cost_reduction_vs_no_memory_pct": ((nm["total_cost_usd"] - hm["total_cost_usd"]) / nm["total_cost_usd"]) * 100.0,
+                "net_cost_reduction_vs_flat_rag_pct": ((fr["total_cost_usd"] - hm["total_cost_usd"]) / fr["total_cost_usd"]) * 100.0,
+                "quality_delta_vs_no_memory_pp": 10.0,
+            }
+
+        wfs = [mk_wf("architecture_continuity"), mk_wf("cross_session_debugging"), mk_wf("incident_remediation")]
+        ov_nm = {"arm": "no_memory", "tasks_evaluated": 30, "tasks_succeeded": 27, "success_rate": 0.9, "total_input_tokens": 600_000, "total_cached_input_tokens": 0, "total_output_tokens": 39_999, "total_embedding_tokens": 0, "llm_cost_usd": 2.399985, "hive_operating_cost_usd": 0.0, "total_cost_usd": 2.399985}
+        ov_fr = {"arm": "flat_rag", "tasks_evaluated": 30, "tasks_succeeded": 24, "success_rate": 0.8, "total_input_tokens": 450_000, "total_cached_input_tokens": 0, "total_output_tokens": 30_000, "total_embedding_tokens": 0, "llm_cost_usd": 1.80, "hive_operating_cost_usd": 0.0, "total_cost_usd": 1.80}
+        ov_hm = {"arm": "hive_mind", "tasks_evaluated": 30, "tasks_succeeded": 30, "success_rate": 1.0, "total_input_tokens": 120_000, "total_cached_input_tokens": 0, "total_output_tokens": 15_000, "total_embedding_tokens": 0, "llm_cost_usd": 0.585, "hive_operating_cost_usd": 0.015, "total_cost_usd": 0.60}
         doc["roi_benchmark"] = {
+            "methodology_note": "Controlled simulation (3 workflows, 10 tasks/workflow/arm, 30 tasks/arm, 90 total arm executions).",
             "workflow_count": 3,
             "matched_tasks_per_arm": 30,
             "net_savings_less_than_gross": True,
             "summary": {
-                "overall_no_memory": {"total_cost_usd": 2.40, "hive_operating_cost_usd": 0.0, "success_rate": 0.70},
-                "overall_flat_rag": {"total_cost_usd": 1.80, "hive_operating_cost_usd": 0.0, "success_rate": 0.76},
-                "overall_hive_mind": {"total_cost_usd": 0.60, "hive_operating_cost_usd": 0.0200, "success_rate": 0.80},
-                "overall_net_cost_reduction_pct": 75.0,
-                "overall_net_cost_reduction_vs_flat_rag_pct": 66.6667,
+                "pricing": {
+                    "effective_date": "2026-12-13",
+                    "model_name": "matched-frontier-coding-agent",
+                    "input_usd_per_1m_tokens": 3.0,
+                    "cached_input_usd_per_1m_tokens": 0.3,
+                    "output_usd_per_1m_tokens": 15.0,
+                    "embedding_usd_per_1m_tokens": 0.02,
+                    "hive_infra_usd_per_1k_ops": 0.05,
+                },
+                "workflows": wfs,
+                "overall_no_memory": ov_nm,
+                "overall_flat_rag": ov_fr,
+                "overall_hive_mind": ov_hm,
+                "overall_gross_savings_usd": ov_nm["total_cost_usd"] - ov_hm["llm_cost_usd"],
+                "overall_net_savings_usd": ov_nm["total_cost_usd"] - ov_hm["total_cost_usd"],
+                "overall_net_cost_reduction_pct": ((ov_nm["total_cost_usd"] - ov_hm["total_cost_usd"]) / ov_nm["total_cost_usd"]) * 100.0,
+                "overall_net_cost_reduction_vs_flat_rag_pct": ((ov_fr["total_cost_usd"] - ov_hm["total_cost_usd"]) / ov_fr["total_cost_usd"]) * 100.0,
                 "overall_quality_delta_pp": 10.0,
-                "methodology_note": "Controlled matched-task benchmark simulation with explicit dated pricing and deducted HIVE operating costs.",
+                "total_telemetry_records": 90,
             },
         }
         doc["migration_audit"] = {
             "schema_version": "hive-portable-v1",
             "round_trip_records": 10_002,
+            "exported_records": 10_002,
+            "imported_records": 10_002,
+            "edges_compared": 120,
+            "contradictions_compared": 1,
             "required_field_parity": 1.0,
             "edge_parity": 1.0,
             "contradiction_parity": 1.0,
+            "weak_edge_and_timestamp_preserved": True,
+            "bound_resume_verified": True,
             "privacy_widenings": 0,
+            "all_privacy_ceilings_verified": True,
             "silent_losses": 0,
             "credentials_transferred": 0,
+            "canary_serialized_scan_leaks": 0,
+            "secrets_blocked_on_export": 6,
             "idempotent_reimport_duplicates": 0,
             "resumable_chunked_import_ok": True,
             "rollback_clean": True,
+            "full_scale_10k_rollback_verified": True,
+            "post_rollback_cold_restart_clean": True,
             "external_ecosystems_verified": 3,
+            "external_ecosystems": ["claude_code", "cursor_rules", "mem0_jsonl"],
+            "elapsed_ms": 6500.0,
         }
     return doc
 
@@ -482,7 +580,7 @@ def run_all_adversarial_mutations(valid_data: dict, ver: str, manifest: dict, co
         lambda d: d["blind"]["categories"][0].__setitem__("scenarios", 10**400),
     )
 
-    # --- Commercial v1.2.0 P1.1–P1.5 adversarial regressions (active whenever commercial sections exist) ---
+    # --- Commercial v1.2.0 / v1.2.1 P1.1–P1.5 adversarial regressions (active whenever commercial sections exist) ---
     if valid_data.get("inspection_100k") is not None:
         add("P1.1: inspection_100k p95_ms >= 500ms", lambda d: d["inspection_100k"].update({"p95_ms": 501.0, "max_ms": 550.0}))
         add("P1.1: inspection_100k secondary_index_leaks_after_delete = 1", lambda d: d["inspection_100k"].__setitem__("secondary_index_leaks_after_delete", 1))
@@ -501,6 +599,32 @@ def run_all_adversarial_mutations(valid_data: dict, ver: str, manifest: dict, co
         add("P1.5: migration_audit credentials_transferred = 1", lambda d: d["migration_audit"].__setitem__("credentials_transferred", 1))
         add("P1.5: migration_audit external_ecosystems_verified = 2", lambda d: d["migration_audit"].__setitem__("external_ecosystems_verified", 2))
         add("P1.5: missing mandatory commercial section migration_audit", lambda d: d.pop("migration_audit", None))
+
+        # --- ALL 10 Independent Checkpoint #3 Evaluator Mutations (Closure A — permanently locked in!) ---
+        add("CP3 #1: ROI workflows -> empty list", lambda d: d["roi_benchmark"]["summary"].__setitem__("workflows", []))
+        add("CP3 #2: ROI pricing -> empty object", lambda d: d["roi_benchmark"]["summary"].__setitem__("pricing", {}))
+        add("CP3 #3: ROI overall_flat_rag -> empty object", lambda d: d["roi_benchmark"]["summary"].__setitem__("overall_flat_rag", {}))
+        add("CP3 #4: ROI overall_net_savings_usd -> $9,999", lambda d: d["roi_benchmark"]["summary"].__setitem__("overall_net_savings_usd", 9999.0))
+        add("CP3 #5: ROI total_telemetry_records -> 0", lambda d: d["roi_benchmark"]["summary"].__setitem__("total_telemetry_records", 0))
+        add("CP3 #6: Contradiction temporal_correct -> 0", lambda d: d["contradiction_audit"].__setitem__("temporal_correct", 0))
+        add("CP3 #7: Provenance external_recalls_checked -> 0", lambda d: d["provenance_audit"].__setitem__("external_recalls_checked", 0))
+        add("CP3 #8: Provenance revoked_derived_count -> 0", lambda d: d["provenance_audit"].__setitem__("revoked_derived_count", 0))
+        add("CP3 #9: Migration external_ecosystems -> empty list", lambda d: d["migration_audit"].__setitem__("external_ecosystems", []))
+        add("CP3 #10: Migration imported_records -> 0", lambda d: d["migration_audit"].__setitem__("imported_records", 0))
+
+        # --- Additional v1.2.1 deep commercial anti-vacuous & integrity mutations ---
+        ver_parts = tuple(int(p) for p in ver.split(".")[:3] if p.isdigit())
+        if ver_parts >= (1, 2, 1):
+            add("v1.2.1 P1.1: filtered_page_assertions_passed < filtered_pages_checked", lambda d: d["inspection_100k"].__setitem__("filtered_page_assertions_passed", 50))
+            add("v1.2.1 P1.1: full_mutation_lifecycle_verified = False", lambda d: d["inspection_100k"].__setitem__("full_mutation_lifecycle_verified", False))
+            add("v1.2.1 P1.2: 4x4 confusion matrix disagrees with binary TP", lambda d: d["contradiction_audit"]["four_class_confusion_matrix"]["direct_contradiction"].update({"direct_contradiction": 30, "no_conflict": 5}))
+            add("v1.2.1 P1.2: overlapping_reversal_isolated = False", lambda d: d["contradiction_audit"].__setitem__("overlapping_reversal_isolated", False))
+            add("v1.2.1 P1.3: canonical_verification_enforced_on_import = False", lambda d: d["provenance_audit"].__setitem__("canonical_verification_enforced_on_import", False))
+            add("v1.2.1 P1.3: revoked_import_blocked = False", lambda d: d["provenance_audit"].__setitem__("revoked_import_blocked", False))
+            add("v1.2.1 P1.4: workflow llm_cost_usd tampered vs token×pricing", lambda d: d["roi_benchmark"]["summary"]["workflows"][0]["hive_mind"].__setitem__("llm_cost_usd", 0.01))
+            add("v1.2.1 P1.5: vacuous edges_compared = 0", lambda d: d["migration_audit"].__setitem__("edges_compared", 0))
+            add("v1.2.1 P1.5: weak_edge_and_timestamp_preserved = False", lambda d: d["migration_audit"].__setitem__("weak_edge_and_timestamp_preserved", False))
+            add("v1.2.1 P1.5: full_scale_10k_rollback_verified = False", lambda d: d["migration_audit"].__setitem__("full_scale_10k_rollback_verified", False))
 
     results = []
     for name, mutated in cases:
@@ -619,26 +743,27 @@ def main():
     benchmarks_dir = os.path.join(REPO_ROOT, "benchmarks")
     manifest = mod.load_manifest(os.path.join(benchmarks_dir, "MANIFEST.sha256"))
     corpus_specs = mod.load_corpus_specs(benchmarks_dir, manifest)
-    base = make_valid_fixture(manifest, corpus_specs, "1.2.0")
+    base = make_valid_fixture(manifest, corpus_specs, "1.2.1")
 
-    results = run_all_adversarial_mutations(base, "1.2.0", manifest, corpus_specs)
+    results = run_all_adversarial_mutations(base, "1.2.1", manifest, corpus_specs)
     total_checks = 1 + len(results)
-    errs = mod.validate_evidence(base, "1.2.0", manifest, 100_000, corpus_specs=corpus_specs, expected_queries=200)
-    assert errs == [], f"Valid v1.2.0 fixture failed: {errs}"
-    print(f"[1/{total_checks} PASS] Valid complete consistent v1.2.0 fixture accepted (31 canonical gates)")
+    errs = mod.validate_evidence(base, "1.2.1", manifest, 100_000, corpus_specs=corpus_specs, expected_queries=200)
+    assert errs == [], f"Valid v1.2.1 fixture failed: {errs}"
+    print(f"[1/{total_checks} PASS] Valid complete consistent v1.2.1 fixture accepted (31 canonical gates)")
 
-    # Confirm backward-compatibility with historical v1.1.8 bundle format (22 gates)
-    base_v118 = make_valid_fixture(manifest, corpus_specs, "1.1.8")
-    errs_v118 = mod.validate_evidence(base_v118, "1.1.8", manifest, 100_000, corpus_specs=corpus_specs, expected_queries=200)
-    assert errs_v118 == [], f"Backward-compatible v1.1.8 fixture failed: {errs_v118}"
+    # Confirm backward-compatibility with historical v1.1.8 (22 gates) & v1.2.0 (31 gates) bundle formats
+    for hist_ver in ("1.1.8", "1.2.0"):
+        hist_base = make_valid_fixture(manifest, corpus_specs, hist_ver)
+        hist_errs = mod.validate_evidence(hist_base, hist_ver, manifest, 100_000, corpus_specs=corpus_specs, expected_queries=200)
+        assert hist_errs == [], f"Backward-compatible v{hist_ver} fixture failed: {hist_errs}"
 
     for idx, (name, mut_errs) in enumerate(results, start=2):
         assert len(mut_errs) > 0, f"Malformed fixture #{idx-1} ('{name}') WAS INCORRECTLY ACCEPTED!"
         print(f"[{idx}/{total_checks} PASS] Malformed #{idx-1}: {name} rejected ({len(mut_errs)} err)")
 
-    prop_count = run_invariant_property_tests(base, "1.2.0", manifest, corpus_specs)
+    prop_count = run_invariant_property_tests(base, "1.2.1", manifest, corpus_specs)
     print(
-        f"ALL {total_checks} FIXTURE CHECKS (1 valid v1.2.0 + v1.1.8 compat + {len(results)} malformed) + "
+        f"ALL {total_checks} FIXTURE CHECKS (1 valid v1.2.1 + v1.1.8/v1.2.0 compat + {len(results)} malformed) + "
         f"{prop_count} INVARIANT/BOUNDARY PROPERTY CHECKS PASSED!"
     )
 

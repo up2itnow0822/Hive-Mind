@@ -658,8 +658,11 @@ impl SourceType {
     }
 }
 
+pub const CANONICAL_VERIFICATION_STATUS: &str = "recorded_origin_unverified_truth";
+pub const REVOKED_VERIFICATION_STATUS: &str = "revoked";
+
 fn default_verification_status() -> String {
-    "recorded_origin_unverified_truth".to_string()
+    CANONICAL_VERIFICATION_STATUS.to_string()
 }
 
 fn default_author_agent() -> String {
@@ -693,9 +696,31 @@ pub struct MemoryProvenance {
     pub revoked_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revoked_reason: Option<String>,
-    /// Always explicitly states origin-only vs user-confirmed vs disputed vs revoked.
+    /// Always explicitly states canonical recorded-origin semantics (`recorded_origin_unverified_truth`)
+    /// or `revoked` when revoked — never stronger unverified factual-truth claims.
     #[serde(default = "default_verification_status")]
     pub verification_status: String,
+}
+
+impl MemoryProvenance {
+    /// Returns true only when `verification_status` matches the canonical trust boundary.
+    pub fn has_canonical_verification_status(&self) -> bool {
+        if self.revoked {
+            self.verification_status == REVOKED_VERIFICATION_STATUS
+        } else {
+            self.verification_status == CANONICAL_VERIFICATION_STATUS
+        }
+    }
+
+    /// Forces `verification_status` to the canonical trust-boundary value so neither
+    /// external adapters nor imported metadata can confer stronger factual-truth claims.
+    pub fn enforce_canonical_verification_status(&mut self) {
+        self.verification_status = if self.revoked {
+            REVOKED_VERIFICATION_STATUS.to_string()
+        } else {
+            CANONICAL_VERIFICATION_STATUS.to_string()
+        };
+    }
 }
 
 impl Default for MemoryProvenance {
@@ -777,6 +802,9 @@ pub struct ScoreBreakdown {
     pub final_bid_score: f32,
     pub relevance_gate: f32,
     pub explanation: String,
+    /// Explicitly distinguishes `"actual_query"` (live recall) from `"hypothetical_self_match"` (inspection).
+    #[serde(default)]
+    pub score_context: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1224,6 +1252,8 @@ pub struct MigrationJobRecord {
     pub status: String,    // "dry_run" | "in_progress" | "completed" | "rolled_back" | "failed"
     pub created_at: i64,
     pub updated_at: i64,
+    #[serde(default)]
+    pub payload_sha256: String,
     pub total_records: usize,
     pub processed_records: usize,
     pub imported_count: usize,

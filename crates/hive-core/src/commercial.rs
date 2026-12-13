@@ -5,7 +5,8 @@ use crate::contradiction::{classify_conflict_pair, ConflictAssessment};
 use crate::embeddings::{cosine_f32, QuantizedVec};
 use crate::engram::{sha256_hex_str, EngramActor};
 use crate::migrate::{
-    contains_credential_or_private_key, export_memories, parse_migration_payload,
+    contradiction_contains_credential, export_memories, parse_migration_payload,
+    portable_engram_contains_credential,
 };
 use crate::node::{HiveNode, IngestRequest};
 use crate::tiers::HardSwitchRequest;
@@ -14,11 +15,11 @@ use crate::types::{
     ContradictionResolutionAction, ContradictionSideBySide, ContradictionStatus, EdgeType,
     EngramCorrectionRequest, EngramDependencyRef, EngramEdge, EngramInspectionDetail,
     EngramListPage, EngramQueryFilter, EngramSummary, HiveError, HiveResult, MemoryKind,
-    MemoryMutationAudit, MemoryTier, MigrationExportResponse, MigrationFormat,
+    MemoryMutationAudit, MemoryProvenance, MemoryTier, MigrationExportResponse, MigrationFormat,
     MigrationImportRequest, MigrationJobRecord, MigrationLossyMapping, PrivacyTier,
     ProvenanceChainNode, ProvenanceInput, ResolveContradictionRequest, RoiArmAggregate,
     RoiPricingAssumptions, RoiSummaryReport, RoiWorkflowComparison, SourceRevocationRecord,
-    SourceType, TierHistoryEntry, UsageTelemetryRecord,
+    SourceType, TierHistoryEntry, UsageTelemetryRecord, REVOKED_VERIFICATION_STATUS,
 };
 
 impl HiveNode {
@@ -220,7 +221,13 @@ impl HiveNode {
             0.5,
             1.0,
         ];
-        let (_, score_breakdown) = actor.compute_bid_with_breakdown(&baseline_feats, &self.theta_fed);
+        let (_, mut score_breakdown) =
+            actor.compute_bid_with_breakdown(&baseline_feats, &self.theta_fed);
+        score_breakdown.score_context = "hypothetical_self_match".to_string();
+        score_breakdown.explanation = format!(
+            "[hypothetical_self_match baseline] {}",
+            score_breakdown.explanation
+        );
 
         let mut dependencies: Vec<EngramDependencyRef> = actor
             .edges
@@ -556,33 +563,64 @@ impl HiveNode {
     }
 
     /// Irreversible hard deletion from RAM, SQLite primary table, FTS5, HNSW, and token index.
+    /// Executes atomically against SQLite BEFORE mutating RAM so persistence failures leave zero
+    /// divergence between memory and durable storage (B11 closure).
     pub fn hard_delete_engram(&mut self, id: &str, actor_name: &str, reason: &str) -> HiveResult<()> {
         let removed = self
             .engrams
-            .remove(id)
+            .get(id)
+            .cloned()
             .ok_or_else(|| HiveError::NotFound(id.to_string()))?;
-        self.hnsw.remove(id);
-        self.token_index.remove(id);
-        for other in self.engrams.values_mut() {
-            let before = other.edges.len();
-            other.edges.retain(|e| e.target_id != id);
-            if other.edges.len() != before {
-                if let Some(store) = &self.store {
-                    let _ = store.upsert_engram(other);
+
+        let mut updated_neighbors: Vec<EngramActor> = Vec::new();
+        for (oid, other) in &self.engrams {
+            if oid == id {
+                continue;
+            }
+            let has_edge = other.edges.iter().any(|e| e.target_id == id);
+            let has_sup = other.superseded_by.as_deref() == Some(id);
+            if has_edge || has_sup {
+                let mut cloned = other.clone();
+                cloned.edges.retain(|e| e.target_id != id);
+                if cloned.superseded_by.as_deref() == Some(id) {
+                    cloned.superseded_by = None;
                 }
+                updated_neighbors.push(cloned);
             }
         }
+
+        let audit = MemoryMutationAudit {
+            id: uuid::Uuid::new_v4().to_string(),
+            timestamp: now_unix_secs(),
+            engram_id: id.to_string(),
+            action: "hard_delete".to_string(),
+            actor: actor_name.to_string(),
+            reason: reason.to_string(),
+            before_summary: Some(format!(
+                "source={} tier={}",
+                removed.provenance.source_id,
+                removed.tier.as_str()
+            )),
+            after_summary: Some("permanently_deleted".into()),
+        };
+
         if let Some(store) = &self.store {
-            store.delete_engram_hard(id)?;
+            let neighbor_refs: Vec<&EngramActor> = updated_neighbors.iter().collect();
+            store.hard_delete_engram_atomic(id, &neighbor_refs, &audit)?;
         }
-        self.record_mutation_audit(
-            id,
-            "hard_delete",
-            actor_name,
-            reason,
-            Some(format!("source={} tier={}", removed.provenance.source_id, removed.tier.as_str())),
-            Some("permanently_deleted".into()),
-        )?;
+
+        // Only mutate in-memory state AFTER durable SQLite transaction commits.
+        self.engrams.remove(id);
+        self.hnsw.remove(id);
+        self.token_index.remove(id);
+        for neighbor in updated_neighbors {
+            let nid = neighbor.id.clone();
+            self.engrams.insert(nid, neighbor);
+        }
+        self.mutation_audit.insert(0, audit);
+        if self.mutation_audit.len() > 1024 {
+            self.mutation_audit.truncate(1024);
+        }
         self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
         Ok(())
     }
@@ -731,7 +769,51 @@ impl HiveNode {
         items
     }
 
-    /// Resolves (or reverses resolution of) a contradiction while preserving all competing evidence.
+    /// Returns any active superseding memory ID for `engram_id` owned by a contradiction
+    /// OTHER than `exclude_conflict_id` (ensures reversal is strictly ownership-aware; B07 closure).
+    fn effective_superseder_excluding(
+        &self,
+        engram_id: &str,
+        exclude_conflict_id: &str,
+    ) -> Option<String> {
+        let mut best: Option<(i64, String)> = None;
+        for c in self.contradictions.values() {
+            if c.id == exclude_conflict_id {
+                continue;
+            }
+            let ts = c.resolved_at.unwrap_or(c.detected_at);
+            match c.status {
+                ContradictionStatus::Superseded => {
+                    if let Some(ref w) = c.winning_engram_id {
+                        let loser = if w == &c.engram_a_id {
+                            &c.engram_b_id
+                        } else {
+                            &c.engram_a_id
+                        };
+                        if loser == engram_id {
+                            if best.as_ref().map(|(bts, _)| ts >= *bts).unwrap_or(true) {
+                                best = Some((ts, w.clone()));
+                            }
+                        }
+                    }
+                }
+                ContradictionStatus::Merged => {
+                    if let Some(ref mid) = c.merged_engram_id {
+                        if c.engram_a_id == engram_id || c.engram_b_id == engram_id {
+                            if best.as_ref().map(|(bts, _)| ts >= *bts).unwrap_or(true) {
+                                best = Some((ts, mid.clone()));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        best.map(|(_, sup)| sup)
+    }
+
+    /// Resolves (or reverses resolution of) a contradiction while preserving all competing evidence,
+    /// with ownership-aware reversal and single-transaction atomic SQLite persistence (B07 & B08 closure).
     pub fn resolve_contradiction(
         &mut self,
         id: &str,
@@ -743,15 +825,25 @@ impl HiveNode {
             .cloned()
             .ok_or_else(|| HiveError::NotFound(id.to_string()))?;
         let now = now_unix_secs();
-        let actor_name = req.actor.unwrap_or_else(|| "operator".into());
+        let actor_name = req
+            .actor
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "operator".into());
         let note = req.note.clone().unwrap_or_default();
         let mut updated = existing.clone();
+        let mut updated_engrams: Vec<EngramActor> = Vec::new();
+        let mut audits: Vec<MemoryMutationAudit> = Vec::new();
 
         match req.action {
             ContradictionResolutionAction::Supersede => {
-                let winner = req.winning_engram_id.clone().ok_or_else(|| {
-                    HiveError::InvalidTransition("supersede requires winning_engram_id".into())
-                })?;
+                let winner = req
+                    .winning_engram_id
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| {
+                        HiveError::InvalidTransition("supersede requires winning_engram_id".into())
+                    })?;
                 if winner != existing.engram_a_id && winner != existing.engram_b_id {
                     return Err(HiveError::InvalidTransition(
                         "winning_engram_id must match engram_a_id or engram_b_id".into(),
@@ -762,36 +854,36 @@ impl HiveNode {
                 } else {
                     existing.engram_a_id.clone()
                 };
-                if let Some(loser_actor) = self.engrams.get_mut(&loser) {
-                    loser_actor.superseded_by = Some(winner.clone());
-                    loser_actor.last_activated_at = now;
-                    if let Some(store) = &self.store {
-                        store.upsert_engram(loser_actor)?;
-                    }
+                if let Some(loser_actor) = self.engrams.get(&loser).cloned() {
+                    let mut l = loser_actor;
+                    l.superseded_by = Some(winner.clone());
+                    l.last_activated_at = now;
+                    updated_engrams.push(l);
                 }
-                if let Some(winner_actor) = self.engrams.get_mut(&winner) {
-                    if winner_actor.superseded_by.as_deref() == Some(loser.as_str()) {
-                        winner_actor.superseded_by = None;
+                if let Some(winner_actor) = self.engrams.get(&winner).cloned() {
+                    let mut w = winner_actor;
+                    if w.superseded_by.as_deref() == Some(loser.as_str()) {
+                        w.superseded_by = self.effective_superseder_excluding(&winner, id);
                     }
                     let max_deg = self.controller.profile.max_out_degree;
-                    winner_actor.upsert_edge(loser.clone(), EdgeType::Refines, 0.95, max_deg);
-                    if let Some(store) = &self.store {
-                        store.upsert_engram(winner_actor)?;
-                    }
+                    w.upsert_edge(loser.clone(), EdgeType::Refines, 0.95, max_deg);
+                    updated_engrams.push(w);
                 }
                 updated.status = ContradictionStatus::Superseded;
                 updated.winning_engram_id = Some(winner.clone());
                 updated.resolved_by = Some(actor_name.clone());
                 updated.resolution_note = req.note;
                 updated.resolved_at = Some(now);
-                self.record_mutation_audit(
-                    &loser,
-                    "contradiction_superseded",
-                    &actor_name,
-                    &note,
-                    Some("superseded_by=null".into()),
-                    Some(format!("superseded_by={winner}")),
-                )?;
+                audits.push(MemoryMutationAudit {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    timestamp: now,
+                    engram_id: loser,
+                    action: "contradiction_superseded".into(),
+                    actor: actor_name.clone(),
+                    reason: note.clone(),
+                    before_summary: Some("superseded_by=null".into()),
+                    after_summary: Some(format!("superseded_by={winner}")),
+                });
             }
             ContradictionResolutionAction::Merge => {
                 let merged_text = req
@@ -849,12 +941,10 @@ impl HiveNode {
                 })?;
                 // Mark both competing records superseded by merged record — preserving both intact!
                 for eid in [&existing.engram_a_id, &existing.engram_b_id] {
-                    if let Some(orig) = self.engrams.get_mut(eid) {
+                    if let Some(mut orig) = self.engrams.get(eid).cloned() {
                         orig.superseded_by = Some(merged_actor.id.clone());
                         orig.last_activated_at = now;
-                        if let Some(store) = &self.store {
-                            store.upsert_engram(orig)?;
-                        }
+                        updated_engrams.push(orig);
                     }
                 }
                 updated.status = ContradictionStatus::Merged;
@@ -863,25 +953,32 @@ impl HiveNode {
                 updated.resolved_by = Some(actor_name.clone());
                 updated.resolution_note = req.note;
                 updated.resolved_at = Some(now);
-                self.record_mutation_audit(
-                    &merged_actor.id,
-                    "contradiction_merged",
-                    &actor_name,
-                    &note,
-                    Some(format!("parents={},{}", existing.engram_a_id, existing.engram_b_id)),
-                    Some(format!("merged_id={}", merged_actor.id)),
-                )?;
+                audits.push(MemoryMutationAudit {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    timestamp: now,
+                    engram_id: merged_actor.id.clone(),
+                    action: "contradiction_merged".into(),
+                    actor: actor_name.clone(),
+                    reason: note.clone(),
+                    before_summary: Some(format!(
+                        "parents={},{}",
+                        existing.engram_a_id, existing.engram_b_id
+                    )),
+                    after_summary: Some(format!("merged_id={}", merged_actor.id)),
+                });
             }
             ContradictionResolutionAction::RetainBoth => {
                 for eid in [&existing.engram_a_id, &existing.engram_b_id] {
-                    if let Some(e) = self.engrams.get_mut(eid) {
-                        if e.superseded_by.as_deref() == Some(existing.engram_a_id.as_str())
+                    if let Some(mut e) = self.engrams.get(eid).cloned() {
+                        let owned_by_this = e.superseded_by.as_deref()
+                            == Some(existing.engram_a_id.as_str())
                             || e.superseded_by.as_deref() == Some(existing.engram_b_id.as_str())
-                        {
-                            e.superseded_by = None;
-                            if let Some(store) = &self.store {
-                                store.upsert_engram(e)?;
-                            }
+                            || (existing.merged_engram_id.is_some()
+                                && e.superseded_by == existing.merged_engram_id);
+                        if owned_by_this {
+                            e.superseded_by = self.effective_superseder_excluding(eid, id);
+                            e.last_activated_at = now;
+                            updated_engrams.push(e);
                         }
                     }
                 }
@@ -898,22 +995,55 @@ impl HiveNode {
                 updated.resolved_at = Some(now);
             }
             ContradictionResolutionAction::Reverse => {
+                // Ownership-aware reversal (B07): ONLY modify `superseded_by` if the current
+                // supersession belongs to THIS contradiction, falling back to any other active
+                // independent resolution rather than clearing another conflict's state!
                 for eid in [&existing.engram_a_id, &existing.engram_b_id] {
-                    if let Some(e) = self.engrams.get_mut(eid) {
-                        e.superseded_by = None;
-                        e.last_activated_at = now;
-                        if let Some(store) = &self.store {
-                            store.upsert_engram(e)?;
+                    if let Some(mut e) = self.engrams.get(eid).cloned() {
+                        let owned_by_this = existing
+                            .winning_engram_id
+                            .as_deref()
+                            .is_some_and(|w| e.superseded_by.as_deref() == Some(w))
+                            || existing
+                                .merged_engram_id
+                                .as_deref()
+                                .is_some_and(|m| e.superseded_by.as_deref() == Some(m));
+                        if owned_by_this {
+                            e.superseded_by = self.effective_superseder_excluding(eid, id);
+                            e.last_activated_at = now;
+                            updated_engrams.push(e);
                         }
                     }
                 }
+                // Propagate merged-actor cleanup atomically inside the same SQLite transaction (B08)!
                 if let Some(mid) = existing.merged_engram_id.clone() {
-                    if self.engrams.contains_key(&mid) {
-                        let _ = self.soft_delete_engram(
-                            &mid,
-                            &actor_name,
-                            &format!("reversed merge for contradiction {id}"),
-                        );
+                    if let Some(mut merged) = self.engrams.get(&mid).cloned() {
+                        let from = merged.tier;
+                        merged.deleted_at = Some(now);
+                        merged.is_active = false;
+                        merged.tier = MemoryTier::Archived;
+                        merged.tier_locked = false;
+                        merged.last_tier_change_at = now;
+                        merged.last_activated_at = now;
+                        merged.tier_history.push(TierHistoryEntry {
+                            timestamp: now,
+                            from_tier: from,
+                            to_tier: MemoryTier::Archived,
+                            reason: format!("reversed merge for contradiction {id}"),
+                            actor: actor_name.clone(),
+                            hard_switch: true,
+                        });
+                        updated_engrams.push(merged);
+                        audits.push(MemoryMutationAudit {
+                            id: uuid::Uuid::new_v4().to_string(),
+                            timestamp: now,
+                            engram_id: mid,
+                            action: "soft_delete".into(),
+                            actor: actor_name.clone(),
+                            reason: format!("reversed merge for contradiction {id}"),
+                            before_summary: Some(format!("tier={}", from.as_str())),
+                            after_summary: Some("deleted_at=set active=false".into()),
+                        });
                     }
                 }
                 updated.status = ContradictionStatus::Open;
@@ -922,14 +1052,16 @@ impl HiveNode {
                 updated.resolved_by = Some(actor_name.clone());
                 updated.resolution_note = req.note;
                 updated.resolved_at = Some(now);
-                self.record_mutation_audit(
-                    &existing.engram_a_id,
-                    "contradiction_reversed",
-                    &actor_name,
-                    &note,
-                    Some(existing.status.as_str().into()),
-                    Some("open".into()),
-                )?;
+                audits.push(MemoryMutationAudit {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    timestamp: now,
+                    engram_id: existing.engram_a_id.clone(),
+                    action: "contradiction_reversed".into(),
+                    actor: actor_name.clone(),
+                    reason: note.clone(),
+                    before_summary: Some(existing.status.as_str().into()),
+                    after_summary: Some("open".into()),
+                });
             }
         }
 
@@ -941,8 +1073,23 @@ impl HiveNode {
             winning_engram_id: updated.winning_engram_id.clone(),
             merged_engram_id: updated.merged_engram_id.clone(),
         });
+
+        // Commit ALL affected engrams + contradiction row + audits atomically BEFORE mutating RAM!
         if let Some(store) = &self.store {
-            store.upsert_contradiction(&updated)?;
+            let engram_refs: Vec<&EngramActor> = updated_engrams.iter().collect();
+            store.persist_contradiction_resolution_atomic(&engram_refs, &updated, &audits)?;
+        }
+
+        for actor in updated_engrams {
+            let aid = actor.id.clone();
+            self.engrams.insert(aid, actor.clone());
+            self.sync_secondary_indexes_for(&actor, false);
+        }
+        for audit in audits {
+            self.mutation_audit.insert(0, audit);
+        }
+        if self.mutation_audit.len() > 1024 {
+            self.mutation_audit.truncate(1024);
         }
         self.contradictions.insert(id.to_string(), updated.clone());
         self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
@@ -952,6 +1099,181 @@ impl HiveNode {
     // =========================================================================
     // P1.3: Source Citations, Provenance Chains & Transitive Source Revocation
     // =========================================================================
+
+    /// Single shared provenance-admission policy enforced across BOTH normal ingestion (`ingest`)
+    /// AND cross-agent migration (`import_migration`) (B05 & B06 closure).
+    pub fn check_provenance_admission(
+        &self,
+        prov: &MemoryProvenance,
+        extra_edges: &[EngramEdge],
+    ) -> HiveResult<()> {
+        if !prov.has_canonical_verification_status() {
+            return Err(HiveError::Security(format!(
+                "non-canonical verification_status '{}': only recorded-origin semantics are permitted",
+                prov.verification_status
+            )));
+        }
+        if prov.revoked || self.revoked_sources.contains_key(&prov.source_id) {
+            return Err(HiveError::Security(format!(
+                "source '{}' has been revoked and cannot be admitted",
+                prov.source_id
+            )));
+        }
+
+        let mut visited: HashSet<String> = HashSet::new();
+        let mut queue: VecDeque<String> = VecDeque::new();
+        for pid in &prov.derived_from_ids {
+            if visited.insert(pid.clone()) {
+                queue.push_back(pid.clone());
+            }
+        }
+        for ed in extra_edges {
+            if ed.edge_type == EdgeType::DerivedFrom && visited.insert(ed.target_id.clone()) {
+                queue.push_back(ed.target_id.clone());
+            }
+        }
+        let known_revoked_ids: HashSet<&str> = self
+            .revoked_sources
+            .values()
+            .flat_map(|r| {
+                r.affected_engram_ids
+                    .iter()
+                    .chain(r.derived_engram_ids.iter())
+                    .map(|s| s.as_str())
+            })
+            .collect();
+
+        while let Some(ancestor_id) = queue.pop_front() {
+            if known_revoked_ids.contains(ancestor_id.as_str()) {
+                return Err(HiveError::Security(format!(
+                    "ancestor memory '{ancestor_id}' belongs to a revoked source lineage and cannot be derived from"
+                )));
+            }
+            if let Some(parent) = self.engrams.get(&ancestor_id) {
+                if parent.provenance.revoked
+                    || self.revoked_sources.contains_key(&parent.provenance.source_id)
+                {
+                    return Err(HiveError::Security(format!(
+                        "ancestor memory '{ancestor_id}' comes from revoked source '{}' and cannot be derived from",
+                        parent.provenance.source_id
+                    )));
+                }
+                for gp in &parent.provenance.derived_from_ids {
+                    if visited.insert(gp.clone()) {
+                        queue.push_back(gp.clone());
+                    }
+                }
+                for ed in &parent.edges {
+                    if ed.edge_type == EdgeType::DerivedFrom && visited.insert(ed.target_id.clone()) {
+                        queue.push_back(ed.target_id.clone());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Crash-recovery convergence pass executed on startup (`open_persistent_full`).
+    pub fn reconcile_revoked_sources(&mut self) -> HiveResult<usize> {
+        if self.revoked_sources.is_empty() {
+            return Ok(0);
+        }
+        let now = now_unix_secs();
+        let revoked_source_ids: HashSet<String> = self.revoked_sources.keys().cloned().collect();
+        let mut all_affected: HashSet<String> = self
+            .engrams
+            .values()
+            .filter(|e| {
+                e.provenance.revoked
+                    || revoked_source_ids.contains(&e.provenance.source_id)
+                    || e.source_peer
+                        .as_deref()
+                        .is_some_and(|sp| revoked_source_ids.contains(sp))
+            })
+            .map(|e| e.id.clone())
+            .collect();
+
+        loop {
+            let mut added_any = false;
+            let new_children: Vec<String> = self
+                .engrams
+                .values()
+                .filter(|e| !all_affected.contains(&e.id))
+                .filter(|e| {
+                    e.provenance
+                        .derived_from_ids
+                        .iter()
+                        .any(|pid| all_affected.contains(pid))
+                        || e.edges.iter().any(|ed| {
+                            ed.edge_type == EdgeType::DerivedFrom
+                                && all_affected.contains(&ed.target_id)
+                        })
+                })
+                .map(|e| e.id.clone())
+                .collect();
+            for cid in new_children {
+                if all_affected.insert(cid) {
+                    added_any = true;
+                }
+            }
+            if !added_any {
+                break;
+            }
+        }
+
+        let mut healed: Vec<EngramActor> = Vec::new();
+        for eid in &all_affected {
+            if let Some(actor) = self.engrams.get(eid) {
+                let needs_redaction = !actor.provenance.revoked
+                    || actor.is_active
+                    || actor.provenance.verification_status != REVOKED_VERIFICATION_STATUS
+                    || !actor.content.starts_with("[REVOKED SOURCE:");
+                if needs_redaction {
+                    let mut cloned = actor.clone();
+                    let sid = cloned.provenance.source_id.clone();
+                    cloned.content = format!("[REVOKED SOURCE: {sid}]");
+                    cloned.abstract_form = None;
+                    cloned.source_peer = None;
+                    cloned.tags.clear();
+                    cloned.is_active = false;
+                    cloned.quarantined = true;
+                    cloned.tier_locked = false;
+                    cloned.embedding = vec![0.0; cloned.embedding.len()];
+                    cloned.quantized = QuantizedVec::from_f32(&cloned.embedding);
+                    cloned.provenance.revoked = true;
+                    cloned.provenance.revoked_at = Some(cloned.provenance.revoked_at.unwrap_or(now));
+                    cloned.provenance.revoked_reason = Some(
+                        cloned
+                            .provenance
+                            .revoked_reason
+                            .clone()
+                            .unwrap_or_else(|| "startup_revocation_reconciliation".into()),
+                    );
+                    cloned.provenance.verification_status = REVOKED_VERIFICATION_STATUS.to_string();
+                    cloned.provenance.location = None;
+                    cloned.provenance.source_uri = None;
+                    cloned.provenance.author_agent = "redacted".to_string();
+                    cloned.last_activated_at = now;
+                    healed.push(cloned);
+                }
+            }
+        }
+
+        if !healed.is_empty() {
+            if let Some(store) = &self.store {
+                let refs: Vec<&EngramActor> = healed.iter().collect();
+                store.upsert_engrams_batch(&refs)?;
+            }
+            for actor in &healed {
+                self.engrams.insert(actor.id.clone(), actor.clone());
+            }
+        }
+        for eid in &all_affected {
+            self.hnsw.remove(eid);
+            self.token_index.remove(eid);
+        }
+        Ok(healed.len())
+    }
 
     /// Cycle-safe breadth-first traversal of a memory's full derivation lineage.
     pub fn get_provenance_chain(&self, engram_id: &str) -> HiveResult<Vec<ProvenanceChainNode>> {
@@ -1059,11 +1381,13 @@ impl HiveNode {
         let mut all_ids: Vec<String> = all_affected.into_iter().collect();
         all_ids.sort();
         let mut updated_actors: Vec<EngramActor> = Vec::with_capacity(all_ids.len());
+        let mut audits: Vec<MemoryMutationAudit> = Vec::with_capacity(all_ids.len());
 
         for eid in &all_ids {
-            if let Some(actor) = self.engrams.get_mut(eid) {
+            if let Some(mut actor) = self.engrams.get(eid).cloned() {
                 actor.content = format!("[REVOKED SOURCE: {sid}]");
                 actor.abstract_form = None;
+                actor.source_peer = None;
                 actor.tags.clear();
                 actor.is_active = false;
                 actor.quarantined = true;
@@ -1073,31 +1397,25 @@ impl HiveNode {
                 actor.provenance.revoked = true;
                 actor.provenance.revoked_at = Some(now);
                 actor.provenance.revoked_reason = Some(reason.to_string());
-                actor.provenance.verification_status = "revoked".to_string();
+                actor.provenance.verification_status = REVOKED_VERIFICATION_STATUS.to_string();
                 actor.provenance.location = None;
                 actor.provenance.source_uri = None;
                 actor.provenance.author_agent = "redacted".to_string();
                 actor.last_activated_at = now;
-                updated_actors.push(actor.clone());
+                updated_actors.push(actor);
+                audits.push(MemoryMutationAudit {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    timestamp: now,
+                    engram_id: eid.clone(),
+                    action: "source_revoked".into(),
+                    actor: actor_name.to_string(),
+                    reason: reason.to_string(),
+                    before_summary: Some(format!("source_id={sid}")),
+                    after_summary: Some(
+                        "revoked=true redacted=true purged_from_indexes=true".into(),
+                    ),
+                });
             }
-            self.hnsw.remove(eid);
-            self.token_index.remove(eid);
-        }
-
-        if let Some(store) = &self.store {
-            let refs: Vec<&EngramActor> = updated_actors.iter().collect();
-            store.upsert_engrams_batch(&refs)?;
-        }
-
-        for eid in &all_ids {
-            self.record_mutation_audit(
-                eid,
-                "source_revoked",
-                actor_name,
-                reason,
-                Some(format!("source_id={sid}")),
-                Some("revoked=true redacted=true purged_from_indexes=true".into()),
-            )?;
         }
 
         let rec = SourceRevocationRecord {
@@ -1108,8 +1426,23 @@ impl HiveNode {
             affected_engram_ids: primary_ids,
             derived_engram_ids: derived_ids,
         };
+
         if let Some(store) = &self.store {
-            store.save_revoked_source(&rec)?;
+            let refs: Vec<&EngramActor> = updated_actors.iter().collect();
+            store.persist_revocation_atomic(&rec, &refs, &audits)?;
+        }
+
+        for actor in updated_actors {
+            let eid = actor.id.clone();
+            self.engrams.insert(eid.clone(), actor);
+            self.hnsw.remove(&eid);
+            self.token_index.remove(&eid);
+        }
+        for audit in audits {
+            self.mutation_audit.insert(0, audit);
+        }
+        if self.mutation_audit.len() > 1024 {
+            self.mutation_audit.truncate(1024);
         }
         self.revoked_sources.insert(sid.to_string(), rec.clone());
         self.cached_manifest = None;
@@ -1377,22 +1710,80 @@ impl HiveNode {
 
     pub fn import_migration(&mut self, req: MigrationImportRequest) -> HiveResult<MigrationJobRecord> {
         let now = now_unix_secs();
+        let payload_sha256 = sha256_hex_str(&req.payload);
         let parsed = parse_migration_payload(req.format, &req.payload)?;
         let total_records = parsed.engrams.len();
         let mut lossy_mappings = parsed.lossy_mappings;
 
-        let job_id = req
+        let resume_requested = req
             .resume_job_id
-            .clone()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| format!("mig-{}", uuid::Uuid::new_v4()));
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
 
-        let mut job = self
-            .migration_jobs
-            .get(&job_id)
-            .cloned()
-            .unwrap_or(MigrationJobRecord {
-                job_id: job_id.clone(),
+        let (job_id, mut job) = if let Some(rid) = resume_requested {
+            if let Some(existing) = self.migration_jobs.get(rid).cloned() {
+                if existing.status != "in_progress" {
+                    return Err(HiveError::InvalidTransition(format!(
+                        "cannot resume migration job '{rid}' in status '{}' (must be 'in_progress')",
+                        existing.status
+                    )));
+                }
+                if existing.format != req.format {
+                    return Err(HiveError::Security(format!(
+                        "resume_job_id '{rid}' format mismatch: job={}, request={}",
+                        existing.format.as_str(),
+                        req.format.as_str()
+                    )));
+                }
+                if !existing.payload_sha256.is_empty() && existing.payload_sha256 != payload_sha256 {
+                    return Err(HiveError::Security(format!(
+                        "resume_job_id '{rid}' payload SHA-256 mismatch: expected {}, got {payload_sha256}",
+                        existing.payload_sha256
+                    )));
+                }
+                if existing.total_records != total_records {
+                    return Err(HiveError::Security(format!(
+                        "resume_job_id '{rid}' total_records mismatch: job={}, payload={total_records}",
+                        existing.total_records
+                    )));
+                }
+                (rid.to_string(), existing)
+            } else if req.resume_offset.unwrap_or(0) == 0 {
+                let fresh = MigrationJobRecord {
+                    job_id: rid.to_string(),
+                    format: req.format,
+                    direction: "import".into(),
+                    status: if req.dry_run {
+                        "dry_run".into()
+                    } else {
+                        "in_progress".into()
+                    },
+                    created_at: now,
+                    updated_at: now,
+                    payload_sha256: payload_sha256.clone(),
+                    total_records,
+                    processed_records: 0,
+                    imported_count: 0,
+                    skipped_duplicates: 0,
+                    rejected_secrets_or_revoked: 0,
+                    contradiction_count: 0,
+                    imported_engram_ids: Vec::new(),
+                    imported_contradiction_ids: Vec::new(),
+                    id_mappings: HashMap::new(),
+                    lossy_mappings: Vec::new(),
+                    privacy_widening_blocked: 0,
+                };
+                (rid.to_string(), fresh)
+            } else {
+                return Err(HiveError::NotFound(format!(
+                    "migration resume_job_id '{rid}' not found for non-zero resume_offset"
+                )));
+            }
+        } else {
+            let new_id = format!("mig-{}", uuid::Uuid::new_v4());
+            let fresh = MigrationJobRecord {
+                job_id: new_id.clone(),
                 format: req.format,
                 direction: "import".into(),
                 status: if req.dry_run {
@@ -1402,6 +1793,7 @@ impl HiveNode {
                 },
                 created_at: now,
                 updated_at: now,
+                payload_sha256: payload_sha256.clone(),
                 total_records,
                 processed_records: 0,
                 imported_count: 0,
@@ -1413,21 +1805,127 @@ impl HiveNode {
                 id_mappings: HashMap::new(),
                 lossy_mappings: Vec::new(),
                 privacy_widening_blocked: 0,
-            });
+            };
+            (new_id, fresh)
+        };
 
-        let start_offset = req.resume_offset.unwrap_or(job.processed_records).min(total_records);
+        let start_offset = match req.resume_offset {
+            Some(off) if resume_requested.is_some() && off != job.processed_records => {
+                return Err(HiveError::InvalidTransition(format!(
+                    "resume_offset ({off}) disagrees with persisted job.processed_records ({})",
+                    job.processed_records
+                )));
+            }
+            Some(off) => off.min(total_records),
+            None => job.processed_records.min(total_records),
+        };
         let batch_cap = req.max_items_per_batch.unwrap_or(total_records).max(1);
         let end_offset = start_offset.saturating_add(batch_cap).min(total_records);
 
-        let mut existing_digest_keys: HashSet<(String, String)> = self
-            .engrams
-            .values()
-            .filter(|e| e.deleted_at.is_none())
-            .map(|e| (e.provenance.content_digest.clone(), e.provenance.source_id.clone()))
-            .collect();
+        // Full-bundle transitive revocation closure (B05) BEFORE chunk processing.
+        let mut bundle_revoked_ids: HashSet<String> = HashSet::new();
+        for item in &parsed.engrams {
+            let mut probe_prov = item.provenance.clone();
+            if req.format != MigrationFormat::HivePortableV1 {
+                probe_prov.enforce_canonical_verification_status();
+            }
+            if item.provenance.revoked
+                || self.revoked_sources.contains_key(&item.provenance.source_id)
+                || self
+                    .check_provenance_admission(&probe_prov, &item.edges)
+                    .is_err()
+            {
+                if !item.id.trim().is_empty() {
+                    bundle_revoked_ids.insert(item.id.clone());
+                }
+            }
+        }
+        loop {
+            let mut added = false;
+            for item in &parsed.engrams {
+                if item.id.trim().is_empty() || bundle_revoked_ids.contains(&item.id) {
+                    continue;
+                }
+                let derived_from_revoked = item
+                    .provenance
+                    .derived_from_ids
+                    .iter()
+                    .any(|pid| bundle_revoked_ids.contains(pid))
+                    || item.edges.iter().any(|ed| {
+                        ed.edge_type == EdgeType::DerivedFrom
+                            && bundle_revoked_ids.contains(&ed.target_id)
+                    });
+                if derived_from_revoked {
+                    bundle_revoked_ids.insert(item.id.clone());
+                    added = true;
+                }
+            }
+            if !added {
+                break;
+            }
+        }
+
+        // Precompute COMPLETE deterministic `id_mappings` across 0..total_records (B10).
+        let mut complete_id_map: HashMap<String, String> = job.id_mappings.clone();
+        let mut reserved_ids: HashSet<String> = self.engrams.keys().cloned().collect();
+        for assigned in complete_id_map.values() {
+            reserved_ids.insert(assigned.clone());
+        }
+        for (idx, item) in parsed.engrams.iter().enumerate() {
+            let raw_id = item.id.trim();
+            if raw_id.is_empty() || complete_id_map.contains_key(raw_id) {
+                continue;
+            }
+            let digest = if item.provenance.content_digest.is_empty() {
+                sha256_hex_str(&item.content)
+            } else {
+                item.provenance.content_digest.clone()
+            };
+            let assigned = if let Some(existing) = self.engrams.get(raw_id) {
+                if existing.deleted_at.is_none() && existing.provenance.content_digest == digest {
+                    raw_id.to_string()
+                } else {
+                    let mut nonce = 0u32;
+                    loop {
+                        let cand = format!(
+                            "mig-{}",
+                            &sha256_hex_str(&format!("{job_id}:{idx}:{raw_id}:{nonce}"))[..24]
+                        );
+                        if !reserved_ids.contains(&cand) {
+                            break cand;
+                        }
+                        nonce += 1;
+                    }
+                }
+            } else if !reserved_ids.contains(raw_id) {
+                raw_id.to_string()
+            } else {
+                format!(
+                    "mig-{}",
+                    &sha256_hex_str(&format!("{job_id}:{idx}:{raw_id}"))[..24]
+                )
+            };
+            reserved_ids.insert(assigned.clone());
+            complete_id_map.insert(raw_id.to_string(), assigned);
+        }
+
+        let mut existing_digest_keys: HashSet<(String, String)> =
+            if req.format == MigrationFormat::HivePortableV1 {
+                HashSet::new()
+            } else {
+                self.engrams
+                    .values()
+                    .filter(|e| e.deleted_at.is_none())
+                    .map(|e| {
+                        (
+                            e.provenance.content_digest.clone(),
+                            e.provenance.source_id.clone(),
+                        )
+                    })
+                    .collect()
+            };
 
         let mut pending_actors: Vec<EngramActor> = Vec::new();
-        let mut pending_edges: Vec<(String, Vec<EngramEdge>)> = Vec::new();
         let mut batch_imported_ids: Vec<String> = Vec::new();
 
         for (idx, mut item) in parsed
@@ -1439,14 +1937,8 @@ impl HiveNode {
         {
             job.processed_records += 1;
 
-            // 1. Refuse credentials, tokens, and private keys
-            if contains_credential_or_private_key(&item.content)
-                || item
-                    .abstract_form
-                    .as_deref()
-                    .is_some_and(contains_credential_or_private_key)
-                || contains_credential_or_private_key(&item.provenance.source_id)
-            {
+            // 1. Complete serialized credential scan (B04)
+            if portable_engram_contains_credential(&item)? {
                 job.rejected_secrets_or_revoked += 1;
                 lossy_mappings.push(MigrationLossyMapping {
                     source_ref: if item.id.is_empty() {
@@ -1454,29 +1946,44 @@ impl HiveNode {
                     } else {
                         item.id.clone()
                     },
-                    field: "content".into(),
-                    reason: "refused credential or private-key material during migration".into(),
+                    field: "serialized_record".into(),
+                    reason: "refused credential or private-key material across serialized fields during migration".into(),
                 });
                 continue;
             }
 
-            // 2. Refuse revoked sources
-            if self.revoked_sources.contains_key(&item.provenance.source_id)
-                || item.provenance.revoked
+            // 2. Canonical trust-boundary verification status (B06)
+            if req.format == MigrationFormat::HivePortableV1
+                && !item.provenance.has_canonical_verification_status()
+            {
+                return Err(HiveError::Security(format!(
+                    "portable engram '{}' carries non-canonical verification_status '{}'",
+                    item.id, item.provenance.verification_status
+                )));
+            }
+            item.provenance.enforce_canonical_verification_status();
+
+            // 3. Shared full-lineage revocation policy (B05)
+            let revoked_by_bundle =
+                !item.id.trim().is_empty() && bundle_revoked_ids.contains(&item.id);
+            if revoked_by_bundle
+                || self
+                    .check_provenance_admission(&item.provenance, &item.edges)
+                    .is_err()
             {
                 job.rejected_secrets_or_revoked += 1;
                 lossy_mappings.push(MigrationLossyMapping {
                     source_ref: item.id.clone(),
-                    field: "provenance.source_id".into(),
+                    field: "provenance".into(),
                     reason: format!(
-                        "refused memory from revoked source '{}'",
+                        "refused memory from revoked source or revoked ancestry ('{}')",
                         item.provenance.source_id
                     ),
                 });
                 continue;
             }
 
-            // 3. Enforce strict privacy non-widening ceiling
+            // 4. Enforce strict privacy non-widening ceiling
             let mut privacy_tier = item.privacy_tier;
             if let Some(ceiling) = req.max_privacy_tier {
                 if privacy_rank(privacy_tier) > privacy_rank(ceiling) {
@@ -1494,7 +2001,7 @@ impl HiveNode {
                 }
             }
 
-            // 4. Duplicate detection & idempotent re-import
+            // 5. Duplicate detection & idempotent re-import
             let digest = if item.provenance.content_digest.is_empty() {
                 sha256_hex_str(&item.content)
             } else {
@@ -1506,7 +2013,9 @@ impl HiveNode {
                     .engrams
                     .get(&item.id)
                     .is_some_and(|ex| ex.deleted_at.is_none() && ex.provenance.content_digest == digest);
-            if exact_id_dup || existing_digest_keys.contains(&dup_key) {
+            let external_dup = req.format != MigrationFormat::HivePortableV1
+                && existing_digest_keys.contains(&dup_key);
+            if exact_id_dup || external_dup {
                 job.skipped_duplicates += 1;
                 if !item.id.trim().is_empty() {
                     job.id_mappings
@@ -1515,12 +2024,17 @@ impl HiveNode {
                 }
                 continue;
             }
-            existing_digest_keys.insert(dup_key);
+            if req.format != MigrationFormat::HivePortableV1 {
+                existing_digest_keys.insert(dup_key);
+            }
 
-            let assigned_id = if !item.id.trim().is_empty() && !self.engrams.contains_key(&item.id) {
-                item.id.clone()
+            let assigned_id = if !item.id.trim().is_empty() {
+                complete_id_map
+                    .get(&item.id)
+                    .cloned()
+                    .unwrap_or_else(|| item.id.clone())
             } else {
-                uuid::Uuid::new_v4().to_string()
+                format!("mig-{}", uuid::Uuid::new_v4())
             };
             if !item.id.trim().is_empty() {
                 job.id_mappings.insert(item.id.clone(), assigned_id.clone());
@@ -1533,8 +2047,16 @@ impl HiveNode {
 
             let vec = self.embedder.embed(&item.content);
             let abstract_form = match item.abstract_form.take() {
-                Some(a) => Some(self.sentry.scrub(&a).0),
-                None if privacy_tier != PrivacyTier::LocalOnly => {
+                Some(a) => {
+                    if req.format == MigrationFormat::HivePortableV1 {
+                        Some(a)
+                    } else {
+                        Some(self.sentry.scrub(&a).0)
+                    }
+                }
+                None if privacy_tier != PrivacyTier::LocalOnly
+                    && req.format != MigrationFormat::HivePortableV1 =>
+                {
                     Some(self.sentry.scrub(&item.content).0)
                 }
                 None => None,
@@ -1561,7 +2083,9 @@ impl HiveNode {
             actor.quarantined = item.quarantined;
             actor.is_active = item.is_active;
             actor.deleted_at = item.deleted_at;
-            actor.superseded_by = item.superseded_by;
+            actor.superseded_by = item
+                .superseded_by
+                .map(|sup| complete_id_map.get(&sup).cloned().unwrap_or(sup));
             actor.created_at = item.created_at;
             actor.last_activated_at = item.last_activated_at;
             actor.last_tier_change_at = item.last_tier_change_at;
@@ -1569,98 +2093,99 @@ impl HiveNode {
             actor.tier_history = item.tier_history;
             actor.provenance = item.provenance;
             actor.provenance.content_digest = digest;
-
-            if !item.edges.is_empty() {
-                pending_edges.push((assigned_id.clone(), item.edges));
+            actor.provenance.enforce_canonical_verification_status();
+            for pid in &mut actor.provenance.derived_from_ids {
+                if let Some(mapped) = complete_id_map.get(pid) {
+                    *pid = mapped.clone();
+                }
             }
+            // EXACT lossless edge restoration (B02): preserve exact target_id, edge_type,
+            // weight (including weak < 0.08 edges), and historical updated_at timestamp!
+            actor.edges = item
+                .edges
+                .into_iter()
+                .map(|mut ed| {
+                    if let Some(mapped) = complete_id_map.get(&ed.target_id) {
+                        ed.target_id = mapped.clone();
+                    }
+                    ed
+                })
+                .collect();
+
             batch_imported_ids.push(assigned_id.clone());
             job.imported_engram_ids.push(assigned_id);
             pending_actors.push(actor);
         }
 
-        if !req.dry_run {
-            for mut actor in pending_actors {
-                let id = actor.id.clone();
-                for pid in &mut actor.provenance.derived_from_ids {
-                    if let Some(mapped) = job.id_mappings.get(pid) {
-                        *pid = mapped.clone();
-                    }
+        let mut pending_contradictions: Vec<ContradictionResolution> = Vec::new();
+        let completed = end_offset >= total_records;
+        if !req.dry_run && completed {
+            let batch_id_set: HashSet<&str> =
+                batch_imported_ids.iter().map(|s| s.as_str()).collect();
+            for mut c in parsed.contradictions {
+                if contradiction_contains_credential(&c)? {
+                    job.rejected_secrets_or_revoked += 1;
+                    lossy_mappings.push(MigrationLossyMapping {
+                        source_ref: c.id.clone(),
+                        field: "contradiction".into(),
+                        reason: "refused contradiction containing credential/private-key material".into(),
+                    });
+                    continue;
                 }
-                if let Some(ref sup) = actor.superseded_by {
-                    if let Some(mapped) = job.id_mappings.get(sup) {
-                        actor.superseded_by = Some(mapped.clone());
-                    }
-                }
-                self.engrams.insert(id, actor);
-            }
-            let max_deg = self.controller.profile.max_out_degree;
-            for (eid, edges) in pending_edges {
-                if let Some(actor) = self.engrams.get_mut(&eid) {
-                    for ed in edges {
-                        let target = job
-                            .id_mappings
-                            .get(&ed.target_id)
+                c.engram_a_id = complete_id_map
+                    .get(&c.engram_a_id)
+                    .cloned()
+                    .unwrap_or(c.engram_a_id);
+                c.engram_b_id = complete_id_map
+                    .get(&c.engram_b_id)
+                    .cloned()
+                    .unwrap_or(c.engram_b_id);
+                if let Some(ref w) = c.winning_engram_id {
+                    c.winning_engram_id = Some(
+                        complete_id_map
+                            .get(w)
                             .cloned()
-                            .unwrap_or(ed.target_id);
-                        actor.upsert_edge(target, ed.edge_type, ed.weight, max_deg);
-                    }
+                            .unwrap_or_else(|| w.clone()),
+                    );
                 }
-            }
-            for eid in &batch_imported_ids {
-                if let Some(actor) = self.engrams.get(eid).cloned() {
-                    self.sync_secondary_indexes_for(&actor, true);
+                if let Some(ref m) = c.merged_engram_id {
+                    c.merged_engram_id = Some(
+                        complete_id_map
+                            .get(m)
+                            .cloned()
+                            .unwrap_or_else(|| m.clone()),
+                    );
                 }
-            }
-            if let Some(store) = &self.store {
-                let batch_refs: Vec<&EngramActor> = batch_imported_ids
-                    .iter()
-                    .filter_map(|eid| self.engrams.get(eid))
-                    .collect();
-                store.upsert_engrams_batch(&batch_refs)?;
-            }
-
-            if end_offset >= total_records {
-                for mut c in parsed.contradictions {
-                    c.engram_a_id = job
-                        .id_mappings
-                        .get(&c.engram_a_id)
-                        .cloned()
-                        .unwrap_or(c.engram_a_id);
-                    c.engram_b_id = job
-                        .id_mappings
-                        .get(&c.engram_b_id)
-                        .cloned()
-                        .unwrap_or(c.engram_b_id);
-                    if let Some(ref w) = c.winning_engram_id {
-                        c.winning_engram_id = Some(
-                            job.id_mappings
+                for h in &mut c.history {
+                    if let Some(ref w) = h.winning_engram_id {
+                        h.winning_engram_id = Some(
+                            complete_id_map
                                 .get(w)
                                 .cloned()
                                 .unwrap_or_else(|| w.clone()),
                         );
                     }
-                    if let Some(ref m) = c.merged_engram_id {
-                        c.merged_engram_id = Some(
-                            job.id_mappings
+                    if let Some(ref m) = h.merged_engram_id {
+                        h.merged_engram_id = Some(
+                            complete_id_map
                                 .get(m)
                                 .cloned()
                                 .unwrap_or_else(|| m.clone()),
                         );
                     }
-                    if !self.contradictions.contains_key(&c.id) {
-                        if let Some(store) = &self.store {
-                            store.upsert_contradiction(&c)?;
-                        }
-                        job.imported_contradiction_ids.push(c.id.clone());
-                        job.contradiction_count += 1;
-                        self.contradictions.insert(c.id.clone(), c);
-                    }
+                }
+                let a_present = self.engrams.contains_key(&c.engram_a_id)
+                    || batch_id_set.contains(c.engram_a_id.as_str());
+                let b_present = self.engrams.contains_key(&c.engram_b_id)
+                    || batch_id_set.contains(c.engram_b_id.as_str());
+                if a_present && b_present && !self.contradictions.contains_key(&c.id) {
+                    job.imported_contradiction_ids.push(c.id.clone());
+                    job.contradiction_count += 1;
+                    pending_contradictions.push(c);
                 }
             }
-            self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
         }
 
-        let completed = end_offset >= total_records;
         job.updated_at = now_unix_secs();
         job.lossy_mappings.extend(lossy_mappings);
         job.status = if req.dry_run {
@@ -1673,9 +2198,21 @@ impl HiveNode {
 
         if !req.dry_run {
             if let Some(store) = &self.store {
-                store.upsert_migration_job(&job)?;
+                let actor_refs: Vec<&EngramActor> = pending_actors.iter().collect();
+                let contra_refs: Vec<&ContradictionResolution> =
+                    pending_contradictions.iter().collect();
+                store.persist_migration_batch_atomic(&actor_refs, &contra_refs, &job)?;
+            }
+            for actor in pending_actors {
+                let id = actor.id.clone();
+                self.engrams.insert(id, actor.clone());
+                self.sync_secondary_indexes_for(&actor, true);
+            }
+            for c in pending_contradictions {
+                self.contradictions.insert(c.id.clone(), c);
             }
             self.migration_jobs.insert(job.job_id.clone(), job.clone());
+            self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
         }
         Ok(job)
     }
@@ -1700,34 +2237,83 @@ impl HiveNode {
                 "migration job '{job_id}' was a dry run and cannot be rolled back"
             )));
         }
+
+        let imported_set: HashSet<&str> =
+            job.imported_engram_ids.iter().map(|s| s.as_str()).collect();
+        let mut updated_survivors: Vec<EngramActor> = Vec::new();
+        for (oid, other) in &self.engrams {
+            if imported_set.contains(oid.as_str()) {
+                continue;
+            }
+            let has_edge = other
+                .edges
+                .iter()
+                .any(|e| imported_set.contains(e.target_id.as_str()));
+            let has_sup = other
+                .superseded_by
+                .as_deref()
+                .is_some_and(|s| imported_set.contains(s));
+            if has_edge || has_sup {
+                let mut cloned = other.clone();
+                cloned
+                    .edges
+                    .retain(|e| !imported_set.contains(e.target_id.as_str()));
+                if cloned
+                    .superseded_by
+                    .as_deref()
+                    .is_some_and(|s| imported_set.contains(s))
+                {
+                    cloned.superseded_by = None;
+                }
+                updated_survivors.push(cloned);
+            }
+        }
+
+        job.status = "rolled_back".into();
+        job.updated_at = now_unix_secs();
+        let audit = MemoryMutationAudit {
+            id: uuid::Uuid::new_v4().to_string(),
+            timestamp: job.updated_at,
+            engram_id: job_id.to_string(),
+            action: "migration_rollback".into(),
+            actor: actor_name.to_string(),
+            reason: format!(
+                "rolled back {} imported memories and {} contradictions",
+                job.imported_engram_ids.len(),
+                job.imported_contradiction_ids.len()
+            ),
+            before_summary: None,
+            after_summary: Some("rolled_back=true".into()),
+        };
+
+        if let Some(store) = &self.store {
+            let survivor_refs: Vec<&EngramActor> = updated_survivors.iter().collect();
+            store.rollback_migration_atomic(
+                &job.imported_engram_ids,
+                &survivor_refs,
+                &job.imported_contradiction_ids,
+                &job,
+                &audit,
+            )?;
+        }
+
         for eid in &job.imported_engram_ids {
             self.engrams.remove(eid);
             self.hnsw.remove(eid);
             self.token_index.remove(eid);
-            if let Some(store) = &self.store {
-                store.delete_engram_hard(eid)?;
-            }
+        }
+        for survivor in updated_survivors {
+            let sid = survivor.id.clone();
+            self.engrams.insert(sid, survivor);
         }
         for cid in &job.imported_contradiction_ids {
             self.contradictions.remove(cid);
-            if let Some(store) = &self.store {
-                store.delete_contradiction(cid)?;
-            }
-        }
-        job.status = "rolled_back".into();
-        job.updated_at = now_unix_secs();
-        if let Some(store) = &self.store {
-            store.upsert_migration_job(&job)?;
         }
         self.migration_jobs.insert(job.job_id.clone(), job.clone());
-        self.record_mutation_audit(
-            job_id,
-            "migration_rollback",
-            actor_name,
-            &format!("rolled back {} imported memories", job.imported_engram_ids.len()),
-            None,
-            Some("rolled_back=true".into()),
-        )?;
+        self.mutation_audit.insert(0, audit);
+        if self.mutation_audit.len() > 1024 {
+            self.mutation_audit.truncate(1024);
+        }
         self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
         Ok(job)
     }
@@ -2338,6 +2924,612 @@ mod tests {
         assert!(!dst.engrams.contains_key("m0-1"));
         let (h, t, f) = dst.secondary_index_presence("m0-1").unwrap();
         assert!(!h && !t && !f);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v121_hard_delete_rolls_back_atomically_on_persistence_fault() {
+        let dir = std::env::temp_dir().join(format!("hive-v121-hd-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("node.db");
+
+        let mut node = HiveNode::open_persistent("hd-fault", &db_path).unwrap();
+        let a = node
+            .ingest(IngestRequest {
+                content: "Parent service depends on Redis cache cluster".into(),
+                kind: MemoryKind::Fact,
+                tier: MemoryTier::Long,
+                privacy_tier: PrivacyTier::LocalOnly,
+                tags: vec!["cache".into()],
+                importance: 7,
+                ..Default::default()
+            })
+            .unwrap();
+        let b = node
+            .ingest(IngestRequest {
+                content: "Redis cache cluster runs on port 6379".into(),
+                kind: MemoryKind::Fact,
+                tier: MemoryTier::Long,
+                privacy_tier: PrivacyTier::LocalOnly,
+                tags: vec!["cache".into()],
+                importance: 7,
+                ..Default::default()
+            })
+            .unwrap();
+        node.link_engrams(&a.id, &b.id, EdgeType::Causes, 0.9).unwrap();
+        let detail = node.inspect_engram(&a.id).unwrap();
+        assert_eq!(detail.score_breakdown.score_context, "hypothetical_self_match");
+
+        // Inject a SQLite persistence fault on neighbor update during hard delete (B11)
+        let raw_conn = rusqlite::Connection::open(&db_path).unwrap();
+        raw_conn
+            .execute_batch(
+                "CREATE TRIGGER fail_engram_update BEFORE UPDATE ON engrams
+                 BEGIN SELECT RAISE(ABORT, 'injected_neighbor_persist_fault'); END;",
+            )
+            .unwrap();
+
+        let err = node.hard_delete_engram(&b.id, "tester", "fault test");
+        assert!(err.is_err(), "hard_delete must propagate neighbor persistence failure");
+        // Zero RAM/SQLite divergence: B must still exist and A must still keep its edge to B!
+        assert!(node.engrams.contains_key(&b.id));
+        assert!(node.engrams[&a.id].edges.iter().any(|e| e.target_id == b.id));
+        let (h, t, f) = node.secondary_index_presence(&b.id).unwrap();
+        assert!(h && t && f);
+
+        raw_conn.execute_batch("DROP TRIGGER fail_engram_update;").unwrap();
+        drop(raw_conn);
+
+        node.hard_delete_engram(&b.id, "tester", "clean delete").unwrap();
+        assert!(!node.engrams.contains_key(&b.id));
+        assert!(node.engrams[&a.id].edges.iter().all(|e| e.target_id != b.id));
+        let (h2, t2, f2) = node.secondary_index_presence(&b.id).unwrap();
+        assert!(!h2 && !t2 && !f2);
+
+        // True cold restart verification via Weak::strong_count == 0
+        let arc_node = std::sync::Arc::new(node);
+        let weak_node = std::sync::Arc::downgrade(&arc_node);
+        drop(arc_node);
+        assert_eq!(weak_node.strong_count(), 0);
+
+        let reopened = HiveNode::open_persistent("hd-fault", &db_path).unwrap();
+        assert!(!reopened.engrams.contains_key(&b.id));
+        assert!(reopened.engrams[&a.id].edges.iter().all(|e| e.target_id != b.id));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v121_contradiction_ownership_aware_reversal_and_fault_atomicity() {
+        let dir = std::env::temp_dir().join(format!("hive-v121-ctr-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("node.db");
+
+        let mut node = HiveNode::open_persistent("ctr-node", &db_path).unwrap();
+        let a = node
+            .ingest(IngestRequest {
+                content: "Database pool max_connections = 50 for checkout service".into(),
+                kind: MemoryKind::Fact,
+                tier: MemoryTier::Long,
+                privacy_tier: PrivacyTier::LocalOnly,
+                tags: vec!["db".into(), "checkout".into()],
+                importance: 8,
+                ..Default::default()
+            })
+            .unwrap();
+        let b = node
+            .ingest(IngestRequest {
+                content: "Database pool max_connections = 200 for checkout service".into(),
+                kind: MemoryKind::Fact,
+                tier: MemoryTier::Long,
+                privacy_tier: PrivacyTier::LocalOnly,
+                tags: vec!["db".into(), "checkout".into()],
+                importance: 8,
+                ..Default::default()
+            })
+            .unwrap();
+        let c = node
+            .ingest(IngestRequest {
+                content: "Database pool max_connections = 350 for checkout service".into(),
+                kind: MemoryKind::Fact,
+                tier: MemoryTier::Long,
+                privacy_tier: PrivacyTier::LocalOnly,
+                tags: vec!["db".into(), "checkout".into()],
+                importance: 8,
+                ..Default::default()
+            })
+            .unwrap();
+        node.scan_contradictions().unwrap();
+
+        let cid_ab = node
+            .contradictions
+            .values()
+            .find(|r| {
+                (r.engram_a_id == a.id && r.engram_b_id == b.id)
+                    || (r.engram_a_id == b.id && r.engram_b_id == a.id)
+            })
+            .unwrap()
+            .id
+            .clone();
+        let cid_ac = node
+            .contradictions
+            .values()
+            .find(|r| {
+                (r.engram_a_id == a.id && r.engram_b_id == c.id)
+                    || (r.engram_a_id == c.id && r.engram_b_id == a.id)
+            })
+            .unwrap()
+            .id
+            .clone();
+
+        // 1. Supersede (A, B) with winner B -> A.superseded_by = Some(B)
+        node.resolve_contradiction(
+            &cid_ab,
+            ResolveContradictionRequest {
+                action: ContradictionResolutionAction::Supersede,
+                winning_engram_id: Some(b.id.clone()),
+                merged_content: None,
+                note: Some("B supersedes A".into()),
+                actor: Some("op".into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(node.engrams[&a.id].superseded_by.as_deref(), Some(b.id.as_str()));
+
+        // 2. Merge (A, C) into M -> A.superseded_by = Some(M), C.superseded_by = Some(M)
+        let merged = node
+            .resolve_contradiction(
+                &cid_ac,
+                ResolveContradictionRequest {
+                    action: ContradictionResolutionAction::Merge,
+                    winning_engram_id: None,
+                    merged_content: Some("Checkout DB pool max_connections = 350 with surge headroom".into()),
+                    note: Some("merge A and C".into()),
+                    actor: Some("op".into()),
+                },
+            )
+            .unwrap();
+        let merged_id = merged.merged_engram_id.clone().unwrap();
+        assert_eq!(node.engrams[&a.id].superseded_by.as_deref(), Some(merged_id.as_str()));
+
+        // 3. Reverse (A, B): MUST NOT disturb (A, C)'s winner/supersession on shared parent A (B07)!
+        node.resolve_contradiction(
+            &cid_ab,
+            ResolveContradictionRequest {
+                action: ContradictionResolutionAction::Reverse,
+                winning_engram_id: None,
+                merged_content: None,
+                note: Some("reverse AB only".into()),
+                actor: Some("op".into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(node.contradictions[&cid_ab].status, ContradictionStatus::Open);
+        assert_eq!(node.contradictions[&cid_ac].status, ContradictionStatus::Merged);
+        assert_eq!(
+            node.engrams[&a.id].superseded_by.as_deref(),
+            Some(merged_id.as_str()),
+            "reversing unrelated (A,B) MUST NOT clear (A,C)'s supersession on shared parent A"
+        );
+        assert!(node.engrams[&merged_id].is_active && node.engrams[&merged_id].deleted_at.is_none());
+
+        // 4. Controlled persistence failure while reversing (A, C) MUST fail atomically (B08)!
+        let raw_conn = rusqlite::Connection::open(&db_path).unwrap();
+        raw_conn
+            .execute_batch(
+                "CREATE TRIGGER fail_merge_reverse BEFORE UPDATE ON engrams
+                 BEGIN SELECT RAISE(ABORT, 'injected_reverse_fault'); END;",
+            )
+            .unwrap();
+        let rev_err = node.resolve_contradiction(
+            &cid_ac,
+            ResolveContradictionRequest {
+                action: ContradictionResolutionAction::Reverse,
+                winning_engram_id: None,
+                merged_content: None,
+                note: Some("should fail atomically".into()),
+                actor: Some("op".into()),
+            },
+        );
+        assert!(rev_err.is_err(), "reversal MUST propagate merged-actor cleanup persistence error");
+        assert_eq!(node.contradictions[&cid_ac].status, ContradictionStatus::Merged);
+        assert!(node.engrams[&merged_id].deleted_at.is_none());
+        assert_eq!(node.engrams[&a.id].superseded_by.as_deref(), Some(merged_id.as_str()));
+
+        raw_conn.execute_batch("DROP TRIGGER fail_merge_reverse;").unwrap();
+        drop(raw_conn);
+
+        // 5. Clean reversal succeeds atomically, soft-deleting M and clearing A/C
+        node.resolve_contradiction(
+            &cid_ac,
+            ResolveContradictionRequest {
+                action: ContradictionResolutionAction::Reverse,
+                winning_engram_id: None,
+                merged_content: None,
+                note: Some("clean reverse AC".into()),
+                actor: Some("op".into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(node.contradictions[&cid_ac].status, ContradictionStatus::Open);
+        assert!(node.engrams[&merged_id].deleted_at.is_some());
+        assert!(node.engrams[&a.id].superseded_by.is_none());
+        let (mh, mt, mf) = node.secondary_index_presence(&merged_id).unwrap();
+        assert!(!mh && !mt && !mf);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v121_provenance_canonical_trust_shared_import_admission_and_crash_recovery() {
+        let dir = std::env::temp_dir().join(format!("hive-v121-prov-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("node.db");
+
+        let mut node = HiveNode::open_persistent("prov-node", &db_path).unwrap();
+        // 3-generation lineage: S -> M1 -> M2 -> M3
+        let m1 = node
+            .ingest(IngestRequest {
+                content: "Primary claim from compromised vendor briefing ALPHA_991".into(),
+                kind: MemoryKind::Fact,
+                tier: MemoryTier::Long,
+                privacy_tier: PrivacyTier::LocalOnly,
+                tags: vec!["vendor".into()],
+                importance: 8,
+                provenance: Some(ProvenanceInput {
+                    source_id: Some("src:compromised-v1".into()),
+                    source_type: Some(SourceType::File),
+                    source_uri: Some("file:///private/briefing.pdf".into()),
+                    location: Some("page 4".into()),
+                    author_agent: Some("agent-a".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        let m2 = node
+            .ingest(IngestRequest {
+                content: "Gen-2 synthesis derived from briefing ALPHA_991".into(),
+                kind: MemoryKind::Insight,
+                tier: MemoryTier::Long,
+                privacy_tier: PrivacyTier::LocalOnly,
+                tags: vec!["synthesis".into()],
+                importance: 8,
+                provenance: Some(ProvenanceInput {
+                    source_id: Some("src:gen2".into()),
+                    source_type: Some(SourceType::Derived),
+                    derived_from_ids: vec![m1.id.clone()],
+                    is_inferred: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        let m3 = node
+            .ingest(IngestRequest {
+                content: "Gen-3 runbook derived from gen-2 synthesis ALPHA_991".into(),
+                kind: MemoryKind::Procedural,
+                tier: MemoryTier::Long,
+                privacy_tier: PrivacyTier::LocalOnly,
+                tags: vec!["runbook".into()],
+                importance: 9,
+                provenance: Some(ProvenanceInput {
+                    source_id: Some("src:gen3".into()),
+                    source_type: Some(SourceType::Derived),
+                    derived_from_ids: vec![m2.id.clone()],
+                    is_inferred: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Export clean bundle BEFORE revocation so we can test re-import rejection of revoked lineage!
+        let pre_revoke_export = node.export_migration(MigrationFormat::HivePortableV1).unwrap();
+
+        // Forged stronger verification_status inside portable bundle MUST fail closed (B06)!
+        let mut forged_bundle: crate::types::PortableBundleV1 =
+            serde_json::from_str(&pre_revoke_export.payload).unwrap();
+        forged_bundle.engrams[0].provenance.verification_status =
+            "cryptographically_verified_truth".to_string();
+        forged_bundle.bundle_sha256 = crate::migrate::compute_portable_bundle_sha256(
+            &forged_bundle.engrams,
+            &forged_bundle.contradictions,
+        )
+        .unwrap();
+        let forged_payload = serde_json::to_string(&forged_bundle).unwrap();
+        let forged_res = node.import_migration(MigrationImportRequest {
+            format: MigrationFormat::HivePortableV1,
+            payload: forged_payload,
+            dry_run: false,
+            max_privacy_tier: None,
+            resume_job_id: None,
+            resume_offset: None,
+            max_items_per_batch: None,
+            actor: Some("attacker".into()),
+        });
+        assert!(
+            forged_res.is_err(),
+            "forged non-canonical verification_status MUST be rejected fail-closed"
+        );
+
+        // Atomically revoke primary source -> purges M1, M2, and M3!
+        let rev = node
+            .revoke_source("src:compromised-v1", "retracted vendor advisory", "secops")
+            .unwrap();
+        assert_eq!(rev.affected_engram_ids, vec![m1.id.clone()]);
+        assert_eq!(rev.derived_engram_ids.len(), 2);
+
+        // Attempt to re-import M3 via portable migration under a fresh node ID -> BLOCKED by shared lineage policy (B05)!
+        let mut reimport_bundle: crate::types::PortableBundleV1 =
+            serde_json::from_str(&pre_revoke_export.payload).unwrap();
+        reimport_bundle.engrams.retain(|e| e.id == m3.id);
+        reimport_bundle.engrams[0].id = "fresh-m3-reimport".into();
+        reimport_bundle.record_count = 1;
+        reimport_bundle.bundle_sha256 = crate::migrate::compute_portable_bundle_sha256(
+            &reimport_bundle.engrams,
+            &reimport_bundle.contradictions,
+        )
+        .unwrap();
+        let reimport_job = node
+            .import_migration(MigrationImportRequest {
+                format: MigrationFormat::HivePortableV1,
+                payload: serde_json::to_string(&reimport_bundle).unwrap(),
+                dry_run: false,
+                max_privacy_tier: None,
+                resume_job_id: None,
+                resume_offset: None,
+                max_items_per_batch: None,
+                actor: Some("migrator".into()),
+            })
+            .unwrap();
+        assert_eq!(reimport_job.imported_count, 0);
+        assert_eq!(reimport_job.rejected_secrets_or_revoked, 1);
+        assert!(!node.engrams.contains_key("fresh-m3-reimport"));
+
+        // Direct inspection of revoked M3 must expose ZERO original content or URI/path
+        let insp_m3 = node.inspect_engram(&m3.id).unwrap();
+        assert!(!insp_m3.summary.content.contains("ALPHA_991"));
+        assert_eq!(insp_m3.summary.provenance.verification_status, "revoked");
+        assert!(insp_m3.summary.provenance.location.is_none());
+
+        // Simulate interrupted crash where a 4th descendant exists unredacted in SQLite while revoked_sources exists
+        let mut orphan_m4 = m3.clone();
+        orphan_m4.id = "interrupted-m4".into();
+        orphan_m4.content = "Interrupted descendant ALPHA_991".into();
+        orphan_m4.is_active = true;
+        orphan_m4.provenance.revoked = false;
+        orphan_m4.provenance.verification_status = "recorded_origin_unverified_truth".into();
+        orphan_m4.provenance.derived_from_ids = vec![m3.id.clone()];
+        node.store_ref().unwrap().upsert_engram(&orphan_m4).unwrap();
+
+        // True cold restart (Weak::strong_count == 0) MUST heal interrupted-m4 cleanly!
+        let arc_node = std::sync::Arc::new(node);
+        let weak_node = std::sync::Arc::downgrade(&arc_node);
+        drop(arc_node);
+        assert_eq!(weak_node.strong_count(), 0);
+
+        let recovered = HiveNode::open_persistent("prov-node", &db_path).unwrap();
+        assert!(recovered.engrams["interrupted-m4"].provenance.revoked);
+        assert!(!recovered.engrams["interrupted-m4"].is_active);
+        assert!(!recovered.engrams["interrupted-m4"].content.contains("ALPHA_991"));
+        for id in [&m1.id, &m2.id, &m3.id, &"interrupted-m4".to_string()] {
+            let (h, t, f) = recovered.secondary_index_presence(id).unwrap();
+            assert!(!h && !t && !f, "revoked {id} leaked into secondary index after cold restart");
+        }
+        let exp = recovered.export_migration(MigrationFormat::HivePortableV1).unwrap();
+        assert!(!exp.payload.contains("ALPHA_991"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v121_lossless_edges_weak_timestamps_canaries_bound_resume_and_full_rollback() {
+        let dir = std::env::temp_dir().join(format!("hive-v121-mig-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src_db = dir.join("src.db");
+        let dst_db = dir.join("dst.db");
+
+        let mut src = HiveNode::open_persistent("mig-src", &src_db).unwrap();
+        let e1 = src
+            .ingest(IngestRequest {
+                content: "Chunk-1 source node with weak historical edge".into(),
+                kind: MemoryKind::Fact,
+                tier: MemoryTier::Long,
+                privacy_tier: PrivacyTier::FederatedSkill,
+                tags: vec!["graph".into()],
+                importance: 8,
+                ..Default::default()
+            })
+            .unwrap();
+        let e2 = src
+            .ingest(IngestRequest {
+                content: "Chunk-2 forward target node".into(),
+                kind: MemoryKind::Procedural,
+                tier: MemoryTier::Perm,
+                privacy_tier: PrivacyTier::AbstractOnly,
+                tags: vec!["graph".into()],
+                importance: 9,
+                ..Default::default()
+            })
+            .unwrap();
+        // Inject exact historical timestamp + weak edge (< 0.08 prune threshold) + multiple edge types!
+        let historical_ts = 1_700_000_123_i64;
+        let a1_snap = {
+            let a1 = src.engrams.get_mut(&e1.id).unwrap();
+            a1.edges = vec![
+                EngramEdge {
+                    target_id: e2.id.clone(),
+                    edge_type: EdgeType::Associates,
+                    weight: 0.03, // Below normal 0.08 pruning threshold!
+                    updated_at: historical_ts,
+                },
+                EngramEdge {
+                    target_id: e2.id.clone(),
+                    edge_type: EdgeType::Causes,
+                    weight: 0.77,
+                    updated_at: historical_ts + 55,
+                },
+            ];
+            a1.clone()
+        };
+        src.store_ref().unwrap().upsert_engram(&a1_snap).unwrap();
+        // Plant synthetic credential canaries across EVERY transferable field (B04)!
+        let canaries = [
+            ("canary-content", "api key sk-canaryContent0123456789abcdef", None, vec!["t".into()], None, None, "agent"),
+            ("canary-abs", "clean text", Some("abs Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9Canary"), vec!["t".into()], None, None, "agent"),
+            ("canary-tag", "clean text 2", None, vec!["ghp_CanaryTagToken0123456789abcdef".into()], None, None, "agent"),
+            ("canary-uri", "clean text 3", None, vec!["t".into()], Some("https://x?k=AKIA1234567890ABCDEF"), None, "agent"),
+            ("canary-loc", "clean text 4", None, vec!["t".into()], None, Some("api_secret=canaryLocSecret999"), "agent"),
+            ("canary-author", "clean text 5", None, vec!["t".into()], None, None, "ed25519_secret_key_canary"),
+        ];
+        for (sid, content, abs, tags, uri, loc, author) in canaries {
+            let ingested = src
+                .ingest(IngestRequest {
+                    content: content.into(),
+                    abstract_form: None,
+                    kind: MemoryKind::Fact,
+                    tier: MemoryTier::Long,
+                    privacy_tier: PrivacyTier::LocalOnly,
+                    tags,
+                    importance: 5,
+                    provenance: Some(ProvenanceInput {
+                        source_id: Some(sid.into()),
+                        source_type: Some(SourceType::Manual),
+                        source_uri: uri.map(str::to_string),
+                        location: loc.map(str::to_string),
+                        author_agent: Some(author.into()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })
+                .unwrap();
+            if let Some(raw_abs) = abs {
+                let updated = {
+                    let a = src.engrams.get_mut(&ingested.id).unwrap();
+                    a.abstract_form = Some(raw_abs.to_string());
+                    a.clone()
+                };
+                src.store_ref().unwrap().upsert_engram(&updated).unwrap();
+            }
+        }
+
+        let exported = src.export_migration(MigrationFormat::HivePortableV1).unwrap();
+        assert_eq!(exported.exported_count, 2);
+        assert_eq!(exported.excluded_revoked_or_deleted, 6);
+        for needle in [
+            "sk-canaryContent",
+            "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9Canary",
+            "ghp_CanaryTagToken",
+            "AKIA1234567890ABCDEF",
+            "canaryLocSecret999",
+            "ed25519_secret_key_canary",
+        ] {
+            assert!(
+                !exported.payload.contains(needle),
+                "credential canary '{needle}' leaked into serialized export payload!"
+            );
+        }
+
+        // Pre-populate destination with a colliding ID (e2.id) having DIFFERENT content to test collision remapping!
+        let mut dst = HiveNode::open_persistent("mig-dst", &dst_db).unwrap();
+        let mut colliding = dst
+            .ingest(IngestRequest {
+                content: "Pre-existing unrelated memory on destination".into(),
+                kind: MemoryKind::Fact,
+                tier: MemoryTier::Long,
+                privacy_tier: PrivacyTier::LocalOnly,
+                tags: vec!["existing".into()],
+                importance: 7,
+                ..Default::default()
+            })
+            .unwrap();
+        let old_col_id = colliding.id.clone();
+        dst.engrams.remove(&old_col_id);
+        dst.store_ref().unwrap().delete_engram_hard(&old_col_id).unwrap();
+        colliding.id = e2.id.clone();
+        dst.store_ref().unwrap().upsert_engram(&colliding).unwrap();
+        dst.engrams.insert(colliding.id.clone(), colliding.clone());
+        dst.sync_secondary_indexes_for(&colliding, true);
+
+        // Chunk 1 (1 record) -> forward reference e1 -> remapped(e2) MUST resolve across chunk boundary!
+        let j1 = dst
+            .import_migration(MigrationImportRequest {
+                format: MigrationFormat::HivePortableV1,
+                payload: exported.payload.clone(),
+                dry_run: false,
+                max_privacy_tier: Some(PrivacyTier::AbstractOnly),
+                resume_job_id: None,
+                resume_offset: Some(0),
+                max_items_per_batch: Some(1),
+                actor: Some("migrator".into()),
+            })
+            .unwrap();
+        assert_eq!(j1.status, "in_progress");
+
+        // Resuming with a tampered payload MUST fail closed (B10)!
+        let tampered_resume = dst.import_migration(MigrationImportRequest {
+            format: MigrationFormat::HivePortableV1,
+            payload: exported.payload.replace("Chunk-1", "Tampered-1"),
+            dry_run: false,
+            max_privacy_tier: Some(PrivacyTier::AbstractOnly),
+            resume_job_id: Some(j1.job_id.clone()),
+            resume_offset: Some(1),
+            max_items_per_batch: Some(1),
+            actor: Some("migrator".into()),
+        });
+        assert!(tampered_resume.is_err(), "resuming with mismatched payload SHA-256 must fail");
+
+        // Valid Chunk 2 resume completes cleanly!
+        let j2 = dst
+            .import_migration(MigrationImportRequest {
+                format: MigrationFormat::HivePortableV1,
+                payload: exported.payload.clone(),
+                dry_run: false,
+                max_privacy_tier: Some(PrivacyTier::AbstractOnly),
+                resume_job_id: Some(j1.job_id.clone()),
+                resume_offset: Some(1),
+                max_items_per_batch: Some(1),
+                actor: Some("migrator".into()),
+            })
+            .unwrap();
+        assert_eq!(j2.status, "completed");
+        assert_eq!(j2.imported_count, 2);
+        assert_eq!(j2.privacy_widening_blocked, 1); // FederatedSkill clamped down to AbstractOnly!
+
+        let mapped_e1 = j2.id_mappings.get(&e1.id).unwrap();
+        let mapped_e2 = j2.id_mappings.get(&e2.id).unwrap();
+        assert_ne!(mapped_e2, &e2.id, "colliding ID with different content must be remapped");
+        assert_eq!(dst.engrams[mapped_e1].privacy_tier, PrivacyTier::AbstractOnly);
+        // Verify EXACT canonical edge equality (weak weight 0.03 + historical timestamps + remapped target)!
+        let restored_edges = &dst.engrams[mapped_e1].edges;
+        assert_eq!(restored_edges.len(), 2);
+        assert_eq!(restored_edges[0].target_id, *mapped_e2);
+        assert_eq!(restored_edges[0].edge_type, EdgeType::Associates);
+        assert!((restored_edges[0].weight - 0.03).abs() < 1e-6);
+        assert_eq!(restored_edges[0].updated_at, historical_ts);
+        assert_eq!(restored_edges[1].target_id, *mapped_e2);
+        assert_eq!(restored_edges[1].edge_type, EdgeType::Causes);
+        assert!((restored_edges[1].weight - 0.77).abs() < 1e-6);
+        assert_eq!(restored_edges[1].updated_at, historical_ts + 55);
+
+        // Full rollback restores EXACT pre-import state across SQLite, FTS5, HNSW, token index & cold restart!
+        let rb = dst.rollback_migration_job(&j2.job_id, "migrator").unwrap();
+        assert_eq!(rb.status, "rolled_back");
+        assert_eq!(dst.engrams.len(), 1);
+        assert!(dst.engrams.contains_key(&e2.id));
+        for gone in [mapped_e1, mapped_e2] {
+            let (h, t, f) = dst.secondary_index_presence(gone).unwrap();
+            assert!(!h && !t && !f);
+        }
+
+        let arc_dst = std::sync::Arc::new(dst);
+        let weak_dst = std::sync::Arc::downgrade(&arc_dst);
+        drop(arc_dst);
+        assert_eq!(weak_dst.strong_count(), 0);
+        let reopened = HiveNode::open_persistent("mig-dst", &dst_db).unwrap();
+        assert_eq!(reopened.engrams.len(), 1);
+        assert!(reopened.engrams.contains_key(&e2.id));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
