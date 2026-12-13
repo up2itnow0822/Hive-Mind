@@ -95,6 +95,103 @@ resolve_release_tag() {
   echo "$tag"
 }
 
+verify_exact_binary_version() {
+  local bin_path="$1" expected_ver="$2"
+  local ver_out line_count prog parsed_ver extra
+  ver_out="$("$bin_path" --version)" \
+    || fail "Installed binary failed --version smoke test."
+  line_count="$(printf '%s\n' "$ver_out" | wc -l | tr -d ' ')"
+  if [[ "$line_count" -ne 1 ]]; then
+    fail "Installed binary --version returned unexpected multi-line output: '${ver_out}'."
+  fi
+  read -r prog parsed_ver extra <<<"$ver_out"
+  if [[ "$prog" != "hived" || -n "${extra:-}" || "$parsed_ver" != "$expected_ver" ]]; then
+    fail "Installed binary version mismatch: expected exact 'hived ${expected_ver}', got '${ver_out}'."
+  fi
+}
+
+# Strict top-level JSON validation for /health.
+# Exit codes: 0 = exact ok:true & service=='hived' & version==expected_ver;
+#             2 = ok:true & service=='hived' but DIFFERENT version;
+#             1 = invalid JSON, non-object, ok!=true, or non-hived service.
+check_health_json() {
+  local json_payload="$1" expected_ver="$2"
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$json_payload" "$expected_ver" <<'PY'
+import json, sys
+raw, expected = sys.argv[1], sys.argv[2]
+try:
+    obj = json.loads(raw)
+except Exception:
+    sys.exit(1)
+if not isinstance(obj, dict):
+    sys.exit(1)
+if obj.get("ok") is not True or obj.get("service") != "hived":
+    sys.exit(1)
+ver = obj.get("version")
+if not isinstance(ver, str) or not ver:
+    sys.exit(1)
+if ver != expected:
+    sys.exit(2)
+sys.exit(0)
+PY
+    return $?
+  elif command -v node >/dev/null 2>&1; then
+    node -e '
+const [raw, expected] = process.argv.slice(1);
+let obj;
+try { obj = JSON.parse(raw); } catch { process.exit(1); }
+if (!obj || typeof obj !== "object" || Array.isArray(obj)) process.exit(1);
+if (obj.ok !== true || obj.service !== "hived") process.exit(1);
+if (typeof obj.version !== "string" || !obj.version) process.exit(1);
+if (obj.version !== expected) process.exit(2);
+process.exit(0);
+' "$json_payload" "$expected_ver"
+    return $?
+  else
+    fail "Strict JSON validation requires python3 or node on PATH."
+  fi
+}
+
+check_consent_local_only_json() {
+  local json_payload="$1"
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$json_payload" <<'PY'
+import json, sys
+try:
+    obj = json.loads(sys.argv[1])
+except Exception:
+    sys.exit(1)
+if not isinstance(obj, dict):
+    sys.exit(1)
+ok = (
+    obj.get("mode") == "local_only"
+    and obj.get("allow_peer_recall") is False
+    and obj.get("allow_fl_updates") is False
+    and obj.get("allow_gossip") is False
+    and obj.get("allow_peer_discovery") is False
+)
+sys.exit(0 if ok else 1)
+PY
+    return $?
+  elif command -v node >/dev/null 2>&1; then
+    node -e '
+let obj;
+try { obj = JSON.parse(process.argv[1]); } catch { process.exit(1); }
+const ok = obj && typeof obj === "object" && !Array.isArray(obj)
+  && obj.mode === "local_only"
+  && obj.allow_peer_recall === false
+  && obj.allow_fl_updates === false
+  && obj.allow_gossip === false
+  && obj.allow_peer_discovery === false;
+process.exit(ok ? 0 : 1);
+' "$json_payload"
+    return $?
+  else
+    fail "Strict JSON validation requires python3 or node on PATH."
+  fi
+}
+
 # Installs verified prebuilt binary for the resolved release tag.
 # Exit behavior:
 #   - Hard-fails immediately (exit 1) on SHA-256 mismatch, missing checksum, extraction failure, or install failure.
@@ -136,17 +233,18 @@ install_prebuilt_verified() {
   [[ -f "${tmp_dir}/hived" ]] \
     || fail "Archive ${archive} did not contain expected 'hived' binary."
 
+  chmod 755 "${tmp_dir}/hived" || fail "Failed to mark extracted hived executable."
+  local expected_ver ver_out
+  expected_ver="${tag#v}"
+  # Verify exact semantic version BEFORE installing into BIN_DIR (never overwrite BIN_DIR with wrong version!)
+  verify_exact_binary_version "${tmp_dir}/hived" "$expected_ver"
+
   mkdir -p "$BIN_DIR"
   install -m 755 "${tmp_dir}/hived" "${BIN_DIR}/hived" \
     || fail "Failed to install hived into ${BIN_DIR}."
 
-  local ver_out expected_ver
-  expected_ver="${tag#v}"
-  ver_out="$("${BIN_DIR}/hived" --version)" \
-    || fail "Installed binary failed --version smoke test."
-  if ! echo "$ver_out" | grep -q "$expected_ver"; then
-    fail "Installed binary version mismatch: expected '${expected_ver}', got '${ver_out}'."
-  fi
+  verify_exact_binary_version "${BIN_DIR}/hived" "$expected_ver"
+  ver_out="$("${BIN_DIR}/hived" --version)"
   ok "Installed SHA-256 verified binary: ${BIN_DIR}/hived (${ver_out})"
   PREBUILT_INSTALLED=1
 }
@@ -173,13 +271,16 @@ install_from_pinned_tag() {
   (cd "$INSTALL_DIR" && cargo build --release -p hive-node) \
     || fail "cargo build --release -p hive-node failed."
 
+  local expected_ver ver_out
+  expected_ver="${tag#v}"
+  verify_exact_binary_version "${INSTALL_DIR}/target/release/hived" "$expected_ver"
+
   mkdir -p "$BIN_DIR"
   install -m 755 "${INSTALL_DIR}/target/release/hived" "${BIN_DIR}/hived" \
     || fail "Failed to install source-built hived into ${BIN_DIR}."
 
-  local ver_out
-  ver_out="$("${BIN_DIR}/hived" --version)" \
-    || fail "Source-built binary failed --version smoke test."
+  verify_exact_binary_version "${BIN_DIR}/hived" "$expected_ver"
+  ver_out="$("${BIN_DIR}/hived" --version)"
   ok "Installed source-built binary from ${tag}: ${BIN_DIR}/hived (${ver_out})"
 }
 
@@ -209,13 +310,14 @@ HIVE_URL="http://127.0.0.1:${PORT}"
 if [[ "$NO_START" -eq 0 ]]; then
   EXISTING_HEALTH="$(curl -fsS "${HIVE_URL}/health" 2>/dev/null || true)"
   if [[ -n "$EXISTING_HEALTH" ]]; then
-    if ! echo "$EXISTING_HEALTH" | grep -q '"service"[[:space:]]*:[[:space:]]*"hived"'; then
-      fail "Port ${PORT} is already occupied by a non-hived service (${EXISTING_HEALTH}). Choose another --port."
-    fi
-    if ! echo "$EXISTING_HEALTH" | grep -q "\"version\"[[:space:]]*:[[:space:]]*\"${EXPECTED_SEMVER}\""; then
+    health_rc=0
+    check_health_json "$EXISTING_HEALTH" "$EXPECTED_SEMVER" || health_rc=$?
+    if [[ "$health_rc" -eq 0 ]]; then
+      ok "Verified running hived ${EXPECTED_SEMVER} at ${HIVE_URL}"
+    elif [[ "$health_rc" -eq 2 ]]; then
       fail "Existing hived on ${HIVE_URL} is running a different version (${EXISTING_HEALTH}); stop/restart it with ${BIN_DIR}/hived to activate ${EXPECTED_SEMVER} before reporting ready."
     else
-      ok "Verified running hived ${EXPECTED_SEMVER} at ${HIVE_URL}"
+      fail "Port ${PORT} is already occupied by a non-hived service or invalid /health response (${EXISTING_HEALTH}). Choose another --port."
     fi
   else
     LOG_FILE="${DATA_DIR}/hived.log"
@@ -234,26 +336,30 @@ if [[ "$NO_START" -eq 0 ]]; then
     echo $! > "$PID_FILE"
 
     HEALTH_JSON=""
+    health_rc=1
     for _ in $(seq 1 40); do
       HEALTH_JSON="$(curl -fsS "${HIVE_URL}/health" 2>/dev/null || true)"
-      if echo "$HEALTH_JSON" | grep -q '"service"[[:space:]]*:[[:space:]]*"hived"'; then
-        break
+      if [[ -n "$HEALTH_JSON" ]]; then
+        health_rc=0
+        check_health_json "$HEALTH_JSON" "$EXPECTED_SEMVER" || health_rc=$?
+        if [[ "$health_rc" -eq 0 || "$health_rc" -eq 2 ]]; then
+          break
+        fi
       fi
       sleep 0.2
     done
-    if ! echo "$HEALTH_JSON" | grep -q '"service"[[:space:]]*:[[:space:]]*"hived"'; then
-      fail "hived did not pass /health identity check on ${HIVE_URL}. Inspect logs: ${LOG_FILE}"
-    fi
-    if ! echo "$HEALTH_JSON" | grep -q "\"version\"[[:space:]]*:[[:space:]]*\"${EXPECTED_SEMVER}\""; then
+    if [[ "$health_rc" -eq 2 ]]; then
       fail "hived version mismatch on ${HIVE_URL}: expected ${EXPECTED_SEMVER}, got ${HEALTH_JSON}"
+    elif [[ "$health_rc" -ne 0 ]]; then
+      fail "hived did not pass strict /health JSON identity check on ${HIVE_URL} (${HEALTH_JSON}). Inspect logs: ${LOG_FILE}"
     fi
     ok "hived ${EXPECTED_SEMVER} healthy at ${HIVE_URL} (PID $(cat "$PID_FILE"), mode=local_only, logs=${LOG_FILE})"
   fi
 
   CONSENT_JSON="$(curl -fsS "${HIVE_URL}/v1/federation/consent")" \
     || fail "Failed to verify federation consent endpoint at ${HIVE_URL}/v1/federation/consent"
-  if ! echo "$CONSENT_JSON" | grep -q '"mode"[[:space:]]*:[[:space:]]*"local_only"'; then
-    warn "Active node federation mode is not local_only: ${CONSENT_JSON}"
+  if ! check_consent_local_only_json "$CONSENT_JSON"; then
+    warn "Active node federation mode is not strict local_only: ${CONSENT_JSON}"
   else
     ok "Privacy check: federation_mode=local_only (all outbound peer traffic disabled)"
   fi

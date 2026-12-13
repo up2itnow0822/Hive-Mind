@@ -595,8 +595,8 @@ async function runLiveTour() {
     const egBeforeResp = await apiFetch('/v1/audit/egress?limit=5');
     if (!egBeforeResp.ok) throw new Error('egress telemetry read failed: HTTP ' + egBeforeResp.status);
     const egBefore = await egBeforeResp.json();
-    if (typeof egBefore.total_bytes_sent !== 'number') {
-      throw new Error('egress telemetry missing numeric total_bytes_sent');
+    if (typeof egBefore.total_bytes_sent !== 'number' || !Number.isFinite(egBefore.total_bytes_sent)) {
+      throw new Error('egress telemetry missing finite numeric total_bytes_sent');
     }
     const bytesBefore = egBefore.total_bytes_sent;
 
@@ -638,13 +638,15 @@ async function runLiveTour() {
     const hitGood1 = rec1.winners.find(w => w.engram_id === good.id);
     const hitBad1 = rec1.winners.find(w => w.engram_id === bad.id);
     if (!hitGood1 || !hitBad1) throw new Error('recall did not retrieve both seeded tour IDs');
-    if (!(beforeGoodRank > 1 && beforeBadRank > 0 && beforeBadRank < beforeGoodRank)) {
-      throw new Error(`expected baseline bad (#${beforeBadRank}) ahead of good (#${beforeGoodRank}) to prove genuine reranking`);
+    if (beforeBadRank !== 1 || beforeGoodRank !== 2) {
+      throw new Error(`expected exact baseline bad=#1 and fix=#2 (got bad=#${beforeBadRank}, fix=#${beforeGoodRank}) to prove strict #2 -> #1 reranking`);
     }
     const egMidResp = await apiFetch('/v1/audit/egress?limit=5');
     if (!egMidResp.ok) throw new Error('egress re-read failed: HTTP ' + egMidResp.status);
     const egMid = await egMidResp.json();
-    if (typeof egMid.total_bytes_sent !== 'number') throw new Error('egress re-read missing numeric total_bytes_sent');
+    if (typeof egMid.total_bytes_sent !== 'number' || !Number.isFinite(egMid.total_bytes_sent)) {
+      throw new Error('egress re-read missing finite numeric total_bytes_sent');
+    }
     const deltaBytes = egMid.total_bytes_sent - bytesBefore;
     if (deltaBytes !== 0 || rec1.peers_queried !== 0) throw new Error(`unexpected outbound traffic: ${deltaBytes}B, peers=${rec1.peers_queried}`);
     pulseIds = new Set([good.id, bad.id]);
@@ -681,8 +683,8 @@ async function runLiveTour() {
     const egEndResp = await apiFetch('/v1/audit/egress?limit=5');
     if (!egEndResp.ok) throw new Error('final egress telemetry check failed');
     const egEnd = await egEndResp.json();
-    if (typeof egEnd.total_bytes_sent !== 'number' || (egEnd.total_bytes_sent - bytesBefore) !== 0) {
-      throw new Error('unexpected egress delta during learning phase');
+    if (typeof egEnd.total_bytes_sent !== 'number' || !Number.isFinite(egEnd.total_bytes_sent) || (egEnd.total_bytes_sent - bytesBefore) !== 0) {
+      throw new Error('unexpected or malformed egress delta during learning phase');
     }
     setTourStep(s3, 'done', '3. Outcome Reranking ✓', `Fix promoted #${beforeGoodRank}→#1 · Q ${hitGood1.q_value.toFixed(2)}→${hitGood2.q_value.toFixed(2)} vs bad ${hitBad1.q_value.toFixed(2)}→${hitBad2 ? hitBad2.q_value.toFixed(2) : 'demoted'} (egress Δ=0 B)`, '#22c55e');
 
@@ -736,6 +738,8 @@ async function cleanupTourNotes() {
   lastTourIds = remaining;
   if (remaining.length === 0) {
     document.getElementById('btnCleanupTour').style.display = 'none';
+  } else {
+    setTourStep(document.getElementById('tourStep4'), 'fail', 'Cleanup Incomplete ✗', `${remaining.length} tour note(s) failed archive transition`, '#f87171');
   }
   refreshAll();
 }

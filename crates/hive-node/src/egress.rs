@@ -1,10 +1,13 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::http::StatusCode;
 use hive_core::{
     extract_wire_json_fields, now_unix_secs, validate_outbound_url, EgressAuditEntry,
-    FederationPolicy,
+    FederationPolicy, HiveNode,
 };
+use tokio::sync::{watch, RwLock};
 
 use crate::api::AppState;
 
@@ -95,7 +98,7 @@ impl EgressError {
         match self {
             Self::InvalidUrl(m) => (StatusCode::BAD_REQUEST, m),
             Self::ConsentDenied(m) => (StatusCode::FORBIDDEN, m),
-            Self::AuditUnavailable(m) => (StatusCode::INTERNAL_SERVER_ERROR, m),
+            Self::AuditUnavailable(m) => (StatusCode::SERVICE_UNAVAILABLE, m),
             Self::Serialization(m) => (StatusCode::INTERNAL_SERVER_ERROR, m),
             Self::Network(m) => (StatusCode::BAD_GATEWAY, m),
         }
@@ -112,18 +115,28 @@ impl EgressError {
     }
 }
 
+#[cfg(test)]
+type PreSendHook = Arc<dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync>;
+
 /// Single encapsulated outbound HTTP transport for `hive-node`.
 ///
 /// The inner `reqwest::Client` is private to this module so NO route, startup task, or gossip loop
 /// can initiate a governed outbound HTTP request without passing through:
 /// 1. SSRF URL validation (`validate_outbound_url`),
-/// 2. Just-in-time granular `OutboundGate` consent enforcement (honoring instant revocation),
-/// 3. Mandatory fail-closed durable SQLite pre-send audit logging (`record_egress_durable`),
-/// 4. Mechanical wire-field & exact byte-count derivation from the serialized payload, and
-/// 5. Post-send delivery `outcome` + `http_status` + `confirmed_bytes_sent` reconciliation.
+/// 2. Atomic consent/dispatch admission barrier (`dispatch_gate` + `consent_epoch` watch channel),
+/// 3. Just-in-time granular `OutboundGate` enforcement,
+/// 4. Mandatory fail-closed durable file-backed SQLite pre-send audit (`record_egress_durable`),
+/// 5. Mechanical wire-field & exact byte-count derivation from the serialized payload, and
+/// 6. Explicit post-send `outcome` + `http_status` + `confirmed_bytes_sent` reconciliation (zero silent discards).
 #[derive(Clone)]
 pub struct GovernedHttpClient {
     client: reqwest::Client,
+    dispatch_gate: Arc<RwLock<()>>,
+    consent_epoch: Arc<AtomicU64>,
+    revoke_tx: Arc<watch::Sender<u64>>,
+    _revoke_keepalive: Arc<watch::Receiver<u64>>,
+    #[cfg(test)]
+    pre_send_hook: Arc<std::sync::Mutex<Option<PreSendHook>>>,
 }
 
 impl GovernedHttpClient {
@@ -133,7 +146,145 @@ impl GovernedHttpClient {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("governed http client builds");
-        Self { client }
+        let (revoke_tx, revoke_rx) = watch::channel(0u64);
+        Self {
+            client,
+            dispatch_gate: Arc::new(RwLock::new(())),
+            consent_epoch: Arc::new(AtomicU64::new(0)),
+            revoke_tx: Arc::new(revoke_tx),
+            _revoke_keepalive: Arc::new(revoke_rx),
+            #[cfg(test)]
+            pre_send_hook: Arc::new(std::sync::Mutex::new(None)),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn set_pre_send_hook(&self, hook: Option<PreSendHook>) {
+        *self.pre_send_hook.lock().unwrap() = hook;
+    }
+
+    #[cfg(test)]
+    async fn run_pre_send_hook(&self) {
+        let hook = self.pre_send_hook.lock().unwrap().clone();
+        if let Some(h) = hook {
+            h().await;
+        }
+    }
+
+    /// Atomically applies a federation consent policy transition relative to all outbound requests:
+    /// 1. Immediately bumps `consent_epoch` and signals `revoke_tx`, aborting any pending/in-flight
+    ///    outbound dispatch select arm before/during socket transmission.
+    /// 2. Acquires the exclusive `dispatch_gate` write barrier (lock order: `dispatch_gate` -> `node`,
+    ///    identical to outbound paths so deadlock is impossible) so NO previously-admitted request
+    ///    remains in the pre-send window when consent revocation returns to the caller.
+    /// 3. Persists the updated `FederationPolicy` under `state.node.write()`.
+    pub async fn apply_consent_update_atomically<F>(
+        &self,
+        state: &AppState,
+        mutate_fn: F,
+    ) -> Result<FederationPolicy, (StatusCode, String)>
+    where
+        F: FnOnce(&mut HiveNode) -> Result<FederationPolicy, (StatusCode, String)>,
+    {
+        let next_epoch = self.consent_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        self.revoke_tx.send_replace(next_epoch);
+        let _barrier = self.dispatch_gate.write().await;
+        let mut node = state.node.write().await;
+        mutate_fn(&mut node)
+    }
+
+    async fn record_outcome_strict(
+        state: &AppState,
+        audit_id: &str,
+        outcome: &str,
+        http_status: Option<u16>,
+    ) -> Result<(), String> {
+        let res = state
+            .node
+            .write()
+            .await
+            .update_egress_outcome(audit_id, outcome, http_status);
+        if let Err(e) = res {
+            tracing::error!(
+                audit_id,
+                outcome,
+                ?http_status,
+                error = %e,
+                "post-send egress audit outcome persistence failed (audit state marked degraded)"
+            );
+            return Err(e.to_string());
+        }
+        Ok(())
+    }
+
+    async fn execute_with_revocation_guard(
+        &self,
+        state: &AppState,
+        audit_id: &str,
+        admitted_epoch: u64,
+        revoke_rx: &mut watch::Receiver<u64>,
+        send_fut: impl std::future::Future<Output = Result<reqwest::Response, reqwest::Error>>,
+    ) -> Result<reqwest::Response, EgressError> {
+        #[cfg(test)]
+        self.run_pre_send_hook().await;
+
+        // Hard pre-dispatch atomic re-check BEFORE opening/sending on any socket!
+        if self.consent_epoch.load(Ordering::Acquire) != admitted_epoch {
+            if let Err(audit_err) =
+                Self::record_outcome_strict(state, audit_id, "revoked_before_dispatch", None).await
+            {
+                return Err(EgressError::AuditUnavailable(format!(
+                    "Outbound request aborted due to concurrent consent revocation AND audit update failed: {audit_err}"
+                )));
+            }
+            return Err(EgressError::ConsentDenied(
+                "Outbound request cancelled atomically: federation consent changed before socket dispatch".into(),
+            ));
+        }
+
+        let resp = tokio::select! {
+            biased;
+            _ = revoke_rx.changed() => {
+                if let Err(audit_err) =
+                    Self::record_outcome_strict(state, audit_id, "revoked_in_flight", None).await
+                {
+                    return Err(EgressError::AuditUnavailable(format!(
+                        "Outbound request cancelled on concurrent consent revocation AND audit update failed: {audit_err}"
+                    )));
+                }
+                return Err(EgressError::ConsentDenied(
+                    "Outbound request cancelled atomically: federation consent changed during dispatch".into(),
+                ));
+            }
+            res = send_fut => match res {
+                Ok(r) => r,
+                Err(e) => {
+                    if let Err(audit_err) =
+                        Self::record_outcome_strict(state, audit_id, "network_error", None).await
+                    {
+                        return Err(EgressError::AuditUnavailable(format!(
+                            "Outbound network error ({e}) AND post-send audit update failed: {audit_err}"
+                        )));
+                    }
+                    return Err(EgressError::Network(e.to_string()));
+                }
+            }
+        };
+
+        let code = resp.status().as_u16();
+        let outcome = if resp.status().is_success() {
+            "sent"
+        } else {
+            "http_error"
+        };
+        if let Err(audit_err) =
+            Self::record_outcome_strict(state, audit_id, outcome, Some(code)).await
+        {
+            return Err(EgressError::AuditUnavailable(format!(
+                "Outbound HTTP request completed (status {code}, outcome={outcome}) but post-send audit update failed: {audit_err}"
+            )));
+        }
+        Ok(resp)
     }
 
     /// Executes a governed outbound HTTP GET (e.g., peer manifest discovery or gossip status fetch).
@@ -149,10 +300,14 @@ impl GovernedHttpClient {
     ) -> Result<reqwest::Response, EgressError> {
         validate_outbound_url(url, allow_private).map_err(EgressError::InvalidUrl)?;
 
+        let _dispatch_guard = self.dispatch_gate.read().await;
+        let mut revoke_rx = self.revoke_tx.subscribe();
+        let admitted_epoch = *revoke_rx.borrow_and_update();
+
         let audit_id = {
             let mut node = state.node.write().await;
             if let Err(reason) = gate.check(&node.federation_policy) {
-                if let Err(audit_err) = node.record_egress(EgressAuditEntry {
+                let audit_res = node.record_egress_blocked(EgressAuditEntry {
                     id: uuid::Uuid::new_v4().to_string(),
                     timestamp: now_unix_secs(),
                     direction: "outbound".into(),
@@ -167,11 +322,15 @@ impl GovernedHttpClient {
                     outcome: "blocked".into(),
                     http_status: None,
                     reason: Some(reason.clone()),
-                }) {
-                    tracing::error!(error = %audit_err, kind, "failed to persist blocked GET egress audit");
-                }
+                });
                 drop(node);
                 state.flush_events().await;
+                if let Err(audit_err) = audit_res {
+                    tracing::error!(error = %audit_err, kind, "failed to persist blocked GET egress audit");
+                    return Err(EgressError::AuditUnavailable(format!(
+                        "{reason} (AND blocked egress audit persistence failed: {audit_err})"
+                    )));
+                }
                 return Err(EgressError::ConsentDenied(reason));
             }
 
@@ -195,29 +354,9 @@ impl GovernedHttpClient {
         };
         state.flush_events().await;
 
-        let resp = match self.client.get(url).send().await {
-            Ok(r) => r,
-            Err(e) => {
-                let _ = state
-                    .node
-                    .write()
-                    .await
-                    .update_egress_outcome(&audit_id, "network_error", None);
-                return Err(EgressError::Network(e.to_string()));
-            }
-        };
-        let code = resp.status().as_u16();
-        let outcome = if resp.status().is_success() {
-            "sent"
-        } else {
-            "http_error"
-        };
-        let _ = state
-            .node
-            .write()
+        let req = self.client.get(url);
+        self.execute_with_revocation_guard(state, &audit_id, admitted_epoch, &mut revoke_rx, req.send())
             .await
-            .update_egress_outcome(&audit_id, outcome, Some(code));
-        Ok(resp)
     }
 
     /// Executes a governed, Ed25519-signed peer-to-peer HTTP POST with mechanically derived wire fields.
@@ -248,10 +387,14 @@ impl GovernedHttpClient {
         let ts = now_unix_secs();
         let nonce = uuid::Uuid::new_v4().to_string();
 
+        let _dispatch_guard = self.dispatch_gate.read().await;
+        let mut revoke_rx = self.revoke_tx.subscribe();
+        let admitted_epoch = *revoke_rx.borrow_and_update();
+
         let (audit_id, node_id, pub_key, sig) = {
             let mut node = state.node.write().await;
             if let Err(reason) = gate.check(&node.federation_policy) {
-                if let Err(audit_err) = node.record_egress(EgressAuditEntry {
+                let audit_res = node.record_egress_blocked(EgressAuditEntry {
                     id: uuid::Uuid::new_v4().to_string(),
                     timestamp: now_unix_secs(),
                     direction: "outbound".into(),
@@ -266,11 +409,15 @@ impl GovernedHttpClient {
                     outcome: "blocked".into(),
                     http_status: None,
                     reason: Some(reason.clone()),
-                }) {
-                    tracing::error!(error = %audit_err, kind, "failed to persist blocked POST egress audit");
-                }
+                });
                 drop(node);
                 state.flush_events().await;
+                if let Err(audit_err) = audit_res {
+                    tracing::error!(error = %audit_err, kind, "failed to persist blocked POST egress audit");
+                    return Err(EgressError::AuditUnavailable(format!(
+                        "{reason} (AND blocked egress audit persistence failed: {audit_err})"
+                    )));
+                }
                 return Err(EgressError::ConsentDenied(reason));
             }
 
@@ -305,7 +452,7 @@ impl GovernedHttpClient {
         };
         state.flush_events().await;
 
-        let resp = match self
+        let req = self
             .client
             .post(&url)
             .header("content-type", "application/json")
@@ -314,33 +461,10 @@ impl GovernedHttpClient {
             .header("x-hive-timestamp", ts.to_string())
             .header("x-hive-nonce", nonce)
             .header("x-hive-signature", sig)
-            .body(body_bytes)
-            .send()
-            .await
-        {
-            Ok(r) => r,
-            Err(e) => {
-                let _ = state
-                    .node
-                    .write()
-                    .await
-                    .update_egress_outcome(&audit_id, "network_error", None);
-                return Err(EgressError::Network(e.to_string()));
-            }
-        };
+            .body(body_bytes);
 
-        let code = resp.status().as_u16();
-        let outcome = if resp.status().is_success() {
-            "sent"
-        } else {
-            "http_error"
-        };
-        let _ = state
-            .node
-            .write()
+        self.execute_with_revocation_guard(state, &audit_id, admitted_epoch, &mut revoke_rx, req.send())
             .await
-            .update_egress_outcome(&audit_id, outcome, Some(code));
-        Ok(resp)
     }
 
     /// Executes a governed outbound HTTP POST with custom headers/auth (e.g., TAXII 2.1, MISP)
@@ -368,10 +492,14 @@ impl GovernedHttpClient {
             .map_err(|e| EgressError::Serialization(e.to_string()))?;
         let fields_sent = extract_wire_json_fields(&wire_val, false, true);
 
+        let _dispatch_guard = self.dispatch_gate.read().await;
+        let mut revoke_rx = self.revoke_tx.subscribe();
+        let admitted_epoch = *revoke_rx.borrow_and_update();
+
         let audit_id = {
             let mut node = state.node.write().await;
             if let Err(reason) = gate.check(&node.federation_policy) {
-                let _ = node.record_egress(EgressAuditEntry {
+                let audit_res = node.record_egress_blocked(EgressAuditEntry {
                     id: uuid::Uuid::new_v4().to_string(),
                     timestamp: now_unix_secs(),
                     direction: "outbound".into(),
@@ -389,6 +517,12 @@ impl GovernedHttpClient {
                 });
                 drop(node);
                 state.flush_events().await;
+                if let Err(audit_err) = audit_res {
+                    tracing::error!(error = %audit_err, kind, "failed to persist blocked custom POST egress audit");
+                    return Err(EgressError::AuditUnavailable(format!(
+                        "{reason} (AND blocked egress audit persistence failed: {audit_err})"
+                    )));
+                }
                 return Err(EgressError::ConsentDenied(reason));
             }
 
@@ -422,28 +556,7 @@ impl GovernedHttpClient {
             req = req.basic_auth(user, pass);
         }
 
-        let resp = match req.send().await {
-            Ok(r) => r,
-            Err(e) => {
-                let _ = state
-                    .node
-                    .write()
-                    .await
-                    .update_egress_outcome(&audit_id, "network_error", None);
-                return Err(EgressError::Network(e.to_string()));
-            }
-        };
-        let code = resp.status().as_u16();
-        let outcome = if resp.status().is_success() {
-            "sent"
-        } else {
-            "http_error"
-        };
-        let _ = state
-            .node
-            .write()
+        self.execute_with_revocation_guard(state, &audit_id, admitted_epoch, &mut revoke_rx, req.send())
             .await
-            .update_egress_outcome(&audit_id, outcome, Some(code));
-        Ok(resp)
     }
 }

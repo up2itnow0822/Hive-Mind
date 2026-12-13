@@ -36,6 +36,75 @@ impl HiveStore {
         Ok(store)
     }
 
+    /// Verifies via SQLite runtime PRAGMAs AND OS filesystem metadata that this store is backed
+    /// by a real on-disk regular file (rejecting `:memory:`, empty paths, URI `mode=memory`,
+    /// `journal_mode=memory`/`off`, and missing/non-regular paths).
+    pub fn verify_durable_file_backed(&self) -> HiveResult<std::path::PathBuf> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+
+        let mut stmt = conn
+            .prepare("PRAGMA database_list")
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        let mut rows = stmt
+            .query([])
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        let mut main_file: Option<String> = None;
+        while let Some(row) = rows
+            .next()
+            .map_err(|e| HiveError::Storage(e.to_string()))?
+        {
+            let name: String = row.get(1).map_err(|e| HiveError::Storage(e.to_string()))?;
+            let file: String = row.get(2).map_err(|e| HiveError::Storage(e.to_string()))?;
+            if name == "main" {
+                main_file = Some(file);
+                break;
+            }
+        }
+        drop(rows);
+        drop(stmt);
+
+        let file = main_file.unwrap_or_default();
+        let trimmed = file.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if trimmed.is_empty()
+            || lower == ":memory:"
+            || lower.contains("mode=memory")
+            || lower.starts_with("file::memory:")
+        {
+            return Err(HiveError::Storage(
+                "SQLite main database is transient or memory-backed (PRAGMA database_list file is empty/in-memory)".into(),
+            ));
+        }
+
+        let journal_mode: String = conn
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        let jm_lower = journal_mode.trim().to_ascii_lowercase();
+        if jm_lower == "memory" || jm_lower == "off" {
+            return Err(HiveError::Storage(format!(
+                "SQLite journal_mode '{journal_mode}' is non-durable"
+            )));
+        }
+
+        let pb = std::path::PathBuf::from(trimmed);
+        let meta = std::fs::symlink_metadata(&pb).map_err(|e| {
+            HiveError::Storage(format!(
+                "SQLite file '{}' metadata check failed: {e}",
+                pb.display()
+            ))
+        })?;
+        if !meta.is_file() {
+            return Err(HiveError::Storage(format!(
+                "SQLite path '{}' is not a regular file",
+                pb.display()
+            )));
+        }
+        Ok(pb)
+    }
+
     fn init_schema(&self) -> HiveResult<()> {
         let conn = self
             .conn

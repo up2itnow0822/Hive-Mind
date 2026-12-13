@@ -2,7 +2,7 @@
 
 This document describes **precisely what HIVE MIND enforces today**, which automated tests back each claim, what data can cross a node boundary under each granular consent permission, and what **remains outside current formal verification**.
 
-> **Honest Assurance Standard:** Automated unit tests (including receiver-observed negative egress tests) and the `hive-bench` privacy audit validate these properties under controlled test conditions. They do **not** replace an independent third-party cryptographic or compliance audit (e.g., SOC 2, ISO 27001, HIPAA). Organizations with regulated workloads should commission independent verification before making compliance claims.
+> **Honest Assurance Standard:** Automated unit tests (including receiver-observed negative egress tests, transient-store refusal tests, and deterministic concurrent-revocation tests) and the `hive-bench` privacy audit validate these properties under controlled test conditions. They do **not** replace an independent third-party cryptographic or compliance audit (e.g., SOC 2, ISO 27001, HIPAA). Organizations with regulated workloads should commission independent verification before making compliance claims.
 
 ---
 
@@ -15,7 +15,7 @@ Out of the box, every `hived` node starts in **strict `local_only` mode** using 
 | Control | Default Value | Enforced Behavior & Test Coverage |
 |---|---|---|
 | Node federation mode (`--federation-mode`) | `local_only` | Governed peer recall, startup `--peers` bootstrap, API peer discovery, FL updates, immune attestation/revocation, and background gossip are blocked with `0` wire requests (`api::tests::governed_egress_blocks_wire_requests_on_denial_startup_missing_store_revocation_and_audit_failure`). |
-| Mandatory durable SQLite audit store (`--db`) | Required for governed egress | `record_egress_durable` refuses governed outbound HTTP calls on in-memory nodes lacking `--db` or when SQLite audit persistence fails, aborting before TCP transmission (`0` wire hits verified). |
+| Verified file-backed SQLite audit store (`--db`) | Required for governed egress | `HiveStore::verify_durable_file_backed()` inspects SQLite `PRAGMA database_list`, `PRAGMA journal_mode`, and OS `symlink_metadata().is_file()`. `record_egress_durable` refuses governed outbound HTTP on nodes lacking `--db` **and** on transient/non-file-backed SQLite stores (`:memory:`, empty path `""`, `open_in_memory()`, `mode=memory`, or `journal_mode=memory/off`), returning HTTP `503` with `0` wire hits (`api::tests::v113_transient_store_concurrent_revocation_degraded_audit_and_restart_persistence`). |
 | Recall peer flag (`include_peers` in REST, SDK, CLI, MCP, `/ui`) | `false` | Every query stays local unless the caller explicitly sets `include_peers: true` **and** `allow_peer_recall` is enabled. |
 | Outbound query metadata (`strip_query_metadata`) | `true` | Even when peer recall is enabled, `tags` are cleared (`[]`), `desired_kind` is cleared (`null`), and `session_id` is replaced with `"redacted-session"`. |
 | Per-memory privacy tier (`privacy_tier`) | `local_only` | Newly ingested memories never leave the owning node. Ephemeral tiers (`temp`, `short`) are hard-capped to `local_only` with an explicit API warning if a broader tier is requested. |
@@ -24,9 +24,12 @@ Out of the box, every `hived` node starts in **strict `local_only` mode** using 
 
 ---
 
-## 2. Granular Explicit Federation Consent Modes
+## 2. Granular Explicit Federation Consent & Atomic Revocation Boundary
 
-Operators control outbound behavior explicitly via CLI (`--federation-mode`), REST (`GET/POST /v1/federation/consent`), CLI (`hive consent`), or the `/ui` granular consent checkboxes. Consent is persisted in SQLite (`federation_consent` table) and re-checked inside `GovernedHttpClient` immediately prior to transmission so revocations take effect immediately:
+Operators control outbound behavior explicitly via CLI (`--federation-mode`), REST (`GET/POST /v1/federation/consent`), CLI (`hive consent`), or the `/ui` granular consent checkboxes. Consent is persisted in SQLite (`federation_consent` table) and synchronized with outbound dispatch through `GovernedHttpClient::apply_consent_update_atomically`:
+
+- **Exact revocation admission boundary:** Every governed outbound call holds a shared read guard on `dispatch_gate` across `[consent check + durable pre-send audit + socket dispatch]` and monitors an atomic `consent_epoch` / `watch` revocation signal. Calling `POST /v1/federation/consent` immediately increments `consent_epoch`, broadcasts the watch cancellation signal, acquires the exclusive `dispatch_gate.write()` barrier (draining/cancelling any pending pre-send or in-flight select tasks), and persists the updated policy before returning HTTP `200`.
+- **What is guaranteed vs network physics:** Any request admitted prior to revocation that has not yet initiated socket transmission is deterministically aborted before `send()` with `outcome = "revoked_before_dispatch"` and `0` wire hits (verified by a deterministic barrier-synchronized concurrent test). Bytes already written to the kernel TCP socket prior to revocation cannot be recalled from the wire; however, no new socket dispatch can occur once `POST /v1/federation/consent` completes.
 
 | Preset Mode | `allow_peer_recall` | `allow_peer_discovery` | `allow_fl_updates` | `allow_gossip` *(+ immune co-sign/revocation)* |
 |---|---:|---:|---:|---:|
@@ -37,19 +40,20 @@ Operators control outbound behavior explicitly via CLI (`--federation-mode`), RE
 Every individual boolean gate (`allow_peer_recall`, `allow_fl_updates`, `allow_gossip`, `allow_peer_discovery`, `strip_query_metadata`) can be toggled independently via `POST /v1/federation/consent` or `/ui`.
 
 When a governed outbound request is blocked by policy:
-1. `GovernedHttpClient` returns an error (`403 Forbidden` on discovery; `peers_queried: 0` + `federation_blocked_reason` on recall) without sending any HTTP request.
-2. `hived` attempts to append a blocked record (`allowed: false`, `bytes_sent: 0`, `outcome: "blocked"`) to `egress_audit` (logging an error if blocked-row persistence fails, while still never sending network bytes).
+1. `GovernedHttpClient` sends `0` bytes over the network.
+2. `hived` persists a blocked audit row (`allowed: false`, `bytes_sent: 0`, `outcome: "blocked"`) via `record_egress_blocked`. If blocked-row persistence succeeds, discovery returns `403 Forbidden` and recall returns `peers_queried: 0` with `federation_blocked_reason`. If blocked-row persistence fails (e.g., damaged SQLite table), `hived` marks `audit_degraded = true`, increments `audit_write_failures`, and surfaces HTTP `503 Service Unavailable` rather than silently discarding the audit failure.
 
 ---
 
-## 3. Fail-Closed Pre-Send Egress Audit & Mechanically Derived Wire Inventory
+## 3. Fail-Closed Pre-Send Egress Audit & Explicit Failure Classes
 
-Every allowed governed outbound HTTP transmission executes a 5-step sequence inside `GovernedHttpClient`:
+Every allowed governed outbound HTTP transmission executes a 6-step sequence inside `GovernedHttpClient`:
 1. **SSRF Validation:** `validate_outbound_url` rejects forbidden schemes, loopback/private/link-local/metadata IPs (unless explicitly configured for private mesh/test), and disables HTTP redirects (`Policy::none()`).
 2. **Single Wire Serialization:** JSON payloads are serialized once into exact wire bytes (`body_bytes`); `bytes_sent = body_bytes.len()` and `fields_sent = extract_wire_json_fields(&wire_val, ...)` are derived mechanically from the serialized JSON object (for GET requests, `fields_sent = ["http_get_url"]` and `bytes_sent = url.len()`).
-3. **Just-in-Time Consent & Mandatory Durable Pre-Send Audit:** Under the node write lock right before dispatch, `GovernedHttpClient` verifies the active `OutboundGate` and calls `record_egress_durable` (`outcome = "pending"`). If no SQLite store (`--db`) is attached or the SQLite transaction fails, **the outbound HTTP call aborts with zero bytes transmitted**.
-4. **Post-Send Reconciliation:** After HTTP completion, `update_egress_outcome` updates the row with final `outcome` (`"sent"`, `"http_error"`, or `"network_error"`) and `http_status`.
-5. **Dual Monotonic Lifetime Accounting:** `egress_lifetime_stats` tracks both `total_bytes_sent` (authorized pre-send payload bytes) and `confirmed_bytes_sent` (bytes confirmed delivered with HTTP `2xx` status), returned alongside bounded detail-window metadata (`window_count`, `window_limit`, `truncated`, up to 5,000 recent rows) via `GET /v1/audit/egress`, `hive egress`, MCP `hive_federation_audit`, `hive://egress-audit`, and `/ui`.
+3. **Atomic Admission & File-Backed Pre-Send Audit:** Under `dispatch_gate.read()` and `state.node.write()`, `GovernedHttpClient` verifies the active `OutboundGate` and calls `record_egress_durable` (`outcome = "pending"`). If no verified file-backed SQLite store is attached or the SQLite transaction fails, **the outbound HTTP call aborts with HTTP `503` and zero bytes transmitted**.
+4. **Pre-Socket Revocation Re-Check & Guarded Send:** Immediately before `send()`, `GovernedHttpClient` re-verifies `consent_epoch` and races the HTTP future against the `watch` revocation signal.
+5. **Strict Post-Send Reconciliation (Zero Silent Discards):** After HTTP completion, `update_egress_outcome` persists final `outcome` (`"sent"`, `"http_error"`, `"network_error"`, `"revoked_before_dispatch"`, or `"revoked_in_flight"`) and `http_status`. Because a post-send audit write failure cannot undo a completed transmission, `hived` explicitly marks `audit_degraded = true`, increments `audit_write_failures`, stores `last_audit_error`, and returns HTTP `503` to the caller.
+6. **Strict Ledger Reads & Dual Monotonic Accounting:** `egress_lifetime_stats` persists both `total_bytes_sent` (authorized pre-send payload bytes) and `confirmed_bytes_sent` (bytes confirmed delivered with HTTP `2xx`), verified across daemon close and reopen. `GET /v1/audit/egress` NEVER silently falls back to RAM counters when an attached SQLite ledger cannot be read — it returns HTTP `503` (`egress_audit_ledger_unavailable`, `audit_degraded: true`), and `GET /v1/status` exposes `durable_audit_store`, `egress_ledger_available`, `audit_degraded`, `audit_write_failures`, and `last_audit_error`.
 
 | Operation | `OutboundGate` | Wire Fields (`fields_sent`) | What Never Leaves |
 |---|---|---|---|
@@ -63,7 +67,7 @@ Every allowed governed outbound HTTP transmission executes a 5-step sequence ins
 
 ## 4. Known Limitations & Honest Boundaries
 
-1. **SQLite Durability Mode (`PRAGMA synchronous=NORMAL`):** SQLite WAL with `synchronous=NORMAL` is crash-safe against process crashes and OS-level exits while maintaining low write latency, but is not an unconditional power-loss fsync guarantee (`synchronous=FULL` or verified off-host snapshots should be used where sudden host power loss is in threat scope).
+1. **SQLite Durability Mode (`PRAGMA synchronous=NORMAL`):** SQLite WAL with `synchronous=NORMAL` is crash-safe against process crashes and OS-level exits while maintaining low write latency, but is not an unconditional sudden power-loss fsync guarantee (`synchronous=FULL` or verified off-host snapshots should be used where sudden host power loss is in threat scope).
 2. **Regex-Based Redaction (`PrivacySentry`):** `PrivacySentry` strips common secrets (`sk-*`, bearer/API keys, AWS prefixes), emails, phone numbers, IPv4 addresses, and home paths before abstract sharing or outbound query forwarding. Regex redaction is **defense-in-depth**, not a complete natural-language DLP classifier — sensitive domain text placed in `abstract_only` or `federated_skill` memories or typed into opted-in peer queries can still convey semantic meaning. Keep sensitive knowledge in `local_only`.
 3. **Differential Privacy Accounting:** Routing centroids and 12-float FL deltas apply `OsRng` Gaussian perturbation and L2 clipping, and `hive-bench` measures empirical centroid distance (`max_cos_to_LocalOnly`, `mean_DP_L2`) plus `0` leaks across 300 cross-node recalls (2,400 bids). Formal end-to-end `(epsilon, delta)` Rényi DP composition tracking across unlimited rounds is planned for a future release and should not be assumed yet.
 4. **Optional External Providers (Embedders, Consolidators & Web Foragers):** `GovernedHttpClient` governs all `hived` federation, gossip, immune, and threat-intel traffic. Explicitly configuring external providers (`--embedder openai`, `--embedder ollama` pointing at a non-loopback host, or running `@hive-mind/forager` in `live_search` mode against Brave/Tavily/Exa) transmits the corresponding text to those operator-configured endpoints. Use the default local hash embedder and loopback Ollama (`http://127.0.0.1:11434`) for strictly air-gapped operation.

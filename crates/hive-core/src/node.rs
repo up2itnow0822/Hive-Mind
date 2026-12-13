@@ -156,6 +156,12 @@ pub struct NodeStatus {
     pub pending_fl_samples: u64,
     pub federation_policy: FederationPolicy,
     pub egress_event_count: usize,
+    pub durable_audit_store: bool,
+    pub egress_ledger_available: bool,
+    pub audit_degraded: bool,
+    pub audit_write_failures: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_audit_error: Option<String>,
 }
 
 /// Sovereign Hive Node owning local micro-actor engrams, adaptive runtime controller,
@@ -195,6 +201,9 @@ pub struct HiveNode {
     pub federation_policy: FederationPolicy,
     pub egress_audit: Vec<EgressAuditEntry>,
     pub egress_stats: EgressLifetimeStats,
+    pub audit_degraded: bool,
+    pub audit_write_failures: u64,
+    pub last_audit_error: Option<String>,
     pub events: Vec<HiveEvent>,
     mutation_epoch: u64,
     cached_manifest: Option<(u64, Option<String>, CoarseRoutingManifest)>,
@@ -252,6 +261,9 @@ impl HiveNode {
             federation_policy: FederationPolicy::local_only(),
             egress_audit: Vec::new(),
             egress_stats: EgressLifetimeStats::default(),
+            audit_degraded: false,
+            audit_write_failures: 0,
+            last_audit_error: None,
             events: Vec::new(),
             mutation_epoch: 0,
             cached_manifest: None,
@@ -285,20 +297,60 @@ impl HiveNode {
         Ok(policy)
     }
 
-    /// Returns true if this node is backed by a persistent SQLite database on disk.
+    /// Returns true ONLY if this node is backed by a verified, regular on-disk SQLite database
+    /// (PRAGMA database_list main file non-empty, regular file exists, journal_mode durable).
     pub fn has_durable_store(&self) -> bool {
-        self.store.is_some()
+        self.store
+            .as_ref()
+            .is_some_and(|s| s.verify_durable_file_backed().is_ok())
     }
 
-    /// Strict durable egress audit recording: refuses (`Err`) whenever no persistent SQLite store
-    /// is attached OR the SQLite write transaction fails. Used by all governed HTTP outbound paths.
+    pub fn mark_audit_degraded(&mut self, context: &str, err: impl std::fmt::Display) {
+        self.audit_degraded = true;
+        self.audit_write_failures = self.audit_write_failures.saturating_add(1);
+        self.last_audit_error = Some(format!("{context}: {err}"));
+    }
+
+    /// Attaches a custom `HiveStore` (used to verify refusal of `:memory:` / transient stores).
+    pub fn attach_store(&mut self, store: HiveStore) {
+        self.store = Some(store);
+    }
+
+    /// Strict durable egress audit recording: refuses (`Err`) whenever no verified file-backed
+    /// SQLite store is attached OR the SQLite write transaction fails. Used by ALL governed HTTP
+    /// outbound paths.
     pub fn record_egress_durable(&mut self, entry: EgressAuditEntry) -> HiveResult<String> {
-        if self.store.is_none() {
-            return Err(HiveError::Storage(
-                "refusing governed outbound egress: durable SQLite store (--db) is required for mandatory audit logging".into(),
-            ));
+        let Some(store) = &self.store else {
+            let msg = "refusing governed outbound egress: durable file-backed SQLite store (--db) is required for mandatory audit logging";
+            self.mark_audit_degraded("pre_send_missing_store", msg);
+            return Err(HiveError::Storage(msg.into()));
+        };
+        if let Err(e) = store.verify_durable_file_backed() {
+            let msg = format!(
+                "refusing governed outbound egress: SQLite store is not durably file-backed: {e}"
+            );
+            self.mark_audit_degraded("pre_send_non_durable_store", &msg);
+            return Err(HiveError::Storage(msg));
         }
-        self.record_egress(entry)
+        match self.record_egress(entry) {
+            Ok(id) => Ok(id),
+            Err(e) => {
+                self.mark_audit_degraded("pre_send_audit_write", &e);
+                Err(e)
+            }
+        }
+    }
+
+    /// Records a blocked egress attempt and explicitly propagates / marks audit degradation on
+    /// SQLite write failure (never silently discarded).
+    pub fn record_egress_blocked(&mut self, entry: EgressAuditEntry) -> HiveResult<String> {
+        match self.record_egress(entry) {
+            Ok(id) => Ok(id),
+            Err(e) => {
+                self.mark_audit_degraded("blocked_egress_audit_write", &e);
+                Err(e)
+            }
+        }
     }
 
     /// Durably records an outbound egress intent or blocked attempt BEFORE any network send.
@@ -356,7 +408,10 @@ impl HiveNode {
         http_status: Option<u16>,
     ) -> HiveResult<()> {
         if let Some(store) = &self.store {
-            store.update_egress_audit_outcome(id, outcome, http_status)?;
+            if let Err(e) = store.update_egress_audit_outcome(id, outcome, http_status) {
+                self.mark_audit_degraded("post_send_outcome_audit_write", &e);
+                return Err(e);
+            }
         }
         if let Some(e) = self.egress_audit.iter_mut().find(|e| e.id == id) {
             if outcome == "sent" && e.outcome != "sent" && e.allowed {
@@ -371,23 +426,23 @@ impl HiveNode {
         Ok(())
     }
 
-    pub fn egress_lifetime_stats(&self) -> EgressLifetimeStats {
+    /// Reads monotonic lifetime egress counters from the attached SQLite store.
+    /// NEVER silently falls back to RAM counters if the SQLite read fails.
+    pub fn egress_lifetime_stats(&self) -> HiveResult<EgressLifetimeStats> {
         if let Some(store) = &self.store {
-            if let Ok(stats) = store.load_egress_lifetime_stats() {
-                return stats;
-            }
+            return store.load_egress_lifetime_stats();
         }
-        self.egress_stats.clone()
+        Ok(self.egress_stats.clone())
     }
 
-    pub fn recent_egress_audit(&self, limit: usize) -> Vec<EgressAuditEntry> {
+    /// Reads recent egress audit entries from the attached SQLite store.
+    /// NEVER silently falls back to RAM entries if the SQLite read fails.
+    pub fn recent_egress_audit(&self, limit: usize) -> HiveResult<Vec<EgressAuditEntry>> {
         let cap = limit.clamp(1, 1000);
         if let Some(store) = &self.store {
-            if let Ok(rows) = store.load_recent_egress_audit(cap) {
-                return rows;
-            }
+            return store.load_recent_egress_audit(cap);
         }
-        self.egress_audit.iter().take(cap).cloned().collect()
+        Ok(self.egress_audit.iter().take(cap).cloned().collect())
     }
 
     fn push_event(&mut self, ev: HiveEvent) {
@@ -1074,7 +1129,7 @@ impl HiveNode {
                 "Outbound peer recall blocked: federation mode is '{}' (allow_peer_recall=false). Enable explicit opt-in consent first.",
                 self.federation_policy.mode.as_str()
             );
-            let _ = self.record_egress(EgressAuditEntry {
+            if let Err(audit_err) = self.record_egress_blocked(EgressAuditEntry {
                 id: uuid::Uuid::new_v4().to_string(),
                 timestamp: now_unix_secs(),
                 direction: "outbound".into(),
@@ -1089,8 +1144,13 @@ impl HiveNode {
                 outcome: "blocked".into(),
                 http_status: None,
                 reason: Some(reason.clone()),
-            });
-            local_res.federation_blocked_reason = Some(reason);
+            }) {
+                local_res.federation_blocked_reason = Some(format!(
+                    "{reason} (WARNING: egress audit write failed: {audit_err})"
+                ));
+            } else {
+                local_res.federation_blocked_reason = Some(reason);
+            }
             return local_res;
         }
 
@@ -2389,6 +2449,13 @@ impl HiveNode {
         for e in self.engrams.values() {
             *tier_counts.entry(e.tier.as_str().to_string()).or_insert(0) += 1;
         }
+        let (egress_event_count, egress_ledger_available, read_err) =
+            match self.egress_lifetime_stats() {
+                Ok(stats) => (stats.total_events as usize, true, None),
+                Err(e) => (0, false, Some(format!("status_egress_ledger_read: {e}"))),
+            };
+        let audit_degraded = self.audit_degraded || !egress_ledger_available;
+        let last_audit_error = self.last_audit_error.clone().or(read_err);
         NodeStatus {
             node_id: self.node_id.clone(),
             public_key_hex: self.signer.public_key_hex().to_string(),
@@ -2403,7 +2470,12 @@ impl HiveNode {
             peer_reputation: self.peer_reputation.clone(),
             pending_fl_samples: self.accumulated_samples,
             federation_policy: self.federation_policy.clone(),
-            egress_event_count: self.egress_lifetime_stats().total_events as usize,
+            egress_event_count,
+            durable_audit_store: self.has_durable_store(),
+            egress_ledger_available,
+            audit_degraded,
+            audit_write_failures: self.audit_write_failures,
+            last_audit_error,
         }
     }
 }
@@ -2503,9 +2575,10 @@ mod tests {
         let blocked = node_a.federated_recall_in_process(&q, &mut [&mut node_b]);
         assert_eq!(blocked.peers_queried, 0);
         assert!(blocked.federation_blocked_reason.is_some());
-        assert_eq!(node_a.recent_egress_audit(10).len(), 1);
-        assert!(!node_a.recent_egress_audit(10)[0].allowed);
-        assert_eq!(node_a.recent_egress_audit(10)[0].bytes_sent, 0);
+        let blocked_audit = node_a.recent_egress_audit(10).unwrap();
+        assert_eq!(blocked_audit.len(), 1);
+        assert!(!blocked_audit[0].allowed);
+        assert_eq!(blocked_audit[0].bytes_sent, 0);
 
         // 2. Grant explicit opt-in consent and verify scrubbed recall + egress audit log
         node_a
@@ -2523,7 +2596,7 @@ mod tests {
         assert!(content.contains("[REDACTED_EMAIL]"));
         assert!(res.winners[0].untrusted_envelope);
 
-        let audit = node_a.recent_egress_audit(10);
+        let audit = node_a.recent_egress_audit(10).unwrap();
         assert_eq!(audit.len(), 2);
         assert!(audit[0].allowed);
         assert_eq!(audit[0].outcome, "sent");

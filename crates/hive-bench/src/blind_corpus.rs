@@ -332,7 +332,7 @@ pub fn run_blind_retrieval_benchmark(
                 })
                 .map_err(|e| format!("ingest failed on scenario {}: {e}", sc.id))?;
             for (r_idx, &reward) in doc.feedback_rewards.iter().enumerate() {
-                let _ = node.apply_feedback(&FeedbackEvent {
+                node.apply_feedback(&FeedbackEvent {
                     query_id: format!("fb-{s_idx}-{d_idx}-{r_idx}"),
                     engram_id: actor.id.clone(),
                     origin_node: node.node_id.clone(),
@@ -341,7 +341,13 @@ pub fn run_blind_retrieval_benchmark(
                     co_recalled_ids: vec![],
                     features: None,
                     bid_score: Some(0.55),
-                });
+                })
+                .map_err(|e| {
+                    format!(
+                        "feedback failed on scenario {} doc {} step {}: {e}",
+                        sc.id, d_idx, r_idx
+                    )
+                })?;
             }
             if doc.role == "target" {
                 target_id = Some(actor.id.clone());

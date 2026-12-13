@@ -701,23 +701,158 @@ pub fn restore_backup_anchored(
     expected_pubkey_hex: Option<&str>,
     force: bool,
 ) -> HiveResult<BackupRestoreReport> {
-    restore_backup_anchored_with_hook(
+    restore_backup_anchored_with_hooks(
         snapshot_dir,
         target_db_path,
         target_key_path,
         expected_pubkey_hex,
         force,
-        None,
+        RestoreFaultHooks::default(),
     )
 }
 
-fn restore_backup_anchored_with_hook(
+#[derive(Default)]
+struct RestoreFaultHooks<'a> {
+    before_sidecar_cleanup: Option<&'a dyn Fn(&Path, &Path)>,
+    after_db_swap: Option<&'a dyn Fn(&Path, Option<&Path>)>,
+    after_swap_before_verify: Option<&'a dyn Fn(&Path)>,
+    before_rollback: Option<&'a dyn Fn(&Path, &Path)>,
+}
+
+/// Strictly distinguishes `NotFound` from permission/I/O errors and rejects non-regular entries.
+fn regular_file_exists_strict(path: &Path) -> HiveResult<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => Ok(true),
+        Ok(_) => Err(HiveError::Storage(format!(
+            "expected regular file at '{}' (found directory or non-regular entry)",
+            path.display()
+        ))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(HiveError::Storage(format!(
+            "metadata lookup failed for '{}': {e}",
+            path.display()
+        ))),
+    }
+}
+
+/// Removes a file if present; ignores ONLY `NotFound` and propagates all permission/I/O errors.
+fn remove_file_if_exists_strict(path: &Path) -> HiveResult<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(HiveError::Storage(format!(
+            "failed to remove '{}': {e}",
+            path.display()
+        ))),
+    }
+}
+
+/// Computes a deterministic SHA-256 logical digest over every user table & row visible to SQLite
+/// (including WAL-resident committed transactions when opened read-write).
+fn compute_sqlite_logical_digest(db_path: &Path, read_only: bool) -> HiveResult<String> {
+    let conn = if read_only {
+        Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+    } else {
+        Connection::open(db_path)
+    }
+    .map_err(|e| HiveError::Storage(format!("failed to open '{}' for logical digest: {e}", db_path.display())))?;
+
+    let mut hasher = Sha256::new();
+    let mut tbl_stmt = conn
+        .prepare(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+        )
+        .map_err(|e| HiveError::Storage(format!("failed to enumerate tables in '{}': {e}", db_path.display())))?;
+    let tables: Vec<String> = tbl_stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .map_err(|e| HiveError::Storage(e.to_string()))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| HiveError::Storage(e.to_string()))?;
+    drop(tbl_stmt);
+
+    for table in tables {
+        let escaped = table.replace('"', "\"\"");
+        hasher.update(b"TABLE:");
+        hasher.update(table.as_bytes());
+        hasher.update(b"\n");
+        let sql = format!("SELECT * FROM \"{escaped}\" ORDER BY rowid");
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| HiveError::Storage(format!("failed to scan table '{table}': {e}")))?;
+        let col_count = stmt.column_count();
+        let mut rows = stmt
+            .query([])
+            .map_err(|e| HiveError::Storage(format!("failed to query table '{table}': {e}")))?;
+        while let Some(row) = rows.next().map_err(|e| HiveError::Storage(e.to_string()))? {
+            hasher.update(b"ROW:");
+            for i in 0..col_count {
+                let val = row
+                    .get_ref(i)
+                    .map_err(|e| HiveError::Storage(e.to_string()))?;
+                match val {
+                    rusqlite::types::ValueRef::Null => hasher.update(b"N;"),
+                    rusqlite::types::ValueRef::Integer(v) => {
+                        hasher.update(b"I:");
+                        hasher.update(v.to_le_bytes());
+                        hasher.update(b";");
+                    }
+                    rusqlite::types::ValueRef::Real(v) => {
+                        hasher.update(b"R:");
+                        hasher.update(v.to_bits().to_le_bytes());
+                        hasher.update(b";");
+                    }
+                    rusqlite::types::ValueRef::Text(b) => {
+                        hasher.update(b"T:");
+                        hasher.update((b.len() as u64).to_le_bytes());
+                        hasher.update(b);
+                        hasher.update(b";");
+                    }
+                    rusqlite::types::ValueRef::Blob(b) => {
+                        hasher.update(b"B:");
+                        hasher.update((b.len() as u64).to_le_bytes());
+                        hasher.update(b);
+                        hasher.update(b";");
+                    }
+                }
+            }
+            hasher.update(b"\n");
+        }
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// Snapshots an existing SQLite DB (including ALL WAL-resident committed transactions) into a
+/// self-contained rollback SQLite file via SQLite's Online Backup API.
+fn snapshot_live_db_with_wal(src_db: &Path, dest_db: &Path) -> HiveResult<()> {
+    let src = Connection::open(src_db)
+        .map_err(|e| HiveError::Storage(format!("failed to open live DB '{}' for rollback snapshot: {e}", src_db.display())))?;
+    let mut dst = Connection::open(dest_db)
+        .map_err(|e| HiveError::Storage(format!("failed to create rollback snapshot '{}': {e}", dest_db.display())))?;
+    {
+        let backup = rusqlite::backup::Backup::new(&src, &mut dst)
+            .map_err(|e| HiveError::Storage(format!("failed to init SQLite rollback backup: {e}")))?;
+        backup
+            .run_to_completion(128, std::time::Duration::from_millis(5), None)
+            .map_err(|e| HiveError::Storage(format!("SQLite rollback backup failed: {e}")))?;
+    }
+    let integ: String = dst
+        .query_row("PRAGMA integrity_check;", [], |r| r.get(0))
+        .map_err(|e| HiveError::Storage(format!("rollback snapshot integrity_check failed: {e}")))?;
+    if integ.trim().to_ascii_lowercase() != "ok" {
+        return Err(HiveError::Storage(format!(
+            "rollback snapshot failed PRAGMA integrity_check: {integ}"
+        )));
+    }
+    Ok(())
+}
+
+fn restore_backup_anchored_with_hooks(
     snapshot_dir: impl AsRef<Path>,
     target_db_path: impl AsRef<Path>,
     target_key_path: Option<&Path>,
     expected_pubkey_hex: Option<&str>,
     force: bool,
-    before_rollback_hook: Option<&dyn Fn(&Path, &Path)>,
+    hooks: RestoreFaultHooks<'_>,
 ) -> HiveResult<BackupRestoreReport> {
     let snap = snapshot_dir.as_ref();
     // Consume the EXACT authenticated BackupManifest produced during verification (zero TOCTOU re-read)
@@ -743,19 +878,24 @@ fn restore_backup_anchored_with_hook(
     // Acquire exclusive target lock BEFORE checking or modifying targets
     let _lock = RestoreLockGuard::acquire(target_db)?;
 
-    if target_db.exists() && !force {
+    // Strict metadata lookups distinguish NotFound from permission/I/O errors and reject non-regular targets
+    let had_db = regular_file_exists_strict(target_db)?;
+    let had_key = match &dest_key_opt {
+        Some(dk) => regular_file_exists_strict(dk)?,
+        None => false,
+    };
+
+    if had_db && !force {
         return Err(HiveError::InvalidTransition(format!(
             "target database '{}' already exists (pass --force to overwrite)",
             target_db.display()
         )));
     }
-    if let Some(ref dk) = dest_key_opt {
-        if dk.exists() && !force {
-            return Err(HiveError::InvalidTransition(format!(
-                "target identity key '{}' already exists (pass --force to overwrite)",
-                dk.display()
-            )));
-        }
+    if had_key && !force {
+        return Err(HiveError::InvalidTransition(format!(
+            "target identity key '{}' already exists (pass --force to overwrite)",
+            dest_key_opt.as_ref().unwrap().display()
+        )));
     }
 
     if let Some(parent) = target_db.parent() {
@@ -776,7 +916,7 @@ fn restore_backup_anchored_with_hook(
     fs::copy(snap.join("state.db"), &tmp_db)?;
     let (staged_db_hash, staged_db_bytes) = sha256_file(&tmp_db)?;
     if staged_db_hash != manifest.db_sha256 || staged_db_bytes != manifest.db_bytes {
-        let _ = fs::remove_file(&tmp_db);
+        remove_file_if_exists_strict(&tmp_db)?;
         return Err(HiveError::Security(
             "staged state.db failed SHA-256 re-verification before swap".into(),
         ));
@@ -788,8 +928,8 @@ fn restore_backup_anchored_with_hook(
         set_owner_only_perms(&tk)?;
         let (staged_key_hash, _) = sha256_file(&tk)?;
         if Some(staged_key_hash) != manifest.key_sha256 {
-            let _ = fs::remove_file(&tmp_db);
-            let _ = fs::remove_file(&tk);
+            remove_file_if_exists_strict(&tmp_db)?;
+            remove_file_if_exists_strict(&tk)?;
             return Err(HiveError::Security(
                 "staged identity.ed25519.key failed SHA-256 re-verification before swap".into(),
             ));
@@ -799,7 +939,7 @@ fn restore_backup_anchored_with_hook(
         None
     };
 
-    // 2. Capture rollback snapshot + pre-restore SHA-256 digests of any pre-existing live files
+    // 2. Capture complete WAL-inclusive rollback snapshot + pre-restore logical & SHA-256 digests
     let rollback_dir = target_db
         .parent()
         .unwrap_or_else(|| Path::new("."))
@@ -808,23 +948,31 @@ fn restore_backup_anchored_with_hook(
 
     let wal_path = PathBuf::from(format!("{}-wal", target_db.display()));
     let shm_path = PathBuf::from(format!("{}-shm", target_db.display()));
-    let had_db = target_db.is_file();
-    let had_wal = wal_path.is_file();
-    let had_shm = shm_path.is_file();
-    let had_key = dest_key_opt.as_ref().map(|k| k.is_file()).unwrap_or(false);
+    let had_wal = regular_file_exists_strict(&wal_path)?;
+    let had_shm = regular_file_exists_strict(&shm_path)?;
 
     let mut orig_db_sha256: Option<String> = None;
+    let mut orig_logical_digest: Option<String> = None;
     let mut orig_key_sha256: Option<String> = None;
     if had_db {
         let dst = rollback_dir.join("orig.db");
-        fs::copy(target_db, &dst)?;
+        // Snapshot via SQLite Online Backup API so ALL WAL-resident committed transactions are captured!
+        let live_logical = compute_sqlite_logical_digest(target_db, false)?;
+        snapshot_live_db_with_wal(target_db, &dst)?;
+        let snap_logical = compute_sqlite_logical_digest(&dst, true)?;
+        if snap_logical != live_logical {
+            return Err(HiveError::Storage(
+                "rollback snapshot logical digest diverged from live WAL-inclusive state; aborting before modifying live DB".into(),
+            ));
+        }
         orig_db_sha256 = Some(sha256_file(&dst)?.0);
+        orig_logical_digest = Some(live_logical);
     }
     if had_wal {
-        fs::copy(&wal_path, rollback_dir.join("orig.db-wal"))?;
+        fs::copy(&wal_path, rollback_dir.join("orig.db-wal.raw"))?;
     }
     if had_shm {
-        fs::copy(&shm_path, rollback_dir.join("orig.db-shm"))?;
+        fs::copy(&shm_path, rollback_dir.join("orig.db-shm.raw"))?;
     }
     if let (true, Some(ref dk)) = (had_key, &dest_key_opt) {
         let dst = rollback_dir.join("orig.key");
@@ -833,46 +981,44 @@ fn restore_backup_anchored_with_hook(
         orig_key_sha256 = Some(sha256_file(&dst)?.0);
     }
 
-    // Verified rollback: checks EVERY file error, validates restored DB SHA-256 + SQLite integrity
-    // + key SHA-256, and PRESERVES `rollback_dir` on disk if any recovery step fails!
+    // Verified rollback: checks EVERY I/O error strictly (zero unchecked `let _ =` or `.is_file()`),
+    // validates restored DB SHA-256 + SQLite integrity_check + WAL-inclusive logical digest + key SHA-256,
+    // and PRESERVES `rollback_dir` intact on disk whenever ANY recovery or verification step fails!
     let execute_verified_rollback = || -> Result<(), String> {
-        if let Some(hook) = before_rollback_hook {
+        if let Some(hook) = hooks.before_rollback {
             hook(target_db, &rollback_dir);
         }
+        // Clear any stray WAL/SHM sidecars strictly BEFORE restoring the self-contained online-backed orig.db
+        remove_file_if_exists_strict(&wal_path)
+            .map_err(|e| format!("failed to clean WAL during rollback: {e}"))?;
+        remove_file_if_exists_strict(&shm_path)
+            .map_err(|e| format!("failed to clean SHM during rollback: {e}"))?;
+
         if had_db {
             fs::copy(rollback_dir.join("orig.db"), target_db)
                 .map_err(|e| format!("failed to copy orig.db back to '{}': {e}", target_db.display()))?;
-        } else if target_db.is_file() {
+        } else if regular_file_exists_strict(target_db)
+            .map_err(|e| format!("target_db metadata check during rollback failed: {e}"))?
+        {
             fs::remove_file(target_db)
                 .map_err(|e| format!("failed to remove staged target_db '{}': {e}", target_db.display()))?;
         }
-        if had_wal {
-            fs::copy(rollback_dir.join("orig.db-wal"), &wal_path)
-                .map_err(|e| format!("failed to restore WAL '{}': {e}", wal_path.display()))?;
-        } else if wal_path.is_file() {
-            fs::remove_file(&wal_path)
-                .map_err(|e| format!("failed to clean WAL '{}': {e}", wal_path.display()))?;
-        }
-        if had_shm {
-            fs::copy(rollback_dir.join("orig.db-shm"), &shm_path)
-                .map_err(|e| format!("failed to restore SHM '{}': {e}", shm_path.display()))?;
-        } else if shm_path.is_file() {
-            fs::remove_file(&shm_path)
-                .map_err(|e| format!("failed to clean SHM '{}': {e}", shm_path.display()))?;
-        }
+
         if let Some(ref dk) = dest_key_opt {
             if had_key {
                 fs::copy(rollback_dir.join("orig.key"), dk)
                     .map_err(|e| format!("failed to restore identity key '{}': {e}", dk.display()))?;
                 set_owner_only_perms(dk)
                     .map_err(|e| format!("failed to set 0600 on restored key '{}': {e}", dk.display()))?;
-            } else if dk.is_file() {
+            } else if regular_file_exists_strict(dk)
+                .map_err(|e| format!("identity key metadata check during rollback failed: {e}"))?
+            {
                 fs::remove_file(dk)
                     .map_err(|e| format!("failed to remove newly-written key '{}': {e}", dk.display()))?;
             }
         }
 
-        // Re-verify recovered DB digest & SQLite integrity before claiming rollback succeeded
+        // Re-verify recovered DB SHA-256, SQLite integrity_check, AND WAL-inclusive logical state digest!
         if let Some(ref expected_db_hash) = orig_db_sha256 {
             let (actual_hash, _) = sha256_file(target_db)
                 .map_err(|e| format!("failed to hash rolled-back DB: {e}"))?;
@@ -881,13 +1027,24 @@ fn restore_backup_anchored_with_hook(
                     "rolled-back DB SHA-256 mismatch (expected {expected_db_hash}, got {actual_hash})"
                 ));
             }
-            let conn = Connection::open_with_flags(target_db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-                .map_err(|e| format!("failed to reopen rolled-back DB: {e}"))?;
-            let integ: String = conn
-                .query_row("PRAGMA integrity_check;", [], |r| r.get(0))
-                .map_err(|e| format!("PRAGMA integrity_check failed on rolled-back DB: {e}"))?;
-            if integ.trim().to_ascii_lowercase() != "ok" {
-                return Err(format!("rolled-back DB failed SQLite integrity_check: {integ}"));
+            {
+                let conn = Connection::open_with_flags(target_db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                    .map_err(|e| format!("failed to reopen rolled-back DB: {e}"))?;
+                let integ: String = conn
+                    .query_row("PRAGMA integrity_check;", [], |r| r.get(0))
+                    .map_err(|e| format!("PRAGMA integrity_check failed on rolled-back DB: {e}"))?;
+                if integ.trim().to_ascii_lowercase() != "ok" {
+                    return Err(format!("rolled-back DB failed SQLite integrity_check: {integ}"));
+                }
+            }
+            if let Some(ref expected_logical) = orig_logical_digest {
+                let actual_logical = compute_sqlite_logical_digest(target_db, true)
+                    .map_err(|e| format!("failed to compute rolled-back logical digest: {e}"))?;
+                if &actual_logical != expected_logical {
+                    return Err(format!(
+                        "rolled-back DB logical state digest mismatch (expected {expected_logical}, got {actual_logical})"
+                    ));
+                }
             }
         }
         if let (Some(ref expected_key_hash), Some(ref dk)) = (&orig_key_sha256, &dest_key_opt) {
@@ -898,19 +1055,22 @@ fn restore_backup_anchored_with_hook(
             }
         }
 
-        let _ = fs::remove_file(&tmp_db);
+        remove_file_if_exists_strict(&tmp_db)
+            .map_err(|e| format!("failed to clean staging DB after rollback: {e}"))?;
         if let Some(ref tk) = tmp_key_opt {
-            let _ = fs::remove_file(tk);
+            remove_file_if_exists_strict(tk)
+                .map_err(|e| format!("failed to clean staging key after rollback: {e}"))?;
         }
-        // Only remove rollback_dir AFTER rollback verification completely succeeds
-        let _ = fs::remove_dir_all(&rollback_dir);
+        // Only remove rollback_dir AFTER every rollback verification & cleanup check completely succeeds
+        fs::remove_dir_all(&rollback_dir)
+            .map_err(|e| format!("rollback verified, but failed to clean rollback dir '{}': {e}", rollback_dir.display()))?;
         Ok(())
     };
 
     let fail_with_rollback = |primary_err: String| -> HiveError {
         match execute_verified_rollback() {
             Ok(()) => HiveError::Storage(format!(
-                "{primary_err}; automatic rollback verified (original state restored)"
+                "{primary_err}; automatic rollback verified (original WAL-inclusive state restored)"
             )),
             Err(rb_err) => HiveError::Storage(format!(
                 "{primary_err}; CRITICAL: automatic rollback ALSO failed ({rb_err}). Recovery copies have been PRESERVED intact at '{}'",
@@ -919,11 +1079,21 @@ fn restore_backup_anchored_with_hook(
         }
     };
 
-    // 3. Coordinated swap + post-restore live verification (verified rollback on any failure)
-    let _ = fs::remove_file(&wal_path);
-    let _ = fs::remove_file(&shm_path);
+    // 3. Coordinated sidecar cleanup + swap + closed-scope live verification (verified rollback on any failure)
+    if let Some(hook) = hooks.before_sidecar_cleanup {
+        hook(&wal_path, &shm_path);
+    }
+    if let Err(e) = remove_file_if_exists_strict(&wal_path) {
+        return Err(fail_with_rollback(format!("pre-swap WAL sidecar removal failed: {e}")));
+    }
+    if let Err(e) = remove_file_if_exists_strict(&shm_path) {
+        return Err(fail_with_rollback(format!("pre-swap SHM sidecar removal failed: {e}")));
+    }
     if let Err(e) = fs::rename(&tmp_db, target_db) {
         return Err(fail_with_rollback(format!("state.db swap failed: {e}")));
+    }
+    if let Some(hook) = hooks.after_db_swap {
+        hook(target_db, dest_key_opt.as_deref());
     }
 
     let mut restored_key_path = None;
@@ -937,43 +1107,59 @@ fn restore_backup_anchored_with_hook(
         restored_key_path = Some(dk.display().to_string());
     }
 
-    let live_check = match HiveNode::open_persistent_full(
-        &manifest.node_id,
-        target_db,
-        restored_key_path.as_deref(),
-        std::sync::Arc::new(crate::LocalHashEmbedder::default()),
-        std::sync::Arc::new(crate::HeuristicConsolidator),
-    ) {
-        Ok(n) => n,
-        Err(e) => {
-            return Err(fail_with_rollback(format!(
-                "post-restore live HiveNode open failed: {e}"
-            )));
-        }
-    };
-
-    let pubkey_ok = !manifest.includes_identity_key
-        || live_check.signer.public_key_hex() == manifest.public_key_hex;
-    if live_check.engrams.len() != manifest.engram_count
-        || live_check.active_count() != manifest.active_engram_count
-        || live_check.fl_round != manifest.fl_round
-        || !pubkey_ok
-    {
-        return Err(fail_with_rollback(
-            "post-restore live verification failed parity check".into(),
-        ));
+    if let Some(hook) = hooks.after_swap_before_verify {
+        hook(target_db);
     }
 
-    let _ = fs::remove_dir_all(&rollback_dir);
+    // Scope verification handle strictly inside this block so SQLite Connection is GUARANTEED closed
+    // and dropped BEFORE any rollback branch executes!
+    let live_verify_result: Result<(usize, usize, u64), String> = (|| {
+        let live_check = HiveNode::open_persistent_full(
+            &manifest.node_id,
+            target_db,
+            restored_key_path.as_deref(),
+            std::sync::Arc::new(crate::LocalHashEmbedder::default()),
+            std::sync::Arc::new(crate::HeuristicConsolidator),
+        )
+        .map_err(|e| format!("post-restore live HiveNode open failed: {e}"))?;
+
+        let pubkey_ok = !manifest.includes_identity_key
+            || live_check.signer.public_key_hex() == manifest.public_key_hex;
+        if live_check.engrams.len() != manifest.engram_count
+            || live_check.active_count() != manifest.active_engram_count
+            || live_check.fl_round != manifest.fl_round
+            || !pubkey_ok
+        {
+            return Err("post-restore live verification failed parity check".into());
+        }
+        Ok((
+            live_check.engrams.len(),
+            live_check.active_count(),
+            live_check.fl_round,
+        ))
+    })();
+
+    let (restored_engram_count, restored_active_count, restored_fl_round) = match live_verify_result
+    {
+        Ok(counts) => counts,
+        Err(msg) => return Err(fail_with_rollback(msg)),
+    };
+
+    fs::remove_dir_all(&rollback_dir).map_err(|e| {
+        HiveError::Storage(format!(
+            "restore succeeded and verified, but failed to clean rollback directory '{}': {e}",
+            rollback_dir.display()
+        ))
+    })?;
 
     Ok(BackupRestoreReport {
         snapshot_dir: snap.display().to_string(),
         restored_db_path: target_db.display().to_string(),
         restored_key_path,
         verification,
-        restored_engram_count: live_check.engrams.len(),
-        restored_active_count: live_check.active_count(),
-        restored_fl_round: live_check.fl_round,
+        restored_engram_count,
+        restored_active_count,
+        restored_fl_round,
     })
 }
 
@@ -1223,20 +1409,45 @@ mod tests {
             assert!(err.is_err(), "concurrent restore must fail while lock is held");
         }
 
-        // 2. Simulate mid-swap failure after state.db replacement by passing a non-empty directory
-        // as target_key_path so fs::rename(tmp_key, bad_key_target) fails after DB swap.
+        // 2a. Pre-swap metadata check rejects a non-regular directory target BEFORE touching live_db
         let bad_key_dir = dir.join("blocking_key_dir");
         fs::create_dir_all(&bad_key_dir).unwrap();
         fs::write(bad_key_dir.join("sentinel.txt"), "non-empty").unwrap();
-
-        let swap_err = restore_backup_anchored(
+        let meta_err = restore_backup_anchored(
             &snap_dir,
             &live_db,
             Some(&bad_key_dir),
             Some(&pubkey),
             true,
+        )
+        .unwrap_err();
+        assert!(
+            meta_err.to_string().contains("expected regular file"),
+            "non-regular key target must be rejected strictly before swap: {meta_err}"
         );
-        assert!(swap_err.is_err(), "expected swap failure on non-empty directory target");
+
+        // 2b. Simulate mid-swap failure AFTER state.db swap by creating a non-empty directory at
+        // dest_key inside after_db_swap so fs::rename(tmp_key, dest_key) fails mid-swap.
+        let mid_swap_key = dir.join("mid_swap_key.ed25519.key");
+        let after_db_swap = |_db: &Path, key_opt: Option<&Path>| {
+            let dk = key_opt.unwrap();
+            let _ = fs::remove_file(dk);
+            fs::create_dir_all(dk).unwrap();
+            fs::write(dk.join("blocker.txt"), "mid-swap fault").unwrap();
+        };
+        let swap_err = restore_backup_anchored_with_hooks(
+            &snap_dir,
+            &live_db,
+            Some(&mid_swap_key),
+            Some(&pubkey),
+            true,
+            RestoreFaultHooks {
+                after_db_swap: Some(&after_db_swap),
+                ..Default::default()
+            },
+        );
+        assert!(swap_err.is_err(), "expected mid-swap key rename failure");
+        let _ = fs::remove_dir_all(&mid_swap_key);
 
         // 3. Verify live_db was automatically rolled back to ORIGINAL_PRESERVED!
         let recovered_live = HiveNode::open_persistent("rb-live", &live_db).unwrap();
@@ -1281,7 +1492,7 @@ mod tests {
             snap_dir = created.snapshot_dir;
         }
 
-        let orig_sha;
+        let orig_logical;
         {
             let mut live = HiveNode::open_persistent("rb2-live", &live_db).unwrap();
             live.ingest(IngestRequest {
@@ -1296,29 +1507,37 @@ mod tests {
             })
             .unwrap();
         }
-        orig_sha = sha256_file(&live_db).unwrap().0;
+        orig_logical = compute_sqlite_logical_digest(&live_db, false).unwrap();
 
-        // Primary fault: non-empty dir blocks key swap after DB swap.
-        let bad_key_dir = dir.join("blocking_key_dir");
-        fs::create_dir_all(&bad_key_dir).unwrap();
-        fs::write(bad_key_dir.join("sentinel.txt"), "non-empty").unwrap();
+        // Primary fault: non-empty dir created right after DB swap blocks key swap.
+        let key_target = dir.join("rb2_key.ed25519.key");
+        let after_db_swap = |_db: &Path, key_opt: Option<&Path>| {
+            let dk = key_opt.unwrap();
+            let _ = fs::remove_file(dk);
+            fs::create_dir_all(dk).unwrap();
+            fs::write(dk.join("sentinel.txt"), "non-empty").unwrap();
+        };
 
         // Secondary fault: right before rollback runs, replace target_db with a directory so
         // fs::copy(orig.db, target_db) fails during rollback!
         let observed_rb_dir = std::sync::Mutex::new(None::<PathBuf>);
-        let hook = |t_db: &Path, rb_dir: &Path| {
+        let before_rollback = |t_db: &Path, rb_dir: &Path| {
             *observed_rb_dir.lock().unwrap() = Some(rb_dir.to_path_buf());
             let _ = fs::remove_file(t_db);
             let _ = fs::create_dir_all(t_db);
         };
 
-        let err = restore_backup_anchored_with_hook(
+        let err = restore_backup_anchored_with_hooks(
             &snap_dir,
             &live_db,
-            Some(&bad_key_dir),
+            Some(&key_target),
             Some(&pubkey),
             true,
-            Some(&hook),
+            RestoreFaultHooks {
+                after_db_swap: Some(&after_db_swap),
+                before_rollback: Some(&before_rollback),
+                ..Default::default()
+            },
         )
         .unwrap_err();
 
@@ -1331,7 +1550,10 @@ mod tests {
         let rb_dir = observed_rb_dir.lock().unwrap().clone().expect("hook ran");
         let saved_orig = rb_dir.join("orig.db");
         assert!(saved_orig.is_file(), "orig.db MUST remain preserved when rollback fails");
-        assert_eq!(sha256_file(&saved_orig).unwrap().0, orig_sha);
+        assert_eq!(
+            compute_sqlite_logical_digest(&saved_orig, true).unwrap(),
+            orig_logical
+        );
 
         // Verify the preserved orig.db is intact and recovers the original live state!
         let check_db = dir.join("manual_recovery.db");
@@ -1341,6 +1563,186 @@ mod tests {
             .engrams
             .values()
             .any(|e| e.content.contains("MUST_BE_PRESERVED_IN_ROLLBACK_DIR")));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v113_restore_fault_matrix_metadata_wal_sidecar_and_closed_handle_rollback() {
+        let dir = std::env::temp_dir().join(format!("hive_backup_v113_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let src_db = dir.join("src.db");
+        let backup_root = dir.join("backups");
+
+        let pubkey;
+        let snap_dir;
+        {
+            let mut src = HiveNode::open_persistent("v113-src", &src_db).unwrap();
+            pubkey = src.signer.public_key_hex().to_string();
+            src.ingest(IngestRequest {
+                content: "Snapshot payload V113".into(),
+                abstract_form: None,
+                kind: MemoryKind::Fact,
+                tier: MemoryTier::Long,
+                privacy_tier: PrivacyTier::LocalOnly,
+                tags: vec!["snap".into()],
+                importance: 7,
+                source_peer: None,
+            })
+            .unwrap();
+            let created = create_verified_backup_from_node(&src, &backup_root, true).unwrap();
+            assert!(created.verification.passed);
+            snap_dir = created.snapshot_dir;
+        }
+
+        // --- Fault 1: WAL-resident committed transactions MUST survive failed restore + rollback ---
+        let wal_live_db = dir.join("wal_live.db");
+        let wal_file = PathBuf::from(format!("{}-wal", wal_live_db.display()));
+        {
+            // Seed baseline DB
+            let mut live = HiveNode::open_persistent("v113-wal", &wal_live_db).unwrap();
+            live.ingest(IngestRequest {
+                content: "Base row before WAL tx".into(),
+                abstract_form: None,
+                kind: MemoryKind::Fact,
+                tier: MemoryTier::Long,
+                privacy_tier: PrivacyTier::LocalOnly,
+                tags: vec!["base".into()],
+                importance: 7,
+                source_peer: None,
+            })
+            .unwrap();
+            drop(live);
+
+            // Disable auto-checkpoint and hold a concurrent WAL reader while writing a committed row
+            // so the committed row stays strictly in `-wal` rather than the main `.db` file!
+            let writer = Connection::open(&wal_live_db).unwrap();
+            writer.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;").unwrap();
+            let reader = Connection::open(&wal_live_db).unwrap();
+            reader.execute_batch("BEGIN DEFERRED; SELECT count(*) FROM engrams;").unwrap();
+            let wal_actor = crate::EngramActor::new(
+                uuid::Uuid::new_v4().to_string(),
+                "v113-wal".into(),
+                MemoryKind::Fact,
+                MemoryTier::Perm,
+                PrivacyTier::LocalOnly,
+                "WAL_RESIDENT_COMMITTED_TX_999".into(),
+                None,
+                vec!["wal".into()],
+                10,
+                vec![0.1; 16],
+                "test-sig".into(),
+            );
+            let wal_json = serde_json::to_string(&wal_actor).unwrap();
+            writer
+                .execute(
+                    "INSERT INTO engrams (id, payload_json, tier, is_active, updated_at) VALUES (?1, ?2, 'perm', 1, 1700000000)",
+                    rusqlite::params![wal_actor.id, wal_json],
+                )
+                .unwrap();
+            assert!(
+                wal_file.is_file() && fs::metadata(&wal_file).unwrap().len() > 0,
+                "expected non-empty SQLite -wal containing uncommitted-to-main-file transaction"
+            );
+            let raw_main_bytes = fs::read(&wal_live_db).unwrap();
+            assert!(
+                !String::from_utf8_lossy(&raw_main_bytes).contains("WAL_RESIDENT_COMMITTED_TX_999"),
+                "committed row should still live in -wal, proving raw file copy alone would lose it"
+            );
+
+            // Inject post-swap parity failure while WAL holds committed transaction
+            let corrupt_parity = |t_db: &Path| {
+                let c = Connection::open(t_db).unwrap();
+                c.execute_batch("DELETE FROM engrams;").unwrap();
+            };
+            let rb_err = restore_backup_anchored_with_hooks(
+                &snap_dir,
+                &wal_live_db,
+                None,
+                Some(&pubkey),
+                true,
+                RestoreFaultHooks {
+                    after_swap_before_verify: Some(&corrupt_parity),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+            assert!(
+                rb_err.to_string().contains("automatic rollback verified"),
+                "expected verified rollback after parity failure: {rb_err}"
+            );
+            drop(reader);
+            drop(writer);
+        }
+        // Reopen rolled-back DB and verify WAL-resident committed row survived 100%!
+        let recovered_wal = HiveNode::open_persistent("v113-wal", &wal_live_db).unwrap();
+        assert!(
+            recovered_wal
+                .engrams
+                .values()
+                .any(|e| e.content.contains("WAL_RESIDENT_COMMITTED_TX_999")),
+            "verified rollback MUST recover WAL-resident committed transactions!"
+        );
+
+        // --- Fault 2: Sidecar (-wal) removal failure MUST fail loudly (never ignored via let _) ---
+        let sidecar_db = dir.join("sidecar_fault.db");
+        {
+            let mut live = HiveNode::open_persistent("v113-sidecar", &sidecar_db).unwrap();
+            live.ingest(IngestRequest {
+                content: "SIDECAR_ORIGINAL_ROW".into(),
+                abstract_form: None,
+                kind: MemoryKind::Fact,
+                tier: MemoryTier::Perm,
+                privacy_tier: PrivacyTier::LocalOnly,
+                tags: vec!["sidecar".into()],
+                importance: 9,
+                source_peer: None,
+            })
+            .unwrap();
+        }
+        let sidecar_blocker = |wal_p: &Path, _shm_p: &Path| {
+            let _ = fs::remove_file(wal_p);
+            fs::create_dir_all(wal_p).unwrap();
+            fs::write(wal_p.join("lock"), "block remove_file").unwrap();
+        };
+        let sc_err = restore_backup_anchored_with_hooks(
+            &snap_dir,
+            &sidecar_db,
+            None,
+            Some(&pubkey),
+            true,
+            RestoreFaultHooks {
+                before_sidecar_cleanup: Some(&sidecar_blocker),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            sc_err.to_string().contains("pre-swap WAL sidecar removal failed"),
+            "sidecar removal error must fail loudly: {sc_err}"
+        );
+        let _ = fs::remove_dir_all(format!("{}-wal", sidecar_db.display()));
+
+        // --- Fault 3: Metadata permission error (Unix non-root) MUST fail loudly, not look absent ---
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let locked_dir = dir.join("no_exec_dir");
+            fs::create_dir_all(&locked_dir).unwrap();
+            let hidden_db = locked_dir.join("secret.db");
+            fs::write(&hidden_db, b"placeholder").unwrap();
+            fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o000)).unwrap();
+            let meta_res = regular_file_exists_strict(&hidden_db);
+            // Restore perms immediately so cleanup succeeds
+            fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o700)).unwrap();
+            // Skip assertion only if running as root (UID 0 bypasses chmod 000)
+            if std::env::var("USER").as_deref() != Ok("root") {
+                assert!(
+                    meta_res.is_err(),
+                    "permission-denied metadata lookup MUST return Err, not Ok(false)"
+                );
+            }
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

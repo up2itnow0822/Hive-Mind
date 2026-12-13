@@ -269,18 +269,19 @@ async function runDemo(): Promise<void> {
     await alpha.registerPeer(beta.baseUrl);
     await beta.registerPeer(alpha.baseUrl);
 
+    const egressBeforeRecall = await alpha.getEgressAudit(20);
     const coalition = await alpha.recall({
       queryText: "federated agent memory DP centroids",
       tags: ["federated", "memory"],
       includePeers: true,
     });
-    const egress = await alpha.getEgressAudit(10);
+    const egress = await alpha.getEgressAudit(20);
     const peerHit = coalition.winners.find((w) => w.origin_node === "hive-beta");
     const leakedSecret = coalition.winners.some((w) => w.content.includes("sk-beta-999888777666"));
     if (coalition.peers_queried !== 1 || !peerHit || leakedSecret) {
       throw new Error("Demo assertion failed: federated recall did not return scrubbed peer hit without secret leaks");
     }
-    const recallOp = assertOperationEgressRecorded(egress, "peer_recall");
+    const recallOp = assertOperationEgressRecorded(egressBeforeRecall, egress, "peer_recall", "hive-beta");
     console.log(
       `[Federated Recall] winners=${coalition.winners.length} peers_queried=${coalition.peers_queried} index=${coalition.index_strategy} latency=${coalition.latency_ms.toFixed(2)}ms op_bytes=${recallOp.bytes_sent}`
     );
@@ -551,13 +552,14 @@ async function runInteractiveTour(autoAdvance: boolean): Promise<void> {
       throw new Error("Act 4 assertion failed: explicit_opt_in must NOT enable FL or gossip!");
     }
     await alpha.registerPeer(beta.baseUrl);
+    const egressBeforeTourRecall = await alpha.getEgressAudit(20);
     const fed = await alpha.recall({
       queryText: "staging deploy WAL checkpointing",
       tags: ["deploy"],
       includePeers: true,
     });
-    const egress = await alpha.getEgressAudit(5);
-    const recallOp = assertOperationEgressRecorded(egress, "peer_recall");
+    const egress = await alpha.getEgressAudit(20);
+    const recallOp = assertOperationEgressRecorded(egressBeforeTourRecall, egress, "peer_recall", "teammate-b");
     const peerHit = fed.winners.find((w) => w.origin_node === "teammate-b");
     const leaked = fed.winners.some((w) => w.content.includes("sk-teammate"));
     if (fed.peers_queried !== 1 || !peerHit || leaked) {
@@ -901,7 +903,7 @@ async function main(): Promise<void> {
     default: {
       console.log(
         [
-          "HIVE MIND CLI (v1.1.2)",
+          "HIVE MIND CLI (v1.1.3)",
           "Commands:",
           "  init [--port 7701] [--no-mcp]                  Start local-only hived & auto-wire AI clients (Claude/Grok/Cursor)",
           "  tour [--auto]                                  Run 60-second interactive first-run walkthrough",
