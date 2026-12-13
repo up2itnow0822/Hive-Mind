@@ -4,9 +4,31 @@ All notable changes to **HIVE MIND** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.2.1] - 2026-12-13 — Commercial Correctness Closure (`Closures A–F`, `B01`–`B12`)
+## [1.2.2] - 2026-12-13 — Commercial Acceptance Closure (`B01`, `B03`, `B05`, `B09`, `B10`, `B12`)
 
-Focused commercial correctness & evidence-integrity closure addressing all 12 Checkpoint #3 findings (`B01`–`B12`) while preserving published immutable Release `v1.2.0` (`id=480513787`) untouched and deferring all `v2.0.0` P2/Enterprise work until Checkpoint #3A GO:
+Narrowly scoped commercial acceptance closure addressing the 6 remaining Independent Evaluator Checkpoint #3A findings (`B01`, `B03`, `B05`, `B09`, `B10`, `B12`) while preserving all historical immutable Releases (`v1.1.5`–`v1.2.1`, including `v1.2.1` ID `480607201`) untouched and keeping `v2.0.0` P2/Enterprise work on hold until Checkpoint #3B GO:
+
+### Fixed & Hardened
+- **`B01` — Complete Commercial Evidence Semantic Invariants (`scripts/{validate-evidence.py,test-evidence-validator.py,check-readme-reconciliation.py}`):**
+  - Closed all 6 independent Checkpoint #3A validator bypasses and enforced systematic cross-field invariants across all 5 commercial sections: `fts_hits_before_delete <= persisted_engrams` and exact E2E population equality + 120-query contract (`P1.1`); coherent revocation counts (`revoked_primary_count >= revoked_sources_count`, `revoked_derived_count >= revoked_sources_count * multigen_depth`) & `peer_cross_identity_blocked` (`P1.3`); finite strictly positive `mean_latency_ms` with task-weighted overall reconciliation, exact distinct required workflow set (`architecture_continuity`, `cross_session_debugging`, `incident_remediation`), retry sums, `cost_per_successful_task_usd`, infra-ops rate reconciliation, ISO `effective_date`, and honest simulation caveat (`P1.4`); positive+negative credential controls (`secrets_blocked_on_export >= canary_records_planted >= 6` & `0` leaks), finite positive `elapsed_ms`, bit-exact 7-variant parity, bound-resume guards, and exhaustive `10,002`-ID rollback fields (`P1.5`).
+  - Expanded `scripts/test-evidence-validator.py` to **`133` fixture checks** (`1` valid `v1.2.2` + `v1.1.8`/`v1.2.0`/`v1.2.1` compat + `132` malformed permanently locking in all 29 CP3 + CP3A independent mutations plus 12 `v1.2.2` semantic mutations) + `56` generated boundary/property checks; verified `864/865` single-leaf commercial tamper mutations rejected (only free-text `pricing.model_name` non-empty label excepted).
+- **`B10` — Fail-Closed Cryptographically Bound Resumable Imports (`crates/hive-core/src/commercial.rs`):**
+  - Rejected persisted legacy or unbound jobs missing a valid 64-hex `payload_sha256` fail-closed on resume.
+  - Rejected fresh imports supplying a nonzero `resume_offset` without an existing bound job fail-closed.
+  - Persisted the complete precomputed full-bundle `id_mappings` across `0..total_records` durably at chunk 1 (`offset == 0`) and required resumed chunks to reuse those persisted bindings verbatim (failing closed on any missing binding), verified across colliding IDs and true cold SQLite restarts (`Weak::strong_count == 0`).
+- **`B05` — Consistent Cross-Identity Provenance & Peer Admission (`crates/hive-core/src/{commercial,node}.rs`):**
+  - Unified explicit provenance and separately supplied `source_peer` (bare `<peer>` or canonical `peer:<peer>`) under `check_provenance_and_peer_admission` and `revoke_source`, rejecting revoked peers even when paired with distinct benign explicit provenance (and vice versa) before any RAM, SQLite, or index write.
+  - Converted public `HiveNode::ingest_fast_bulk` to return `HiveResult<String>` fail-closed, eliminating its silent `manual:unknown` fallback.
+  - Extended startup `reconcile_revoked_sources()` to repair residual `source_peer`, `abstract_form`, tags, `location`, or `source_uri` even on already-redacted records.
+- **`B03` & `B09` — Bit-Exact 7-Variant Edge Parity, 1-ULP Sensitivity & Exhaustive 10,002-ID Rollback Proof (`crates/hive-core/src/{store,node,commercial}.rs`, `crates/hive-bench/src/{commercial_bench,main}.rs`):**
+  - Upgraded `canonical_sorted_edges` and P1.5 `q_value` verification to exact `f32::to_bits()`, exercised all **7** `EdgeType` variants (`Associates`, `Causes`, `Refines`, `DerivedFrom`, `Contradicts`, `CoUseful`, `Shortcut` across `143` edges), and proved 1-ULP sensitivity (`one_ulp_mutation_rejected == true`).
+  - Added `exhaustive_index_presence_counts` (`load_all_engram_ids_and_fts_ids`) and verified **all `10,002` imported IDs** (zero sampling) are absent from RAM, SQLite `engrams`, `engrams_fts`, `HnswIndex`, and `DiscriminativeTokenIndex` — while surviving baseline inbound edges and `superseded_by` references are cleaned — both live and after true cold restart (`Weak::strong_count == 0`).
+  - Enforced exact affected-row verification (`deleted == 1`) inside `hard_delete_engram_atomic` and non-empty `fts_broad` assertions in P1.1.
+- **`B12` — Honest Documentation Reconciliation:** Reconciled all 7 docs (`docs/PORTABLE_FORMAT.md`, `README.md`, `PRIVACY.md`, `benchmarks/PROTOCOL.md`, `CHANGELOG.md`, `GOAL.md`, `WORKFLOW.md`) with demonstrated guarantees and exact release/checkpoint history.
+
+## [1.2.1] - 2026-12-13 — Commercial Correctness Closure (Published Immutable Release ID `480607201`; Checkpoint #3A: 71/100 NO-GO — Remaining 6 Items Closed in `v1.2.2`)
+
+Published immutable release (`a655f75`, PR #35, exact-commit `main` CI `49135544584`, `Release Binaries` `49135984975`, `id=480607201`, preserved unmodified). Audited at Independent Evaluator Checkpoint #3A (`71/100`, `+11`; 6/12 blockers fully closed [`B02`, `B04`, `B06`, `B07`, `B08`, `B11`], P1.2 PASS, 6/6 asset integrity PASS, zero P2 scope creep; remaining 6 items [`B01`, `B03`, `B05`, `B09`, `B10`, `B12`] closed in `v1.2.2`):
 
 ### Fixed & Hardened
 - **Closure A — Deep Independent Commercial Evidence Validator (`B01` — `scripts/{validate-evidence.py,test-evidence-validator.py,check-readme-reconciliation.py}`):**

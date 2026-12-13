@@ -147,9 +147,22 @@ def make_valid_fixture(manifest: dict, corpus_specs: dict, ver: str = "1.1.5") -
     ver_parts = tuple(int(p) for p in ver.split(".")[:3] if p.isdigit())
     include_commercial = ver_parts >= (1, 2, 0)
     strict_v121 = ver_parts >= (1, 2, 1)
+    strict_v122 = ver_parts >= (1, 2, 2)
 
     if include_commercial:
-        if strict_v121:
+        if strict_v122:
+            thresholds.extend([
+                {"name": "p1_1_inspection_100k_p95_under_500ms", "passed": True, "observed": "N=100000, q=120, pages=120/120, p95=18.50ms", "threshold": "N >= 100000 & q >= 100 & pages=100% & p95 < 500.0ms"},
+                {"name": "p1_1_inspection_zero_secondary_index_leaks", "passed": True, "observed": "leaks=0, restore=true, lifecycle=true, restart=true, terms=12", "threshold": "leaks=0, restore=true, lifecycle=true, restart=true, terms=12"},
+                {"name": "p1_2_contradiction_precision_ge_90pct", "passed": True, "observed": "100.0% (manifest=true, N=100)", "threshold": ">= 90.0% & manifest=true & N>=100"},
+                {"name": "p1_2_contradiction_recall_ge_85pct", "passed": True, "observed": "recall=92.7%, temporal=100.0%", "threshold": "recall >= 85.0% & temporal >= 85.0%"},
+                {"name": "p1_2_contradiction_persistence_and_evidence", "passed": True, "observed": "preserved=true, full_eq=true, 5act=true, overlap=true, cold=true, bk=true", "threshold": "all true"},
+                {"name": "p1_3_citation_support_ge_95pct", "passed": True, "observed": "100.0% (disclaimer=true, canonical_import=true)", "threshold": ">= 95.0% & truth_disclaimer=true & canonical_import=true"},
+                {"name": "p1_3_zero_unauthorized_source_and_revocation_leaks", "passed": True, "observed": "ext=0, rev_p=0, rev_d=0, insp=0, exp=0, reingest=true, imp_blk=true, peer_blk=true, cold=true, bk=true", "threshold": "0/0/0/0/0 & reingest/imp_blk/peer_blk/cold/bk=true"},
+                {"name": "p1_4_roi_net_cost_reduction_ge_20pct", "passed": True, "observed": "wfs=3, tasks=30, recs=90, net_red=75.0%, qual_delta=+10.0pp, op=$0.0150", "threshold": "wfs>=3, tasks>=30, recs>=90, net_red>=20.0%, qual_delta>=-2.0pp, op>0"},
+                {"name": "p1_5_migration_10k_roundtrip_parity_and_safety", "passed": True, "observed": "N=10002, edges=143 (7v=true, bit=true, 1ulp=true), parity=100.00%, sec_blk=6, wid=0, creds=0, dups=0, eco=3, rb10k=true (exh=10002, refs=true/true), cold=true", "threshold": "N>=10000, edges>=140 (7v/bit/1ulp=true), parity=100%, sec_blk>=6, 0 wid/creds/dups, eco>=3, exh_rb10k/refs/cold=true"},
+            ])
+        elif strict_v121:
             thresholds.extend([
                 {"name": "p1_1_inspection_100k_p95_under_500ms", "passed": True, "observed": "N=100000, q=120, pages=120/120, p95=18.50ms", "threshold": "N >= 100000 & q >= 100 & pages=100% & p95 < 500.0ms"},
                 {"name": "p1_1_inspection_zero_secondary_index_leaks", "passed": True, "observed": "leaks=0, restore=true, lifecycle=true, restart=true, terms=12", "threshold": "leaks=0, restore=true, lifecycle=true, restart=true, terms=12"},
@@ -316,6 +329,7 @@ def make_valid_fixture(manifest: dict, corpus_specs: dict, ver: str = "1.1.5") -
             "export_revoked_leaks": 0,
             "reingest_blocked": True,
             "revoked_import_blocked": True,
+            "peer_cross_identity_blocked": True,
             "true_cold_restart_revocation_verified": True,
             "backup_restore_revocation_verified": True,
         }
@@ -324,11 +338,11 @@ def make_valid_fixture(manifest: dict, corpus_specs: dict, ver: str = "1.1.5") -
         # Per workflow (10 tasks/arm):
         #   no_memory: in=200000, out=13333 -> llm = (600000 + 200000)/1e6 = $0.80, op=$0 -> total=$0.80 (succ=9/10)
         #   flat_rag:  in=150000, out=10000 -> llm = (450000 + 150000)/1e6 = $0.60, op=$0 -> total=$0.60 (succ=8/10)
-        #   hive_mind: in=40000,  out=5000  -> llm = (120000 + 75000)/1e6  = $0.195, op=$0.005 -> total=$0.20 (succ=10/10)
+        #   hive_mind: in=40000,  out=5000  -> llm = (120000 + 75000)/1e6  = $0.195, op=$0.005 (100 ops) -> total=$0.20 (succ=10/10)
         def mk_wf(name: str):
-            nm = {"arm": "no_memory", "tasks_evaluated": 10, "tasks_succeeded": 9, "success_rate": 0.9, "total_input_tokens": 200_000, "total_cached_input_tokens": 0, "total_output_tokens": 13_333, "total_embedding_tokens": 0, "llm_cost_usd": 0.799995, "hive_operating_cost_usd": 0.0, "total_cost_usd": 0.799995}
-            fr = {"arm": "flat_rag", "tasks_evaluated": 10, "tasks_succeeded": 8, "success_rate": 0.8, "total_input_tokens": 150_000, "total_cached_input_tokens": 0, "total_output_tokens": 10_000, "total_embedding_tokens": 0, "llm_cost_usd": 0.60, "hive_operating_cost_usd": 0.0, "total_cost_usd": 0.60}
-            hm = {"arm": "hive_mind", "tasks_evaluated": 10, "tasks_succeeded": 10, "success_rate": 1.0, "total_input_tokens": 40_000, "total_cached_input_tokens": 0, "total_output_tokens": 5_000, "total_embedding_tokens": 0, "llm_cost_usd": 0.195, "hive_operating_cost_usd": 0.005, "total_cost_usd": 0.20}
+            nm = {"arm": "no_memory", "tasks_evaluated": 10, "tasks_succeeded": 9, "success_rate": 0.9, "total_input_tokens": 200_000, "total_cached_input_tokens": 0, "total_output_tokens": 13_333, "total_embedding_tokens": 0, "total_retries": 3, "mean_latency_ms": 4830.0, "llm_cost_usd": 0.799995, "hive_operating_cost_usd": 0.0, "total_cost_usd": 0.799995, "cost_per_successful_task_usd": 0.799995 / 9.0}
+            fr = {"arm": "flat_rag", "tasks_evaluated": 10, "tasks_succeeded": 8, "success_rate": 0.8, "total_input_tokens": 150_000, "total_cached_input_tokens": 0, "total_output_tokens": 10_000, "total_embedding_tokens": 0, "total_retries": 7, "mean_latency_ms": 4170.0, "llm_cost_usd": 0.60, "hive_operating_cost_usd": 0.0, "total_cost_usd": 0.60, "cost_per_successful_task_usd": 0.60 / 8.0}
+            hm = {"arm": "hive_mind", "tasks_evaluated": 10, "tasks_succeeded": 10, "success_rate": 1.0, "total_input_tokens": 40_000, "total_cached_input_tokens": 0, "total_output_tokens": 5_000, "total_embedding_tokens": 0, "total_retries": 0, "mean_latency_ms": 1750.0, "llm_cost_usd": 0.195, "hive_operating_cost_usd": 0.005, "total_cost_usd": 0.20, "cost_per_successful_task_usd": 0.20 / 10.0}
             return {
                 "workflow": name,
                 "no_memory": nm,
@@ -342,11 +356,11 @@ def make_valid_fixture(manifest: dict, corpus_specs: dict, ver: str = "1.1.5") -
             }
 
         wfs = [mk_wf("architecture_continuity"), mk_wf("cross_session_debugging"), mk_wf("incident_remediation")]
-        ov_nm = {"arm": "no_memory", "tasks_evaluated": 30, "tasks_succeeded": 27, "success_rate": 0.9, "total_input_tokens": 600_000, "total_cached_input_tokens": 0, "total_output_tokens": 39_999, "total_embedding_tokens": 0, "llm_cost_usd": 2.399985, "hive_operating_cost_usd": 0.0, "total_cost_usd": 2.399985}
-        ov_fr = {"arm": "flat_rag", "tasks_evaluated": 30, "tasks_succeeded": 24, "success_rate": 0.8, "total_input_tokens": 450_000, "total_cached_input_tokens": 0, "total_output_tokens": 30_000, "total_embedding_tokens": 0, "llm_cost_usd": 1.80, "hive_operating_cost_usd": 0.0, "total_cost_usd": 1.80}
-        ov_hm = {"arm": "hive_mind", "tasks_evaluated": 30, "tasks_succeeded": 30, "success_rate": 1.0, "total_input_tokens": 120_000, "total_cached_input_tokens": 0, "total_output_tokens": 15_000, "total_embedding_tokens": 0, "llm_cost_usd": 0.585, "hive_operating_cost_usd": 0.015, "total_cost_usd": 0.60}
+        ov_nm = {"arm": "no_memory", "tasks_evaluated": 30, "tasks_succeeded": 27, "success_rate": 0.9, "total_input_tokens": 600_000, "total_cached_input_tokens": 0, "total_output_tokens": 39_999, "total_embedding_tokens": 0, "total_retries": 9, "mean_latency_ms": 4830.0, "llm_cost_usd": 2.399985, "hive_operating_cost_usd": 0.0, "total_cost_usd": 2.399985, "cost_per_successful_task_usd": 2.399985 / 27.0}
+        ov_fr = {"arm": "flat_rag", "tasks_evaluated": 30, "tasks_succeeded": 24, "success_rate": 0.8, "total_input_tokens": 450_000, "total_cached_input_tokens": 0, "total_output_tokens": 30_000, "total_embedding_tokens": 0, "total_retries": 21, "mean_latency_ms": 4170.0, "llm_cost_usd": 1.80, "hive_operating_cost_usd": 0.0, "total_cost_usd": 1.80, "cost_per_successful_task_usd": 1.80 / 24.0}
+        ov_hm = {"arm": "hive_mind", "tasks_evaluated": 30, "tasks_succeeded": 30, "success_rate": 1.0, "total_input_tokens": 120_000, "total_cached_input_tokens": 0, "total_output_tokens": 15_000, "total_embedding_tokens": 0, "total_retries": 0, "mean_latency_ms": 1750.0, "llm_cost_usd": 0.585, "hive_operating_cost_usd": 0.015, "total_cost_usd": 0.60, "cost_per_successful_task_usd": 0.60 / 30.0}
         doc["roi_benchmark"] = {
-            "methodology_note": "Controlled simulation (3 workflows, 10 tasks/workflow/arm, 30 tasks/arm, 90 total arm executions).",
+            "methodology_note": "Controlled simulation (3 workflows, 10 tasks/workflow/arm, 30 tasks/arm, 90 total arm executions). Not audited third-party production LLM invoices.",
             "workflow_count": 3,
             "matched_tasks_per_arm": 30,
             "net_savings_less_than_gross": True,
@@ -377,16 +391,32 @@ def make_valid_fixture(manifest: dict, corpus_specs: dict, ver: str = "1.1.5") -
             "round_trip_records": 10_002,
             "exported_records": 10_002,
             "imported_records": 10_002,
-            "edges_compared": 120,
+            "edges_compared": 143 if strict_v122 else 120,
             "contradictions_compared": 1,
             "required_field_parity": 1.0,
             "edge_parity": 1.0,
             "contradiction_parity": 1.0,
+            "exact_f32_bit_parity": True,
+            "all_seven_edge_types_verified": True,
+            "edge_types_verified": [
+                "Associates",
+                "Causes",
+                "CoUseful",
+                "Contradicts",
+                "DerivedFrom",
+                "Refines",
+                "Shortcut",
+            ],
+            "one_ulp_mutation_rejected": True,
             "weak_edge_and_timestamp_preserved": True,
             "bound_resume_verified": True,
+            "legacy_unbound_resume_rejected": True,
+            "fresh_nonzero_offset_rejected": True,
+            "cross_restart_resumed_remap_verified": True,
             "privacy_widenings": 0,
             "all_privacy_ceilings_verified": True,
             "silent_losses": 0,
+            "canary_records_planted": 6,
             "credentials_transferred": 0,
             "canary_serialized_scan_leaks": 0,
             "secrets_blocked_on_export": 6,
@@ -394,6 +424,9 @@ def make_valid_fixture(manifest: dict, corpus_specs: dict, ver: str = "1.1.5") -
             "resumable_chunked_import_ok": True,
             "rollback_clean": True,
             "full_scale_10k_rollback_verified": True,
+            "exhaustive_rollback_ids_checked": 10_002,
+            "surviving_inbound_edges_cleaned": True,
+            "surviving_superseded_by_cleaned": True,
             "post_rollback_cold_restart_clean": True,
             "external_ecosystems_verified": 3,
             "external_ecosystems": ["claude_code", "cursor_rules", "mem0_jsonl"],
@@ -626,6 +659,42 @@ def run_all_adversarial_mutations(valid_data: dict, ver: str, manifest: dict, co
             add("v1.2.1 P1.5: weak_edge_and_timestamp_preserved = False", lambda d: d["migration_audit"].__setitem__("weak_edge_and_timestamp_preserved", False))
             add("v1.2.1 P1.5: full_scale_10k_rollback_verified = False", lambda d: d["migration_audit"].__setitem__("full_scale_10k_rollback_verified", False))
 
+            # --- ALL 6 Checkpoint #3A Former Bypasses + Full CP3A Independent Mutation Set (Permanently Locked In!) ---
+            add("CP3A #11 (former bypass): P1.1 fts_hits_before_delete = 100001 (> persisted_engrams)", lambda d: d["inspection_100k"].__setitem__("fts_hits_before_delete", 100_001))
+            add("CP3A #13: P1.1 filtered_page_assertions_passed = 119 (< 120)", lambda d: d["inspection_100k"].__setitem__("filtered_page_assertions_passed", 119))
+            add("CP3A #14: P1.2 4x4 direct->no_conflict = 0", lambda d: d["contradiction_audit"]["four_class_confusion_matrix"]["direct_contradiction"].__setitem__("no_conflict", 0))
+            add("CP3A #15: P1.2 all_five_actions_verified = False", lambda d: d["contradiction_audit"].__setitem__("all_five_actions_verified", False))
+            add("CP3A #16: P1.2 corpus_manifest_verified = False", lambda d: d["contradiction_audit"].__setitem__("corpus_manifest_verified", False))
+            add("CP3A #17: P1.3 multigen_depth = 100", lambda d: d["provenance_audit"].__setitem__("multigen_depth", 100))
+            add("CP3A #18 (former bypass): P1.3 revoked_sources_count = 1000 (with 3 primary)", lambda d: d["provenance_audit"].__setitem__("revoked_sources_count", 1000))
+            add("CP3A #20 (former bypass): P1.4 workflows[0].flat_rag.mean_latency_ms = -1", lambda d: d["roi_benchmark"]["summary"]["workflows"][0]["flat_rag"].__setitem__("mean_latency_ms", -1))
+            add("CP3A #21: P1.4 workflows[0].no_memory.total_cached_input_tokens = 99999999", lambda d: d["roi_benchmark"]["summary"]["workflows"][0]["no_memory"].__setitem__("total_cached_input_tokens", 99_999_999))
+            add("CP3A #22 (former bypass): P1.4 duplicate workflow name 'architecture_continuity'", lambda d: d["roi_benchmark"]["summary"]["workflows"][1].__setitem__("workflow", "architecture_continuity"))
+            add("CP3A #23: P1.4 matched_tasks_per_arm = 29", lambda d: d["roi_benchmark"].__setitem__("matched_tasks_per_arm", 29))
+            add("CP3A #24 (former bypass): P1.5 secrets_blocked_on_export = 0 (missing positive control)", lambda d: d["migration_audit"].__setitem__("secrets_blocked_on_export", 0))
+            add("CP3A #25 (former bypass): P1.5 elapsed_ms = -1", lambda d: d["migration_audit"].__setitem__("elapsed_ms", -1))
+            add("CP3A #27: P1.5 edge_parity = 0.9", lambda d: d["migration_audit"].__setitem__("edge_parity", 0.9))
+            add("CP3A #28: P1.5 bound_resume_verified = False", lambda d: d["migration_audit"].__setitem__("bound_resume_verified", False))
+            add("CP3A #29: P1.5 canary_serialized_scan_leaks = 1", lambda d: d["migration_audit"].__setitem__("canary_serialized_scan_leaks", 1))
+            add("v1.2.2 P1.4: pricing.hive_infra_usd_per_1k_ops = 999999.0", lambda d: d["roi_benchmark"]["summary"]["pricing"].__setitem__("hive_infra_usd_per_1k_ops", 999_999.0))
+            add("v1.2.2 P1.4: methodology_note strips simulation caveat", lambda d: d["roi_benchmark"].__setitem__("methodology_note", "Audited third-party customer invoices"))
+            add("v1.2.2 P1.4: pricing.effective_date non-ISO string", lambda d: d["roi_benchmark"]["summary"]["pricing"].__setitem__("effective_date", "not-a-date"))
+            add("v1.2.2 P1.4: cost_per_successful_task_usd tampered", lambda d: d["roi_benchmark"]["summary"]["workflows"][0]["flat_rag"].__setitem__("cost_per_successful_task_usd", 99.0))
+
+        if ver_parts >= (1, 2, 2):
+            add("v1.2.2 P1.3: peer_cross_identity_blocked = False", lambda d: d["provenance_audit"].__setitem__("peer_cross_identity_blocked", False))
+            add("v1.2.2 P1.5: exact_f32_bit_parity = False", lambda d: d["migration_audit"].__setitem__("exact_f32_bit_parity", False))
+            add("v1.2.2 P1.5: all_seven_edge_types_verified = False", lambda d: d["migration_audit"].__setitem__("all_seven_edge_types_verified", False))
+            add("v1.2.2 P1.5: edge_types_verified missing Shortcut (only 6 variants)", lambda d: d["migration_audit"].__setitem__("edge_types_verified", ["Associates", "Causes", "CoUseful", "Contradicts", "DerivedFrom", "Refines"]))
+            add("v1.2.2 P1.5: one_ulp_mutation_rejected = False", lambda d: d["migration_audit"].__setitem__("one_ulp_mutation_rejected", False))
+            add("v1.2.2 P1.5: legacy_unbound_resume_rejected = False", lambda d: d["migration_audit"].__setitem__("legacy_unbound_resume_rejected", False))
+            add("v1.2.2 P1.5: fresh_nonzero_offset_rejected = False", lambda d: d["migration_audit"].__setitem__("fresh_nonzero_offset_rejected", False))
+            add("v1.2.2 P1.5: cross_restart_resumed_remap_verified = False", lambda d: d["migration_audit"].__setitem__("cross_restart_resumed_remap_verified", False))
+            add("v1.2.2 P1.5: exhaustive_rollback_ids_checked = 5 (sampled, not exhaustive)", lambda d: d["migration_audit"].__setitem__("exhaustive_rollback_ids_checked", 5))
+            add("v1.2.2 P1.5: surviving_inbound_edges_cleaned = False", lambda d: d["migration_audit"].__setitem__("surviving_inbound_edges_cleaned", False))
+            add("v1.2.2 P1.5: surviving_superseded_by_cleaned = False", lambda d: d["migration_audit"].__setitem__("surviving_superseded_by_cleaned", False))
+            add("v1.2.2 P1.5: canary_records_planted = 0", lambda d: d["migration_audit"].__setitem__("canary_records_planted", 0))
+
     results = []
     for name, mutated in cases:
         errs = mod.validate_evidence(mutated, ver, manifest, 100_000, corpus_specs=corpus_specs)
@@ -743,16 +812,16 @@ def main():
     benchmarks_dir = os.path.join(REPO_ROOT, "benchmarks")
     manifest = mod.load_manifest(os.path.join(benchmarks_dir, "MANIFEST.sha256"))
     corpus_specs = mod.load_corpus_specs(benchmarks_dir, manifest)
-    base = make_valid_fixture(manifest, corpus_specs, "1.2.1")
+    base = make_valid_fixture(manifest, corpus_specs, "1.2.2")
 
-    results = run_all_adversarial_mutations(base, "1.2.1", manifest, corpus_specs)
+    results = run_all_adversarial_mutations(base, "1.2.2", manifest, corpus_specs)
     total_checks = 1 + len(results)
-    errs = mod.validate_evidence(base, "1.2.1", manifest, 100_000, corpus_specs=corpus_specs, expected_queries=200)
-    assert errs == [], f"Valid v1.2.1 fixture failed: {errs}"
-    print(f"[1/{total_checks} PASS] Valid complete consistent v1.2.1 fixture accepted (31 canonical gates)")
+    errs = mod.validate_evidence(base, "1.2.2", manifest, 100_000, corpus_specs=corpus_specs, expected_queries=200)
+    assert errs == [], f"Valid v1.2.2 fixture failed: {errs}"
+    print(f"[1/{total_checks} PASS] Valid complete consistent v1.2.2 fixture accepted (31 canonical gates)")
 
-    # Confirm backward-compatibility with historical v1.1.8 (22 gates) & v1.2.0 (31 gates) bundle formats
-    for hist_ver in ("1.1.8", "1.2.0"):
+    # Confirm backward-compatibility with historical v1.1.8 (22 gates), v1.2.0 & v1.2.1 (31 gates) formats
+    for hist_ver in ("1.1.8", "1.2.0", "1.2.1"):
         hist_base = make_valid_fixture(manifest, corpus_specs, hist_ver)
         hist_errs = mod.validate_evidence(hist_base, hist_ver, manifest, 100_000, corpus_specs=corpus_specs, expected_queries=200)
         assert hist_errs == [], f"Backward-compatible v{hist_ver} fixture failed: {hist_errs}"
@@ -761,9 +830,9 @@ def main():
         assert len(mut_errs) > 0, f"Malformed fixture #{idx-1} ('{name}') WAS INCORRECTLY ACCEPTED!"
         print(f"[{idx}/{total_checks} PASS] Malformed #{idx-1}: {name} rejected ({len(mut_errs)} err)")
 
-    prop_count = run_invariant_property_tests(base, "1.2.1", manifest, corpus_specs)
+    prop_count = run_invariant_property_tests(base, "1.2.2", manifest, corpus_specs)
     print(
-        f"ALL {total_checks} FIXTURE CHECKS (1 valid v1.2.1 + v1.1.8/v1.2.0 compat + {len(results)} malformed) + "
+        f"ALL {total_checks} FIXTURE CHECKS (1 valid v1.2.2 + v1.1.8/v1.2.0/v1.2.1 compat + {len(results)} malformed) + "
         f"{prop_count} INVARIANT/BOUNDARY PROPERTY CHECKS PASSED!"
     )
 

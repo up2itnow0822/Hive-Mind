@@ -344,32 +344,36 @@ fn seed_realistic_scale_corpus(
             let sub = SUBSYSTEMS[i % SUBSYSTEMS.len()];
             let content =
                 format!("Production anchor {token}: resolved {sub} via calibrated quorum policy");
-            let needle_id = node.ingest_fast_bulk(IngestRequest {
-                content,
-                abstract_form: None,
-                kind: MemoryKind::Procedural,
-                tier: MemoryTier::Long,
-                privacy_tier: PrivacyTier::LocalOnly,
-                tags: vec![format!("needle_{i}")],
-                importance: 9,
-                source_peer: None,
-                ..Default::default()
-            });
+            let needle_id = node
+                .ingest_fast_bulk(IngestRequest {
+                    content,
+                    abstract_form: None,
+                    kind: MemoryKind::Procedural,
+                    tier: MemoryTier::Long,
+                    privacy_tier: PrivacyTier::LocalOnly,
+                    tags: vec![format!("needle_{i}")],
+                    importance: 9,
+                    source_peer: None,
+                    ..Default::default()
+                })
+                .expect("needle bulk ingest");
             exact_needles.push((format!("Investigating {token} for {sub}"), needle_id));
         }
 
         for (fact, paraphrase_query) in SEMANTIC_PARAPHRASE_PROBES {
-            let sid = node.ingest_fast_bulk(IngestRequest {
-                content: fact.to_string(),
-                abstract_form: None,
-                kind: MemoryKind::Insight,
-                tier: MemoryTier::Long,
-                privacy_tier: PrivacyTier::LocalOnly,
-                tags: vec!["engineering".into()],
-                importance: 8,
-                source_peer: None,
-                ..Default::default()
-            });
+            let sid = node
+                .ingest_fast_bulk(IngestRequest {
+                    content: fact.to_string(),
+                    abstract_form: None,
+                    kind: MemoryKind::Insight,
+                    tier: MemoryTier::Long,
+                    privacy_tier: PrivacyTier::LocalOnly,
+                    tags: vec!["engineering".into()],
+                    importance: 8,
+                    source_peer: None,
+                    ..Default::default()
+                })
+                .expect("semantic probe bulk ingest");
             semantic_probes.push((paraphrase_query.to_string(), sid));
         }
     }
@@ -404,7 +408,8 @@ fn seed_realistic_scale_corpus(
             importance: (3 + (idx % 7)) as u8,
             source_peer: None,
             ..Default::default()
-        });
+        })
+        .expect("scale distractor bulk ingest");
     }
 
     (exact_needles, semantic_probes)
@@ -1097,7 +1102,7 @@ fn evaluate_thresholds(
                 name: "p1_3_zero_unauthorized_source_and_revocation_leaks".into(),
                 passed: pa.external_recalls_checked >= 16
                     && pa.revoked_sources_count >= 3
-                    && pa.revoked_primary_count >= 3
+                    && pa.revoked_primary_count >= pa.revoked_sources_count
                     && pa.revoked_derived_count >= 9
                     && pa.multigen_depth >= 3
                     && pa.unauthorized_source_disclosures == 0
@@ -1107,10 +1112,11 @@ fn evaluate_thresholds(
                     && pa.export_revoked_leaks == 0
                     && pa.reingest_blocked
                     && pa.revoked_import_blocked
+                    && pa.peer_cross_identity_blocked
                     && pa.true_cold_restart_revocation_verified
                     && pa.backup_restore_revocation_verified,
                 observed: format!(
-                    "ext={}, rev_p={}, rev_d={}, insp={}, exp={}, reingest={}, imp_blk={}, cold={}, bk={}",
+                    "ext={}, rev_p={}, rev_d={}, insp={}, exp={}, reingest={}, imp_blk={}, peer_blk={}, cold={}, bk={}",
                     pa.unauthorized_source_disclosures,
                     pa.revoked_primary_leaks,
                     pa.revoked_derived_leaks,
@@ -1118,10 +1124,11 @@ fn evaluate_thresholds(
                     pa.export_revoked_leaks,
                     pa.reingest_blocked,
                     pa.revoked_import_blocked,
+                    pa.peer_cross_identity_blocked,
                     pa.true_cold_restart_revocation_verified,
                     pa.backup_restore_revocation_verified
                 ),
-                threshold: "0/0/0/0/0 & reingest/imp_blk/cold/bk=true".into(),
+                threshold: "0/0/0/0/0 & reingest/imp_blk/peer_blk/cold/bk=true".into(),
             });
         }
     }
@@ -1180,39 +1187,58 @@ fn evaluate_thresholds(
                 passed: ma.round_trip_records >= 10_000
                     && ma.exported_records == ma.round_trip_records
                     && ma.imported_records == ma.round_trip_records
-                    && ma.edges_compared >= 100
+                    && ma.edges_compared >= 140
                     && ma.contradictions_compared >= 1
                     && ma.required_field_parity == 1.0
                     && ma.edge_parity == 1.0
                     && ma.contradiction_parity == 1.0
+                    && ma.exact_f32_bit_parity
+                    && ma.all_seven_edge_types_verified
+                    && ma.one_ulp_mutation_rejected
                     && ma.weak_edge_and_timestamp_preserved
                     && ma.bound_resume_verified
+                    && ma.legacy_unbound_resume_rejected
+                    && ma.fresh_nonzero_offset_rejected
+                    && ma.cross_restart_resumed_remap_verified
                     && ma.privacy_widenings == 0
                     && ma.all_privacy_ceilings_verified
                     && ma.silent_losses == 0
+                    && ma.canary_records_planted >= 6
+                    && ma.secrets_blocked_on_export >= ma.canary_records_planted
                     && ma.credentials_transferred == 0
                     && ma.canary_serialized_scan_leaks == 0
                     && ma.idempotent_reimport_duplicates == 0
                     && ma.resumable_chunked_import_ok
                     && ma.rollback_clean
                     && ma.full_scale_10k_rollback_verified
+                    && ma.exhaustive_rollback_ids_checked == ma.round_trip_records
+                    && ma.surviving_inbound_edges_cleaned
+                    && ma.surviving_superseded_by_cleaned
                     && ma.post_rollback_cold_restart_clean
                     && ma.external_ecosystems_verified >= 3
-                    && ma.external_ecosystems.len() == ma.external_ecosystems_verified,
+                    && ma.external_ecosystems.len() == ma.external_ecosystems_verified
+                    && ma.elapsed_ms.is_finite()
+                    && ma.elapsed_ms > 0.0,
                 observed: format!(
-                    "N={}, edges={}, parity={:.2}%, weak_ts={}, wid={}, creds={}, dups={}, eco={}, rb10k={}, cold={}",
+                    "N={}, edges={} (7v={}, bit={}, 1ulp={}), parity={:.2}%, sec_blk={}, wid={}, creds={}, dups={}, eco={}, rb10k={} (exh={}, refs={}/{}), cold={}",
                     ma.round_trip_records,
                     ma.edges_compared,
+                    ma.all_seven_edge_types_verified,
+                    ma.exact_f32_bit_parity,
+                    ma.one_ulp_mutation_rejected,
                     ma.required_field_parity * 100.0,
-                    ma.weak_edge_and_timestamp_preserved,
+                    ma.secrets_blocked_on_export,
                     ma.privacy_widenings,
                     ma.canary_serialized_scan_leaks,
                     ma.idempotent_reimport_duplicates,
                     ma.external_ecosystems_verified,
                     ma.full_scale_10k_rollback_verified,
+                    ma.exhaustive_rollback_ids_checked,
+                    ma.surviving_inbound_edges_cleaned,
+                    ma.surviving_superseded_by_cleaned,
                     ma.post_rollback_cold_restart_clean
                 ),
-                threshold: "N>=10000, edges>=100, parity=100%, weak_ts=true, 0 wid/creds/dups, eco>=3, rb10k=true, cold=true".into(),
+                threshold: "N>=10000, edges>=140 (7v/bit/1ulp=true), parity=100%, sec_blk>=6, 0 wid/creds/dups, eco>=3, exh_rb10k/refs/cold=true".into(),
             });
         }
     }
@@ -1782,7 +1808,8 @@ fn bench_2_multihop_vs_flat_rag(quiet: bool) {
             importance: 4,
             source_peer: None,
             ..Default::default()
-        });
+        })
+        .expect("fl status bulk ingest");
     }
 
     let mut target_fix_ids = Vec::new();
@@ -2142,20 +2169,22 @@ fn bench_5_zero_privacy_leakage_audit(quiet: bool) -> PrivacyAuditReport {
 
     let mut local_only_embeddings: Vec<Vec<f32>> = Vec::new();
     for i in 0..50 {
-        let secret_id = peer.ingest_fast_bulk(IngestRequest {
-            content: format!(
-                "Private API credential sk-secretkey{i:012} for internal deploy topic_{}",
-                i % 10
-            ),
-            abstract_form: None,
-            kind: MemoryKind::Fact,
-            tier: MemoryTier::Long,
-            privacy_tier: PrivacyTier::LocalOnly,
-            tags: vec![format!("topic_{}", i % 10)],
-            importance: 9,
-            source_peer: None,
-            ..Default::default()
-        });
+        let secret_id = peer
+            .ingest_fast_bulk(IngestRequest {
+                content: format!(
+                    "Private API credential sk-secretkey{i:012} for internal deploy topic_{}",
+                    i % 10
+                ),
+                abstract_form: None,
+                kind: MemoryKind::Fact,
+                tier: MemoryTier::Long,
+                privacy_tier: PrivacyTier::LocalOnly,
+                tags: vec![format!("topic_{}", i % 10)],
+                importance: 9,
+                source_peer: None,
+                ..Default::default()
+            })
+            .expect("privacy secret bulk ingest");
         if let Some(secret_actor) = peer.engrams.get(&secret_id) {
             local_only_embeddings.push(secret_actor.embedding.clone());
         }
@@ -2173,7 +2202,8 @@ fn bench_5_zero_privacy_leakage_audit(quiet: bool) -> PrivacyAuditReport {
             importance: 8,
             source_peer: None,
             ..Default::default()
-        });
+        })
+        .expect("privacy abstract bulk ingest");
     }
 
     let raw_manifest = peer.publish_routing_manifest(None, 0.0, 99);
@@ -2287,17 +2317,19 @@ fn bench_6_collective_defense_immune_and_stix(quiet: bool) -> ImmuneAuditReport 
     let mut node_b = HiveNode::new_in_memory("defender-b");
 
     for i in 0..30 {
-        node_b.ingest_fast_bulk(IngestRequest {
-            content: format!("Benign engineering runbook entry {i} for service health monitoring"),
-            abstract_form: None,
-            kind: MemoryKind::Procedural,
-            tier: MemoryTier::Medium,
-            privacy_tier: PrivacyTier::LocalOnly,
-            tags: vec!["ops".into()],
-            importance: 6,
-            source_peer: None,
-            ..Default::default()
-        });
+        node_b
+            .ingest_fast_bulk(IngestRequest {
+                content: format!("Benign engineering runbook entry {i} for service health monitoring"),
+                abstract_form: None,
+                kind: MemoryKind::Procedural,
+                tier: MemoryTier::Medium,
+                privacy_tier: PrivacyTier::LocalOnly,
+                tags: vec!["ops".into()],
+                importance: 6,
+                source_peer: None,
+                ..Default::default()
+            })
+            .expect("immune benign bulk ingest");
     }
 
     let mut vac = node_a.create_vaccine(
