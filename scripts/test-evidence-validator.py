@@ -1,18 +1,20 @@
 #!/usr/bin/env python3
-"""Comprehensive regression fixture suite for scripts/validate-evidence.py.
+"""Comprehensive regression fixture & property suite for scripts/validate-evidence.py.
 
-Tests 1 valid mathematically self-consistent evidence fixture + 29 malformed fixtures (30 checks total),
+Tests 1 valid self-consistent evidence fixture + 63 malformed fixtures (64 checks total) plus
+56 generated boundary, producer-cap, isolated-domain, and randomized serial-timing property checks,
 permanently locking in:
 - All 13 prior fixtures (summary-only, missing multihop, unknown version, under-populated E2E,
   failing threshold, NaN, tampered SHA-256, missing observed, recall=2.0, holdout=blind,
   reversed CI, substituted threshold, fabricated lift mean).
-- All 14 Checkpoint #2D independent adversarial mutations (single-category blind, removed category
-  arm, category scenarios=99999, duplicate category, R@1=0.90/MRR@5=0.0, false observed/threshold
-  strings while passed=true, deleted privacy exposure counts, scale queries=0 / probes=-1,
-  E2E 1 query & 1T QPS, E2E semantic recall 85.1% over 50 probes, blind total_scenarios=99999,
-  removed hive_metadata_ablation_mrr_delta, scale stripped to 100k only, privacy leaks=1).
-- Additional contract boundary checks (overall-vs-category weighted aggregate mismatch, boolean
-  substituted for integer 0, missing byzantine_fl/immune_audit sections).
+- All 14 Checkpoint #2D independent adversarial mutations.
+- All Checkpoint #2E serial elapsed-time polytope & physical domain regressions (`NEW-D1`/`NEW-D2`,
+  collective quantile excess, tiny QPS, non-monotonic reconfigs, FL margin & DP L2 bounds).
+- All Checkpoint #2F paired short-duration, producer QPS cap & intermediate overflow regressions
+  (`F1`, `F2` across all 5 timing records, server-internal relative excess, reversed sub-ns quantiles).
+- All Checkpoint #2G (`G1`) coordinated cross-field measurement-count (`2**64`, `10**303`, `10**305`,
+  `10**400`) and oversized-integer (`10**400` QPS/latency/scenario) controlled rejections plus
+  legitimate producer-cap acceptance and 1-ULP-over-cap rejection.
 """
 
 import copy
@@ -353,6 +355,42 @@ def run_all_adversarial_mutations(valid_data: dict, ver: str, manifest: dict, co
         ),
     )
 
+    # --- Checkpoint #2G G1: Coordinated cross-field measurement-count & oversized-integer arithmetic closure ---
+    def set_all_measured_queries(doc, count):
+        doc["environment"]["measured_queries_per_scale"] = count
+        for row in doc["scale"]:
+            row["measured_queries"] = count
+        doc["e2e_http"]["measured_queries"] = count
+
+    for label, count in (
+        ("2**64", 2**64),
+        ("10**303", 10**303),
+        ("10**305", 10**305),
+        ("10**400", 10**400),
+    ):
+        add(
+            f"CP2G G1: Coordinated measurement_queries={label} across environment + scale + e2e_http",
+            lambda d, c=count: set_all_measured_queries(d, c),
+        )
+
+    for idx in range(len(valid_data["scale"])):
+        add(
+            f"CP2G G1 scale[{idx}]: Oversized integer QPS=10**400 (controlled rejection, no OverflowError)",
+            lambda d, i=idx: d["scale"][i].__setitem__("qps", 10**400),
+        )
+    add(
+        "CP2G G1 e2e_http: Oversized integer QPS=10**400 (controlled rejection, no OverflowError)",
+        lambda d: d["e2e_http"].__setitem__("e2e_http_qps", 10**400),
+    )
+    add(
+        "CP2G G1 e2e_http: Oversized integer server_internal_p95_ms=10**400 (controlled rejection)",
+        lambda d: d["e2e_http"].__setitem__("server_internal_p95_ms", 10**400),
+    )
+    add(
+        "CP2G G1: Oversized integer blind.categories[0].scenarios=10**400 (controlled rejection)",
+        lambda d: d["blind"]["categories"][0].__setitem__("scenarios", 10**400),
+    )
+
     results = []
     for name, mutated in cases:
         errs = mod.validate_evidence(mutated, ver, manifest, 100_000, corpus_specs=corpus_specs)
@@ -384,6 +422,34 @@ def run_invariant_property_tests(valid_data: dict, ver: str, manifest: dict, cor
     bad_bnd["scale"][0]["max_ms"] = mx + 2.0
     errs_bad = mod.validate_evidence(bad_bnd, ver, manifest, 100_000, corpus_specs=corpus_specs)
     assert any("S_min" in e for e in errs_bad), f"S_min > T_total + eps_low must fail, got: {errs_bad}"
+
+    # 1b. Exact legitimate producer-cap boundary (qps = 1e6 * N, consistent scale timings) MUST PASS
+    #     and 1 ULP above producer cap MUST FAIL; isolated validate_latency_and_qps(10**303 / 10**400) MUST FAIL cleanly!
+    cap_qps = 1_000_000.0 * float(N)
+    cap_lat = 1000.0 / 1_000_000.0 / float(N) * float(N)  # T_total = 0.001ms; uniform 0.001ms/N per query -> S_max == T_total
+    uniform_lat = (1000.0 * float(N) / cap_qps) / float(N)  # 5e-6 ms for N=200
+    ok_cap = copy.deepcopy(valid_data)
+    ok_cap["scale"][0].update({
+        "p50_ms": uniform_lat,
+        "p95_ms": uniform_lat,
+        "p99_ms": uniform_lat,
+        "max_ms": uniform_lat,
+        "qps": cap_qps,
+    })
+    errs_cap = mod.validate_evidence(ok_cap, ver, manifest, 100_000, corpus_specs=corpus_specs)
+    assert errs_cap == [], f"Exact legitimate producer-cap boundary should pass, got: {errs_cap}"
+
+    over_cap = copy.deepcopy(ok_cap)
+    over_cap["scale"][0]["qps"] = math.nextafter(cap_qps, math.inf)
+    errs_over_cap = mod.validate_evidence(over_cap, ver, manifest, 100_000, corpus_specs=corpus_specs)
+    assert len(errs_over_cap) > 0, "1 ULP above producer QPS cap MUST fail"
+
+    iso_errs_303 = []
+    mod.validate_latency_and_qps(10**303, 1.0, 2.0, 3.0, 4.0, 500.0, "isolated_303", iso_errs_303)
+    assert len(iso_errs_303) > 0, "Isolated validate_latency_and_qps(10**303) MUST fail cleanly"
+    iso_errs_400 = []
+    mod.validate_latency_and_qps(10**400, 1.0, 2.0, 3.0, 4.0, 10**400, "isolated_400", iso_errs_400)
+    assert len(iso_errs_400) > 0, "Isolated validate_latency_and_qps(10**400) MUST fail cleanly without OverflowError"
 
     # 2. 25 randomly generated genuine serial latency distributions MUST ALL PASS (across microsecond to millisecond scales)
     for trial in range(25):
@@ -435,26 +501,26 @@ def run_invariant_property_tests(valid_data: dict, ver: str, manifest: dict, cor
         e = mod.validate_evidence(cand, ver, manifest, 100_000, corpus_specs=corpus_specs)
         assert len(e) > 0, f"Infeasible generated timing trial #{trial} (mode={mode}) was NOT rejected!"
 
-    return 52  # 2 boundary + 25 valid random + 25 invalid random
+    return 56  # 6 boundary/isolated checks + 25 valid random + 25 invalid random
 
 
 def main():
     benchmarks_dir = os.path.join(REPO_ROOT, "benchmarks")
     manifest = mod.load_manifest(os.path.join(benchmarks_dir, "MANIFEST.sha256"))
     corpus_specs = mod.load_corpus_specs(benchmarks_dir, manifest)
-    base = make_valid_fixture(manifest, corpus_specs, "1.1.6")
+    base = make_valid_fixture(manifest, corpus_specs, "1.1.8")
 
-    results = run_all_adversarial_mutations(base, "1.1.6", manifest, corpus_specs)
+    results = run_all_adversarial_mutations(base, "1.1.8", manifest, corpus_specs)
     total_checks = 1 + len(results)
-    errs = mod.validate_evidence(base, "1.1.6", manifest, 100_000, corpus_specs=corpus_specs)
+    errs = mod.validate_evidence(base, "1.1.8", manifest, 100_000, corpus_specs=corpus_specs, expected_queries=200)
     assert errs == [], f"Valid fixture failed: {errs}"
-    print(f"[1/{total_checks} PASS] Valid complete mathematically consistent fixture accepted")
+    print(f"[1/{total_checks} PASS] Valid complete consistent fixture accepted")
 
     for idx, (name, mut_errs) in enumerate(results, start=2):
         assert len(mut_errs) > 0, f"Malformed fixture #{idx-1} ('{name}') WAS INCORRECTLY ACCEPTED!"
         print(f"[{idx}/{total_checks} PASS] Malformed #{idx-1}: {name} rejected ({len(mut_errs)} err)")
 
-    prop_count = run_invariant_property_tests(base, "1.1.6", manifest, corpus_specs)
+    prop_count = run_invariant_property_tests(base, "1.1.8", manifest, corpus_specs)
     print(
         f"ALL {total_checks} FIXTURE CHECKS (1 valid + {len(results)} malformed) + "
         f"{prop_count} INVARIANT/BOUNDARY PROPERTY CHECKS PASSED!"

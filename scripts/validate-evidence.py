@@ -75,17 +75,50 @@ LIFT_ARM_PAIRS = (
 INV_LOG2_6 = 1.0 / math.log2(6.0)
 INV_LOG2_3 = 1.0 / math.log2(3.0)
 
+# Producer-representable bounded integer domains (well within Rust usize/u64 and IEEE-754 exact 2^53)
+MAX_RUST_U64 = (1 << 64) - 1
+MAX_LOGICAL_CPUS = 1_048_576
+MAX_MEASURED_QUERIES = 1_000_000
+MAX_WARMUP_QUERIES = 1_000_000
+MAX_PROBE_COUNT = 1_000_000
+MAX_POPULATION_N = 1_000_000_000
+MAX_SCENARIO_COUNT = 1_000_000
+
+
+def safe_repr(val) -> str:
+    try:
+        s = repr(val)
+        return s if len(s) <= 80 else s[:77] + "..."
+    except Exception:
+        return f"<{type(val).__name__}>"
+
 
 def is_exact_int(val) -> bool:
     return isinstance(val, int) and not isinstance(val, bool)
 
 
+def is_bounded_int(val, lo: int, hi: int) -> bool:
+    return is_exact_int(val) and lo <= val <= hi
+
+
+def to_finite_float(val):
+    """Safely convert int/float (never bool) to a strictly finite IEEE-754 float, or None."""
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    try:
+        f = float(val)
+    except (OverflowError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
 def is_finite_number(val) -> bool:
-    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)
+    return to_finite_float(val) is not None
 
 
 def is_probability(val) -> bool:
-    return is_finite_number(val) and 0.0 <= val <= 1.0
+    f = to_finite_float(val)
+    return f is not None and 0.0 <= f <= 1.0
 
 
 def is_nonempty_str(val) -> bool:
@@ -93,10 +126,11 @@ def is_nonempty_str(val) -> bool:
 
 
 def is_quantized_fraction(prob: float, count: int, tol: float = 1e-6) -> bool:
-    if not (is_probability(prob) and is_exact_int(count) and count > 0):
+    pf = to_finite_float(prob)
+    if pf is None or not (0.0 <= pf <= 1.0) or not is_bounded_int(count, 1, MAX_PROBE_COUNT):
         return False
-    hits = prob * count
-    return abs(hits - round(hits)) <= tol
+    hits = pf * float(count)
+    return math.isfinite(hits) and abs(hits - round(hits)) <= tol
 
 
 def normalize_manifest_key(path_str: str) -> str:
@@ -142,10 +176,12 @@ def load_corpus_specs(benchmarks_dir: str, manifest: dict) -> dict:
         with open(full, "r", encoding="utf-8") as f:
             corpus_json = json.load(f)
         scenarios = corpus_json.get("scenarios", [])
+        distractors = corpus_json.get("distractors", [])
         cat_counts = dict(Counter(s["category"] for s in scenarios))
         specs[key] = {
             "sha256": actual_sha,
             "total_scenarios": len(scenarios),
+            "background_distractors": len(distractors),
             "category_counts": cat_counts,
         }
     return specs
@@ -213,7 +249,7 @@ def validate_arm(arm, label: str, scenario_count, errors: list):
         )
 
     # Discrete scenario-count quantization checks
-    if is_exact_int(scenario_count) and scenario_count > 0:
+    if is_bounded_int(scenario_count, 1, MAX_SCENARIO_COUNT):
         if not is_quantized_fraction(r1, scenario_count):
             errors.append(
                 f"{label}.recall_at_1 ({r1}) is not an integer multiple of 1/{scenario_count} "
@@ -225,8 +261,8 @@ def validate_arm(arm, label: str, scenario_count, errors: list):
                 f"({r5 * scenario_count:.4f} hits)"
             )
         # Since every reciprocal rank in {0, 1, 1/2, 1/3, 1/4, 1/5} is a multiple of 1/60:
-        mrr_scaled = mrr * 60.0 * scenario_count
-        if abs(mrr_scaled - round(mrr_scaled)) > 1e-3:
+        mrr_scaled = float(mrr) * 60.0 * float(scenario_count)
+        if not math.isfinite(mrr_scaled) or abs(mrr_scaled - round(mrr_scaled)) > 1e-3:
             errors.append(
                 f"{label}.mrr_at_5 ({mrr}) is not a valid reciprocal-rank mean over {scenario_count} scenarios"
             )
@@ -234,77 +270,108 @@ def validate_arm(arm, label: str, scenario_count, errors: list):
 
 def rust_percentile_index(n_samples: int, p: float) -> int:
     """Matches crates/hive-bench/src/main.rs: `(((len - 1) as f64) * p).round() as usize` (round-half-away-from-zero)."""
-    idx = int(math.floor((n_samples - 1) * p + 0.5))
+    if not is_bounded_int(n_samples, 1, MAX_MEASURED_QUERIES):
+        raise ValueError(f"n_samples out of representable domain [1, {MAX_MEASURED_QUERIES}]: {safe_repr(n_samples)}")
+    idx = int(math.floor(float(n_samples - 1) * float(p) + 0.5))
     return min(max(idx, 0), n_samples - 1)
 
 
 def validate_latency_and_qps(
     n_queries, p50, p95, p99, max_ms, qps, label: str, errors: list
 ):
-    """Enforce ordering, producer QPS cap, overflow-free arithmetic, and serial order-statistic timing feasibility.
+    """Enforce bounded count domain, ordering, finite producer QPS cap, overflow-free arithmetic, and serial polytope feasibility.
 
-    For `N = n_queries` serially measured non-negative latencies sorted as x_0 <= ... <= x_{N-1}:
+    For `N = n_queries` in `[2, MAX_MEASURED_QUERIES]` serially measured non-negative latencies
+    sorted as x_0 <= ... <= x_{N-1}:
+      - Rejects measurement counts outside `[2, MAX_MEASURED_QUERIES]` BEFORE any float conversion
+        or rank calculation (closing arbitrary-precision integer overflow bypasses such as `2**64`,
+        `10**303`, `10**305`, and `10**400`).
+      - Converts every timing input through `to_finite_float` (converting oversized integer inputs
+        such as `10**400` into controlled validation errors rather than uncaught `OverflowError`).
       - Producer elapsed-seconds clamp `.max(1e-6)` (`crates/hive-bench/src/main.rs:950, 1185`)
-        caps representable QPS at `N / 1e-6 = 1_000_000 * N` (so `T_total_ms >= 0.001 ms`).
+        caps representable QPS at `N / 1e-6 = 1_000_000 * N` (verified finite strictly before comparison).
       - Derived duration `T_total_ms = 1000 * N / qps` and ALL intermediate sums/bounds MUST remain
         strictly finite IEEE-754 floats before any comparison (rejecting finite-input overflow pairs
         such as `qps = 5e-324` paired with `max_ms = 1.7e308`).
-      - Purely relative lower tolerance `eps_low = 1e-3 * T_total_ms` (ZERO macroscopic absolute floor)
-        accounts solely for QPS/float rounding without admitting impossible short-duration timings.
-      - Sharp lower bound on total query time:
-          S_min = (i95 - i50)*p50 + (i99 - i95)*p95 + ((N - 1) - i99)*p99 + max_ms
-        Every serial run MUST satisfy `max_ms <= T_total_ms + eps_low` AND `S_min <= T_total_ms + eps_low`.
-      - Sharp upper bound on total query time:
-          S_max = (i50 + 1)*p50 + (i95 - i50)*p95 + (i99 - i95)*p99 + ((N - 1) - i99)*max_ms
-        Every serial run MUST satisfy `T_total_ms <= S_max * 1.25` (purely proportional
-        25% loop/serialization overhead margin with zero macroscopic additive slack).
+      - Purely relative lower tolerance `eps_low = 1e-3 * T_total_ms` (ZERO macroscopic absolute floor).
+      - Sharp lower bound: `S_min = (i95 - i50)*p50 + (i99 - i95)*p95 + ((N - 1) - i99)*p99 + max_ms`,
+        enforcing `max_ms <= T_total_ms + eps_low` AND `S_min <= T_total_ms + eps_low`.
+      - Sharp upper bound: `S_max = (i50 + 1)*p50 + (i95 - i50)*p95 + (i99 - i95)*p99 + ((N - 1) - i99)*max_ms`,
+        enforcing `T_total_ms <= S_max * 1.25`.
     """
+    converted = {}
     for k, v in (("p50_ms", p50), ("p95_ms", p95), ("p99_ms", p99), ("max_ms", max_ms), ("qps", qps)):
-        if not is_finite_number(v) or v <= 0.0:
-            errors.append(f"{label}.{k} must be finite > 0, got {v!r}")
-    if not (is_exact_int(n_queries) and n_queries >= 2):
-        return
-    if not all(is_finite_number(v) and v > 0.0 for v in (p50, p95, p99, max_ms, qps)):
-        return
-    if float(p50) > float(p95) or float(p95) > float(p99) or float(p99) > float(max_ms):
+        fv = to_finite_float(v)
+        if fv is None or fv <= 0.0:
+            errors.append(f"{label}.{k} must be finite > 0, got {safe_repr(v)}")
+        else:
+            converted[k] = fv
+    if not is_bounded_int(n_queries, 2, MAX_MEASURED_QUERIES):
         errors.append(
-            f"{label} latency percentiles out of order: p50={p50} p95={p95} p99={p99} max={max_ms}"
+            f"{label}.measured_queries must be integer in [2, {MAX_MEASURED_QUERIES}], got {safe_repr(n_queries)}"
+        )
+        return
+    if len(converted) != 5:
+        return
+
+    p50_f = converted["p50_ms"]
+    p95_f = converted["p95_ms"]
+    p99_f = converted["p99_ms"]
+    max_f = converted["max_ms"]
+    qps_f = converted["qps"]
+
+    if p50_f > p95_f or p95_f > p99_f or p99_f > max_f:
+        errors.append(
+            f"{label} latency percentiles out of order: p50={p50_f} p95={p95_f} p99={p99_f} max={max_f}"
         )
         return
 
-    max_producer_qps = 1_000_000.0 * float(n_queries)
-    if float(qps) > max_producer_qps:
+    try:
+        n_f = float(n_queries)
+        max_producer_qps = 1_000_000.0 * n_f
+    except (OverflowError, ValueError, ArithmeticError) as exc:
+        errors.append(f"{label} producer QPS ceiling arithmetic overflowed: {exc}")
+        return
+
+    if not math.isfinite(max_producer_qps) or max_producer_qps <= 0.0:
         errors.append(
-            f"{label}.qps ({qps:.6g}) exceeds benchmark producer cap {max_producer_qps:.6g} "
+            f"{label} producer QPS ceiling is non-finite or non-positive: {max_producer_qps!r} (N={n_queries})"
+        )
+        return
+
+    if qps_f > max_producer_qps:
+        errors.append(
+            f"{label}.qps ({qps_f:.6g}) exceeds benchmark producer cap {max_producer_qps:.6g} "
             f"(N={n_queries}, minimum clamped duration 1e-6 s)"
         )
         return
 
-    i50 = rust_percentile_index(n_queries, 0.50)
-    i95 = rust_percentile_index(n_queries, 0.95)
-    i99 = rust_percentile_index(n_queries, 0.99)
     try:
-        t_total_ms = 1000.0 * float(n_queries) / float(qps)
+        i50 = rust_percentile_index(n_queries, 0.50)
+        i95 = rust_percentile_index(n_queries, 0.95)
+        i99 = rust_percentile_index(n_queries, 0.99)
+        t_total_ms = 1000.0 * n_f / qps_f
         eps_low = 1e-3 * t_total_ms
         t_total_upper = t_total_ms + eps_low
         s_min = (
-            (i95 - i50) * float(p50)
-            + (i99 - i95) * float(p95)
-            + ((n_queries - 1) - i99) * float(p99)
-            + float(max_ms)
+            float(i95 - i50) * p50_f
+            + float(i99 - i95) * p95_f
+            + float((n_queries - 1) - i99) * p99_f
+            + max_f
         )
         s_max = (
-            (i50 + 1) * float(p50)
-            + (i95 - i50) * float(p95)
-            + (i99 - i95) * float(p99)
-            + ((n_queries - 1) - i99) * float(max_ms)
+            float(i50 + 1) * p50_f
+            + float(i95 - i50) * p95_f
+            + float(i99 - i95) * p99_f
+            + float((n_queries - 1) - i99) * max_f
         )
         max_allowed_total = s_max * 1.25
-    except OverflowError as exc:
+    except (OverflowError, ValueError, ZeroDivisionError, ArithmeticError) as exc:
         errors.append(f"{label} derived serial-timing arithmetic overflowed: {exc}")
         return
 
     for calc_name, calc_val in (
+        ("max_producer_qps", max_producer_qps),
         ("T_total", t_total_ms),
         ("eps_low", eps_low),
         ("T_total+eps_low", t_total_upper),
@@ -318,21 +385,21 @@ def validate_latency_and_qps(
             )
             return
 
-    if float(max_ms) > t_total_upper:
+    if max_f > t_total_upper:
         errors.append(
-            f"{label}.max_ms ({max_ms:.6g}ms) exceeds total serial measured duration "
-            f"T_total={t_total_ms:.6g}ms (N={n_queries}, qps={qps:.6g})"
+            f"{label}.max_ms ({max_f:.6g}ms) exceeds total serial measured duration "
+            f"T_total={t_total_ms:.6g}ms (N={n_queries}, qps={qps_f:.6g})"
         )
     if s_min > t_total_upper:
         errors.append(
             f"{label} order-statistic minimum query sum S_min={s_min:.6g}ms exceeds total serial "
-            f"measured duration T_total={t_total_ms:.6g}ms (N={n_queries}, qps={qps:.6g}, "
-            f"p50={p50}, p95={p95}, p99={p99}, max={max_ms})"
+            f"measured duration T_total={t_total_ms:.6g}ms (N={n_queries}, qps={qps_f:.6g}, "
+            f"p50={p50_f}, p95={p95_f}, p99={p99_f}, max={max_f})"
         )
     if t_total_ms > max_allowed_total:
         errors.append(
             f"{label} implied total duration T_total={t_total_ms:.6g}ms exceeds serial upper bound "
-            f"{max_allowed_total:.6g}ms derived from S_max={s_max:.6g}ms (qps={qps:.6g} too low)"
+            f"{max_allowed_total:.6g}ms derived from S_max={s_max:.6g}ms (qps={qps_f:.6g} too low)"
         )
 
 
@@ -375,15 +442,37 @@ def validate_corpus_section(
 
     disk_spec = corpus_specs.get(expected_role_key) if corpus_specs else None
     total_scen = sec.get("total_scenarios")
-    if not is_exact_int(total_scen) or total_scen < min_scenarios:
-        errors.append(f"{name}.total_scenarios must be integer >= {min_scenarios}, got {total_scen!r}")
+    if not is_bounded_int(total_scen, min_scenarios, MAX_SCENARIO_COUNT):
+        errors.append(
+            f"{name}.total_scenarios must be integer in [{min_scenarios}, {MAX_SCENARIO_COUNT}], got {safe_repr(total_scen)}"
+        )
     elif disk_spec and total_scen != disk_spec["total_scenarios"]:
         errors.append(
             f"{name}.total_scenarios ({total_scen}) disagrees with ground-truth corpus on disk ({disk_spec['total_scenarios']})"
         )
 
-    if not is_exact_int(sec.get("bootstrap_resamples")) or sec["bootstrap_resamples"] < 1000:
-        errors.append(f"{name}.bootstrap_resamples must be integer >= 1000")
+    if not is_bounded_int(sec.get("bootstrap_resamples"), 1000, MAX_MEASURED_QUERIES):
+        errors.append(
+            f"{name}.bootstrap_resamples must be integer in [1000, {MAX_MEASURED_QUERIES}], got {safe_repr(sec.get('bootstrap_resamples'))}"
+        )
+    if "background_distractors" in sec:
+        bg_d = sec.get("background_distractors")
+        if not is_bounded_int(bg_d, 0, MAX_SCENARIO_COUNT):
+            errors.append(
+                f"{name}.background_distractors must be integer in [0, {MAX_SCENARIO_COUNT}], got {safe_repr(bg_d)}"
+            )
+        elif disk_spec and "background_distractors" in disk_spec and bg_d != disk_spec["background_distractors"]:
+            errors.append(
+                f"{name}.background_distractors ({bg_d}) disagrees with corpus on disk ({disk_spec['background_distractors']})"
+            )
+    if "total_active_documents" in sec:
+        tad = sec.get("total_active_documents")
+        if not is_bounded_int(tad, 1, MAX_POPULATION_N):
+            errors.append(
+                f"{name}.total_active_documents must be integer in [1, {MAX_POPULATION_N}], got {safe_repr(tad)}"
+            )
+        elif is_bounded_int(total_scen, 1, MAX_SCENARIO_COUNT) and tad < total_scen:
+            errors.append(f"{name}.total_active_documents ({tad}) < total_scenarios ({total_scen})")
 
     # Validate all 5 mandatory overall arms
     for arm_key in MANDATORY_OVERALL_ARMS:
@@ -432,8 +521,10 @@ def validate_corpus_section(
             errors.append(f"{name}.categories contains duplicate category '{cname}'")
             continue
         c_scen = cat.get("scenarios")
-        if not is_exact_int(c_scen) or c_scen <= 0:
-            errors.append(f"{name}.categories[{cname}].scenarios must be positive int, got {c_scen!r}")
+        if not is_bounded_int(c_scen, 1, MAX_SCENARIO_COUNT):
+            errors.append(
+                f"{name}.categories[{cname}].scenarios must be integer in [1, {MAX_SCENARIO_COUNT}], got {safe_repr(c_scen)}"
+            )
         else:
             sum_cat_scenarios += c_scen
             if disk_spec and cname in disk_spec["category_counts"]:
@@ -466,27 +557,27 @@ def validate_corpus_section(
         )
 
     # Recompute ALL 20 overall arm metrics as scenario-weighted average of category observations!
-    if sum_cat_scenarios > 0 and len(seen_cats) == len(cats):
+    if is_bounded_int(sum_cat_scenarios, 1, MAX_SCENARIO_COUNT) and len(seen_cats) == len(cats):
         for arm_short, arm_overall in zip(MANDATORY_ARMS, MANDATORY_OVERALL_ARMS):
             ov = sec.get(arm_overall)
             if not isinstance(ov, dict):
                 continue
             for metric in ("recall_at_1", "recall_at_5", "mrr_at_5", "ndcg_at_5"):
-                if not is_probability(ov.get(metric)):
+                ov_f = to_finite_float(ov.get(metric))
+                if ov_f is None or not (0.0 <= ov_f <= 1.0):
                     continue
                 if all(
                     isinstance(c.get(arm_short), dict)
                     and is_probability(c[arm_short].get(metric))
-                    and is_exact_int(c.get("scenarios"))
-                    and c["scenarios"] > 0
+                    and is_bounded_int(c.get("scenarios"), 1, MAX_SCENARIO_COUNT)
                     for c in seen_cats.values()
                 ):
                     weighted = sum(
-                        c[arm_short][metric] * c["scenarios"] for c in seen_cats.values()
+                        float(c[arm_short][metric]) * float(c["scenarios"]) for c in seen_cats.values()
                     ) / float(sum_cat_scenarios)
-                    if abs(ov[metric] - weighted) > 1e-6:
+                    if not math.isfinite(weighted) or abs(ov_f - weighted) > 1e-6:
                         errors.append(
-                            f"{name}.{arm_overall}.{metric} ({ov[metric]:.8f}) disagrees with "
+                            f"{name}.{arm_overall}.{metric} ({ov_f:.8f}) disagrees with "
                             f"scenario-weighted category mean ({weighted:.8f})"
                         )
 
@@ -565,6 +656,7 @@ def validate_evidence(
     manifest: dict,
     min_e2e_n: int,
     corpus_specs: dict = None,
+    expected_queries: int = None,
 ) -> list:
     errors = []
     expected_thresholds = {}
@@ -593,25 +685,29 @@ def validate_evidence(
             errors.append("environment.arch missing")
         if env.get("build_profile") != "release":
             errors.append(f"environment.build_profile must be 'release', got {env.get('build_profile')!r}")
-        if not is_exact_int(env.get("logical_cpus")) or env["logical_cpus"] < 1:
-            errors.append("environment.logical_cpus must be positive int")
+        if not is_bounded_int(env.get("logical_cpus"), 1, MAX_LOGICAL_CPUS):
+            errors.append(f"environment.logical_cpus must be integer in [1, {MAX_LOGICAL_CPUS}], got {safe_repr(env.get('logical_cpus'))}")
         env_scale_max = env.get("scale_max")
-        if not is_exact_int(env_scale_max) or env_scale_max < 100_000:
-            errors.append(f"environment.scale_max must be integer >= 100000, got {env_scale_max!r}")
+        if not is_bounded_int(env_scale_max, 100_000, MAX_POPULATION_N):
+            errors.append(f"environment.scale_max must be integer in [100000, {MAX_POPULATION_N}], got {safe_repr(env_scale_max)}")
         env_e2e_n = env.get("e2e_n")
-        if not is_exact_int(env_e2e_n) or env_e2e_n < min_e2e_n:
-            errors.append(f"environment.e2e_n must be integer >= {min_e2e_n}, got {env_e2e_n!r}")
+        if not is_bounded_int(env_e2e_n, min_e2e_n, MAX_POPULATION_N):
+            errors.append(f"environment.e2e_n must be integer in [{min_e2e_n}, {MAX_POPULATION_N}], got {safe_repr(env_e2e_n)}")
         env_measured_q = env.get("measured_queries_per_scale")
-        if not is_exact_int(env_measured_q) or env_measured_q < 100:
-            errors.append(f"environment.measured_queries_per_scale must be integer >= 100, got {env_measured_q!r}")
-        if not is_exact_int(env.get("warmup_queries")) or env["warmup_queries"] < 10:
-            errors.append(f"environment.warmup_queries must be integer >= 10, got {env.get('warmup_queries')!r}")
+        if not is_bounded_int(env_measured_q, 100, MAX_MEASURED_QUERIES):
+            errors.append(f"environment.measured_queries_per_scale must be integer in [100, {MAX_MEASURED_QUERIES}], got {safe_repr(env_measured_q)}")
+        elif expected_queries is not None and env_measured_q != expected_queries:
+            errors.append(
+                f"environment.measured_queries_per_scale ({env_measured_q}) != protocol expected_queries ({expected_queries})"
+            )
+        if not is_bounded_int(env.get("warmup_queries"), 10, MAX_WARMUP_QUERIES):
+            errors.append(f"environment.warmup_queries must be integer in [10, {MAX_WARMUP_QUERIES}], got {safe_repr(env.get('warmup_queries'))}")
         env_exact_probes = env.get("exact_probe_count")
-        if not is_exact_int(env_exact_probes) or env_exact_probes < 25:
-            errors.append(f"environment.exact_probe_count must be integer >= 25, got {env_exact_probes!r}")
+        if not is_bounded_int(env_exact_probes, 25, MAX_PROBE_COUNT):
+            errors.append(f"environment.exact_probe_count must be integer in [25, {MAX_PROBE_COUNT}], got {safe_repr(env_exact_probes)}")
         env_sem_probes = env.get("semantic_probe_count")
-        if not is_exact_int(env_sem_probes) or env_sem_probes < 50:
-            errors.append(f"environment.semantic_probe_count must be integer >= 50, got {env_sem_probes!r}")
+        if not is_bounded_int(env_sem_probes, 50, MAX_PROBE_COUNT):
+            errors.append(f"environment.semantic_probe_count must be integer in [50, {MAX_PROBE_COUNT}], got {safe_repr(env_sem_probes)}")
 
     # 2. Complete prescribed scale ladder & physical latency/QPS/quantization consistency
     scale = data.get("scale")
@@ -624,47 +720,54 @@ def validate_evidence(
                 errors.append(f"scale[{idx}] must be an object")
                 continue
             n_val = pt.get("n")
-            if not is_exact_int(n_val) or n_val <= 0:
-                errors.append(f"scale[{idx}].n must be positive int, got {n_val!r}")
+            if not is_bounded_int(n_val, 1, MAX_POPULATION_N):
+                errors.append(f"scale[{idx}].n must be integer in [1, {MAX_POPULATION_N}], got {safe_repr(n_val)}")
             else:
                 seen_ns.append(n_val)
             if pt.get("index_strategy") not in ("exact_f32", "quantized_int8", "hnsw_ann"):
                 errors.append(f"scale[{idx}].index_strategy must be exact_f32|quantized_int8|hnsw_ann, got {pt.get('index_strategy')!r}")
             mq = pt.get("measured_queries")
-            if not is_exact_int(mq) or mq < 100:
-                errors.append(f"scale[{idx}].measured_queries must be integer >= 100, got {mq!r}")
-            elif is_exact_int(env_measured_q) and mq != env_measured_q:
+            if not is_bounded_int(mq, 100, MAX_MEASURED_QUERIES):
+                errors.append(f"scale[{idx}].measured_queries must be integer in [100, {MAX_MEASURED_QUERIES}], got {safe_repr(mq)}")
+            elif is_bounded_int(env_measured_q, 100, MAX_MEASURED_QUERIES) and mq != env_measured_q:
                 errors.append(f"scale[{idx}].measured_queries ({mq}) != environment.measured_queries_per_scale ({env_measured_q})")
             ep = pt.get("exact_probe_count")
             sp = pt.get("semantic_probe_count")
-            if not is_exact_int(ep) or ep < 25:
-                errors.append(f"scale[{idx}].exact_probe_count must be integer >= 25, got {ep!r}")
-            elif is_exact_int(env_exact_probes) and ep != env_exact_probes:
+            if not is_bounded_int(ep, 25, MAX_PROBE_COUNT):
+                errors.append(f"scale[{idx}].exact_probe_count must be integer in [25, {MAX_PROBE_COUNT}], got {safe_repr(ep)}")
+            elif is_bounded_int(env_exact_probes, 25, MAX_PROBE_COUNT) and ep != env_exact_probes:
                 errors.append(f"scale[{idx}].exact_probe_count ({ep}) != environment.exact_probe_count ({env_exact_probes})")
-            if not is_exact_int(sp) or sp < 50:
-                errors.append(f"scale[{idx}].semantic_probe_count must be integer >= 50, got {sp!r}")
-            elif is_exact_int(env_sem_probes) and sp != env_sem_probes:
+            if not is_bounded_int(sp, 50, MAX_PROBE_COUNT):
+                errors.append(f"scale[{idx}].semantic_probe_count must be integer in [50, {MAX_PROBE_COUNT}], got {safe_repr(sp)}")
+            elif is_bounded_int(env_sem_probes, 50, MAX_PROBE_COUNT) and sp != env_sem_probes:
                 errors.append(f"scale[{idx}].semantic_probe_count ({sp}) != environment.semantic_probe_count ({env_sem_probes})")
 
             ex_r5 = pt.get("exact_id_needle_recall_at_5")
             sem_r5 = pt.get("semantic_paraphrase_recall_at_5")
             if not is_probability(ex_r5):
-                errors.append(f"scale[{idx}].exact_id_needle_recall_at_5 must be finite probability in [0, 1], got {ex_r5!r}")
-            elif is_exact_int(ep) and ep > 0 and not is_quantized_fraction(ex_r5, ep):
+                errors.append(f"scale[{idx}].exact_id_needle_recall_at_5 must be finite probability in [0, 1], got {safe_repr(ex_r5)}")
+            elif is_bounded_int(ep, 1, MAX_PROBE_COUNT) and not is_quantized_fraction(ex_r5, ep):
                 errors.append(
                     f"scale[{idx}].exact_id_needle_recall_at_5 ({ex_r5}) is not an integer hit ratio over {ep} probes"
                 )
             if not is_probability(sem_r5):
-                errors.append(f"scale[{idx}].semantic_paraphrase_recall_at_5 must be finite probability in [0, 1], got {sem_r5!r}")
-            elif is_exact_int(sp) and sp > 0 and not is_quantized_fraction(sem_r5, sp):
+                errors.append(f"scale[{idx}].semantic_paraphrase_recall_at_5 must be finite probability in [0, 1], got {safe_repr(sem_r5)}")
+            elif is_bounded_int(sp, 1, MAX_PROBE_COUNT) and not is_quantized_fraction(sem_r5, sp):
                 errors.append(
                     f"scale[{idx}].semantic_paraphrase_recall_at_5 ({sem_r5}) is not an integer hit ratio over {sp} probes"
                 )
 
-            if not is_finite_number(pt.get("ingest_rate_per_sec")) or pt["ingest_rate_per_sec"] <= 0.0:
-                errors.append(f"scale[{idx}].ingest_rate_per_sec must be finite > 0, got {pt.get('ingest_rate_per_sec')!r}")
-            if not is_exact_int(pt.get("reconfigs")) or pt["reconfigs"] < 0:
-                errors.append(f"scale[{idx}].reconfigs must be non-negative int, got {pt.get('reconfigs')!r}")
+            ingest_rate_f = to_finite_float(pt.get("ingest_rate_per_sec"))
+            if ingest_rate_f is None or ingest_rate_f <= 0.0:
+                errors.append(f"scale[{idx}].ingest_rate_per_sec must be finite > 0, got {safe_repr(pt.get('ingest_rate_per_sec'))}")
+            elif is_bounded_int(n_val, 1, MAX_POPULATION_N):
+                max_ingest_rate = 1_000_000.0 * float(n_val)
+                if not math.isfinite(max_ingest_rate) or ingest_rate_f > max_ingest_rate:
+                    errors.append(
+                        f"scale[{idx}].ingest_rate_per_sec ({ingest_rate_f:.6g}) exceeds producer cap {max_ingest_rate:.6g}"
+                    )
+            if not is_bounded_int(pt.get("reconfigs"), 0, MAX_RUST_U64):
+                errors.append(f"scale[{idx}].reconfigs must be u64 int in [0, {MAX_RUST_U64}], got {safe_repr(pt.get('reconfigs'))}")
 
             validate_latency_and_qps(
                 mq,
@@ -732,17 +835,18 @@ def validate_evidence(
         if hv != expected_ver:
             errors.append(f"e2e_http.hived_version mismatch: expected '{expected_ver}', got {hv!r}")
         e2e_n = e2e.get("persisted_engrams")
-        if not is_exact_int(e2e_n) or e2e_n < min_e2e_n:
-            errors.append(f"e2e_http.persisted_engrams must be >= {min_e2e_n}, got {e2e_n!r}")
-        elif is_exact_int(env_e2e_n) and e2e_n != env_e2e_n:
+        if not is_bounded_int(e2e_n, min_e2e_n, MAX_POPULATION_N):
+            errors.append(f"e2e_http.persisted_engrams must be integer in [{min_e2e_n}, {MAX_POPULATION_N}], got {safe_repr(e2e_n)}")
+        elif is_bounded_int(env_e2e_n, min_e2e_n, MAX_POPULATION_N) and e2e_n != env_e2e_n:
             errors.append(f"e2e_http.persisted_engrams ({e2e_n}) != environment.e2e_n ({env_e2e_n})")
 
-        if not is_finite_number(e2e.get("startup_ms")) or e2e["startup_ms"] <= 0.0:
-            errors.append(f"e2e_http.startup_ms must be finite > 0, got {e2e.get('startup_ms')!r}")
+        startup_f = to_finite_float(e2e.get("startup_ms"))
+        if startup_f is None or startup_f <= 0.0 or startup_f > 3_600_000.0:
+            errors.append(f"e2e_http.startup_ms must be finite in (0, 3600000], got {safe_repr(e2e.get('startup_ms'))}")
         e2e_mq = e2e.get("measured_queries")
-        if not is_exact_int(e2e_mq) or e2e_mq < 100:
-            errors.append(f"e2e_http.measured_queries must be integer >= 100, got {e2e_mq!r}")
-        elif is_exact_int(env_measured_q) and e2e_mq != env_measured_q:
+        if not is_bounded_int(e2e_mq, 100, MAX_MEASURED_QUERIES):
+            errors.append(f"e2e_http.measured_queries must be integer in [100, {MAX_MEASURED_QUERIES}], got {safe_repr(e2e_mq)}")
+        elif is_bounded_int(env_measured_q, 100, MAX_MEASURED_QUERIES) and e2e_mq != env_measured_q:
             errors.append(f"e2e_http.measured_queries ({e2e_mq}) != environment.measured_queries_per_scale ({env_measured_q})")
 
         validate_latency_and_qps(
@@ -755,40 +859,41 @@ def validate_evidence(
             "e2e_http",
             errors,
         )
-        sip50 = e2e.get("server_internal_p50_ms")
-        sip95 = e2e.get("server_internal_p95_ms")
-        if not is_finite_number(sip50) or sip50 <= 0.0 or not is_finite_number(sip95) or sip95 <= 0.0:
+        sip50_f = to_finite_float(e2e.get("server_internal_p50_ms"))
+        sip95_f = to_finite_float(e2e.get("server_internal_p95_ms"))
+        if sip50_f is None or sip50_f <= 0.0 or sip95_f is None or sip95_f <= 0.0:
             errors.append("e2e_http.server_internal_p50_ms and server_internal_p95_ms must be finite > 0")
-        elif float(sip50) > float(sip95):
-            errors.append(f"e2e_http.server_internal_p50_ms ({sip50}) > server_internal_p95_ms ({sip95})")
+        elif sip50_f > sip95_f:
+            errors.append(f"e2e_http.server_internal_p50_ms ({sip50_f}) > server_internal_p95_ms ({sip95_f})")
         else:
-            outer_p50 = e2e.get("e2e_http_p50_ms")
-            outer_p95 = e2e.get("e2e_http_p95_ms")
-            if is_finite_number(outer_p50) and outer_p50 > 0.0:
-                lim50 = float(outer_p50) * 1.001
+            outer_p50_f = to_finite_float(e2e.get("e2e_http_p50_ms"))
+            outer_p95_f = to_finite_float(e2e.get("e2e_http_p95_ms"))
+            if outer_p50_f is not None and outer_p50_f > 0.0:
+                lim50 = outer_p50_f * 1.001
                 if not math.isfinite(lim50) or lim50 <= 0.0:
                     errors.append("e2e_http server_internal_p50_ms comparison bound overflowed")
-                elif float(sip50) > lim50:
+                elif sip50_f > lim50:
                     errors.append(
-                        f"e2e_http.server_internal_p50_ms ({sip50}) exceeds outer client e2e_http_p50_ms ({outer_p50})"
+                        f"e2e_http.server_internal_p50_ms ({sip50_f}) exceeds outer client e2e_http_p50_ms ({outer_p50_f})"
                     )
-            if is_finite_number(outer_p95) and outer_p95 > 0.0:
-                lim95 = float(outer_p95) * 1.001
+            if outer_p95_f is not None and outer_p95_f > 0.0:
+                lim95 = outer_p95_f * 1.001
                 if not math.isfinite(lim95) or lim95 <= 0.0:
                     errors.append("e2e_http server_internal_p95_ms comparison bound overflowed")
-                elif float(sip95) > lim95:
+                elif sip95_f > lim95:
                     errors.append(
-                        f"e2e_http.server_internal_p95_ms ({sip95}) exceeds outer client e2e_http_p95_ms ({outer_p95})"
+                        f"e2e_http.server_internal_p95_ms ({sip95_f}) exceeds outer client e2e_http_p95_ms ({outer_p95_f})"
                     )
-            if is_exact_int(e2e_mq) and e2e_mq >= 2 and is_finite_number(e2e.get("e2e_http_qps")) and e2e["e2e_http_qps"] > 0.0:
+            e2e_qps_f = to_finite_float(e2e.get("e2e_http_qps"))
+            if is_bounded_int(e2e_mq, 2, MAX_MEASURED_QUERIES) and e2e_qps_f is not None and e2e_qps_f > 0.0:
                 try:
-                    t_tot = 1000.0 * float(e2e_mq) / float(e2e["e2e_http_qps"])
+                    t_tot = 1000.0 * float(e2e_mq) / e2e_qps_f
                     eps_low = 1e-3 * t_tot
                     t_tot_upper = t_tot + eps_low
                     i50 = rust_percentile_index(e2e_mq, 0.50)
                     i95 = rust_percentile_index(e2e_mq, 0.95)
-                    s_min_srv = (i95 - i50) * float(sip50) + (e2e_mq - i95) * float(sip95)
-                except OverflowError as exc:
+                    s_min_srv = float(i95 - i50) * sip50_f + float(e2e_mq - i95) * sip95_f
+                except (OverflowError, ValueError, ZeroDivisionError, ArithmeticError) as exc:
                     errors.append(f"e2e_http server-internal timing arithmetic overflowed: {exc}")
                 else:
                     if not all(math.isfinite(v) and v > 0.0 for v in (t_tot, eps_low, t_tot_upper, s_min_srv)):
@@ -803,26 +908,26 @@ def validate_evidence(
 
         ep = e2e.get("exact_probe_count")
         sp = e2e.get("semantic_probe_count")
-        if not is_exact_int(ep) or ep < 25:
-            errors.append(f"e2e_http.exact_probe_count must be integer >= 25, got {ep!r}")
-        elif is_exact_int(env_exact_probes) and ep != env_exact_probes:
+        if not is_bounded_int(ep, 25, MAX_PROBE_COUNT):
+            errors.append(f"e2e_http.exact_probe_count must be integer in [25, {MAX_PROBE_COUNT}], got {safe_repr(ep)}")
+        elif is_bounded_int(env_exact_probes, 25, MAX_PROBE_COUNT) and ep != env_exact_probes:
             errors.append(f"e2e_http.exact_probe_count ({ep}) != environment.exact_probe_count ({env_exact_probes})")
-        if not is_exact_int(sp) or sp < 50:
-            errors.append(f"e2e_http.semantic_probe_count must be integer >= 50, got {sp!r}")
-        elif is_exact_int(env_sem_probes) and sp != env_sem_probes:
+        if not is_bounded_int(sp, 50, MAX_PROBE_COUNT):
+            errors.append(f"e2e_http.semantic_probe_count must be integer in [50, {MAX_PROBE_COUNT}], got {safe_repr(sp)}")
+        elif is_bounded_int(env_sem_probes, 50, MAX_PROBE_COUNT) and sp != env_sem_probes:
             errors.append(f"e2e_http.semantic_probe_count ({sp}) != environment.semantic_probe_count ({env_sem_probes})")
 
         ex_r5 = e2e.get("e2e_exact_needle_recall_at_5")
         sem_r5 = e2e.get("e2e_semantic_paraphrase_recall_at_5")
         if not is_probability(ex_r5):
-            errors.append(f"e2e_http.e2e_exact_needle_recall_at_5 must be finite probability in [0, 1], got {ex_r5!r}")
-        elif is_exact_int(ep) and ep > 0 and not is_quantized_fraction(ex_r5, ep):
+            errors.append(f"e2e_http.e2e_exact_needle_recall_at_5 must be finite probability in [0, 1], got {safe_repr(ex_r5)}")
+        elif is_bounded_int(ep, 1, MAX_PROBE_COUNT) and not is_quantized_fraction(ex_r5, ep):
             errors.append(
                 f"e2e_http.e2e_exact_needle_recall_at_5 ({ex_r5}) is not an integer hit ratio over {ep} probes"
             )
         if not is_probability(sem_r5):
-            errors.append(f"e2e_http.e2e_semantic_paraphrase_recall_at_5 must be finite probability in [0, 1], got {sem_r5!r}")
-        elif is_exact_int(sp) and sp > 0 and not is_quantized_fraction(sem_r5, sp):
+            errors.append(f"e2e_http.e2e_semantic_paraphrase_recall_at_5 must be finite probability in [0, 1], got {safe_repr(sem_r5)}")
+        elif is_bounded_int(sp, 1, MAX_PROBE_COUNT) and not is_quantized_fraction(sem_r5, sp):
             errors.append(
                 f"e2e_http.e2e_semantic_paraphrase_recall_at_5 ({sem_r5}) is not an integer hit ratio over {sp} probes"
             )
@@ -905,8 +1010,8 @@ def validate_evidence(
         for k, minimum in req_priv_ints:
             if k not in priv:
                 errors.append(f"privacy.{k} is mandatory and missing")
-            elif not is_exact_int(priv.get(k)) or priv[k] < minimum:
-                errors.append(f"privacy.{k} must be integer >= {minimum}, got {priv.get(k)!r}")
+            elif not is_bounded_int(priv.get(k), minimum, MAX_RUST_U64):
+                errors.append(f"privacy.{k} must be integer in [{minimum}, {MAX_RUST_U64}], got {safe_repr(priv.get(k))}")
         if (
             is_exact_int(priv.get("recalls_executed"))
             and is_exact_int(priv.get("total_bids_inspected"))
@@ -926,12 +1031,12 @@ def validate_evidence(
             elif not is_exact_int(priv.get(k)) or priv[k] != 0:
                 errors.append(f"privacy.{k} must be integer 0, got {priv.get(k)!r}")
 
-        max_cos = priv.get("max_centroid_cosine_to_local_only")
-        mean_l2 = priv.get("mean_dp_perturbation_l2")
-        if not is_finite_number(max_cos) or not (-1.0 <= max_cos <= 1.0):
-            errors.append(f"privacy.max_centroid_cosine_to_local_only must be in [-1, 1], got {max_cos!r}")
-        if not is_finite_number(mean_l2) or mean_l2 <= 0.0 or mean_l2 > 2.0 + 1e-5:
-            errors.append(f"privacy.mean_dp_perturbation_l2 must be in (0, 2.0] for unit-norm centroids, got {mean_l2!r}")
+        max_cos = to_finite_float(priv.get("max_centroid_cosine_to_local_only"))
+        mean_l2 = to_finite_float(priv.get("mean_dp_perturbation_l2"))
+        if max_cos is None or not (-1.0 <= max_cos <= 1.0):
+            errors.append(f"privacy.max_centroid_cosine_to_local_only must be in [-1, 1], got {safe_repr(priv.get('max_centroid_cosine_to_local_only'))}")
+        if mean_l2 is None or mean_l2 <= 0.0 or mean_l2 > 2.0 + 1e-5:
+            errors.append(f"privacy.mean_dp_perturbation_l2 must be in (0, 2.0] for unit-norm centroids, got {safe_repr(priv.get('mean_dp_perturbation_l2'))}")
         if not is_nonempty_str(priv.get("caveat")):
             errors.append("privacy.caveat is mandatory and must be non-empty")
 
@@ -950,14 +1055,14 @@ def validate_evidence(
     else:
         rt = fl.get("rounds_tested")
         rej = fl.get("attacker_rounds_rejected")
-        if not is_exact_int(rt) or rt < 3:
-            errors.append(f"byzantine_fl.rounds_tested must be integer >= 3, got {rt!r}")
-        if not is_exact_int(rej) or rej < 0 or (is_exact_int(rt) and rej > rt):
-            errors.append(f"byzantine_fl.attacker_rounds_rejected invalid: {rej!r} (rounds={rt!r})")
+        if not is_bounded_int(rt, 3, MAX_RUST_U64):
+            errors.append(f"byzantine_fl.rounds_tested must be integer in [3, {MAX_RUST_U64}], got {safe_repr(rt)}")
+        if not is_bounded_int(rej, 0, MAX_RUST_U64) or (is_exact_int(rt) and rej > rt):
+            errors.append(f"byzantine_fl.attacker_rounds_rejected invalid: {safe_repr(rej)} (rounds={safe_repr(rt)})")
         for fk in ("cold_start_margin_before", "cold_start_margin_after"):
-            mv = fl.get(fk)
-            if not is_finite_number(mv) or not (-1.0 <= mv <= 1.0):
-                errors.append(f"byzantine_fl.{fk} must be finite in [-1.0, 1.0], got {mv!r}")
+            mv = to_finite_float(fl.get(fk))
+            if mv is None or not (-1.0 <= mv <= 1.0):
+                errors.append(f"byzantine_fl.{fk} must be finite in [-1.0, 1.0], got {safe_repr(fl.get(fk))}")
         if is_exact_int(rt) and is_exact_int(rej):
             expected_thresholds["byzantine_fl_attacker_rejection"] = (
                 rt >= 3 and rej == rt,
@@ -980,18 +1085,18 @@ def validate_evidence(
         osv_v = im.get("osv_schema_version")
         if not isinstance(drp, bool):
             errors.append("immune_audit.dry_run_passed must be bool")
-        if not is_exact_int(fp) or fp < 0:
-            errors.append(f"immune_audit.benign_false_positives must be non-negative int, got {fp!r}")
-        if not is_exact_int(ra) or ra < 1:
-            errors.append(f"immune_audit.rules_added must be integer >= 1, got {ra!r}")
-        if not is_exact_int(fca) or fca < 1:
-            errors.append(f"immune_audit.first_contact_attacks must be integer >= 1, got {fca!r}")
-        if not is_exact_int(fcb) or fcb < 0 or (is_exact_int(fca) and fcb > fca):
-            errors.append(f"immune_audit.first_contact_blocked invalid: {fcb!r} (attacks={fca!r})")
+        if not is_bounded_int(fp, 0, MAX_RUST_U64):
+            errors.append(f"immune_audit.benign_false_positives must be u64 int, got {safe_repr(fp)}")
+        if not is_bounded_int(ra, 1, MAX_RUST_U64):
+            errors.append(f"immune_audit.rules_added must be integer in [1, {MAX_RUST_U64}], got {safe_repr(ra)}")
+        if not is_bounded_int(fca, 1, MAX_RUST_U64):
+            errors.append(f"immune_audit.first_contact_attacks must be integer in [1, {MAX_RUST_U64}], got {safe_repr(fca)}")
+        if not is_bounded_int(fcb, 0, MAX_RUST_U64) or (is_exact_int(fca) and fcb > fca):
+            errors.append(f"immune_audit.first_contact_blocked invalid: {safe_repr(fcb)} (attacks={safe_repr(fca)})")
         if stix_v != "2.1":
             errors.append(f"immune_audit.stix_spec_version must be '2.1', got {stix_v!r}")
-        if not is_exact_int(stix_n) or stix_n < 1:
-            errors.append(f"immune_audit.stix_object_count must be integer >= 1, got {stix_n!r}")
+        if not is_bounded_int(stix_n, 1, MAX_RUST_U64):
+            errors.append(f"immune_audit.stix_object_count must be integer in [1, {MAX_RUST_U64}], got {safe_repr(stix_n)}")
         if osv_v != "1.6.0":
             errors.append(f"immune_audit.osv_schema_version must be '1.6.0', got {osv_v!r}")
         if (
@@ -1067,11 +1172,12 @@ def validate_evidence(
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Fail-closed mathematical & schema validator for HIVE MIND benchmark evidence JSON")
+    parser = argparse.ArgumentParser(description="Fail-closed schema, retrieval-invariant & serial-timing validator for HIVE MIND benchmark evidence JSON")
     parser.add_argument("evidence_path", help="Path to benchmarks/evidence-<TAG>.json")
-    parser.add_argument("expected_version", help="Expected semver (e.g. 1.1.5 or v1.1.5)")
+    parser.add_argument("expected_version", help="Expected semver (e.g. 1.1.8 or v1.1.8)")
     parser.add_argument("--manifest", default="benchmarks/MANIFEST.sha256", help="Path to MANIFEST.sha256")
     parser.add_argument("--min-e2e-n", type=int, default=100_000, help="Minimum persisted E2E HTTP population")
+    parser.add_argument("--expected-queries", type=int, default=None, help="Exact measured_queries count required by frozen publication protocol (e.g. 200)")
     args = parser.parse_args()
 
     expected_ver = args.expected_version.lstrip("v")
@@ -1102,7 +1208,14 @@ def main():
         print(f"ERROR: expected both blind and holdout corpus files on disk in '{benchmarks_dir}'", file=sys.stderr)
         sys.exit(1)
 
-    errors = validate_evidence(data, expected_ver, manifest, args.min_e2e_n, corpus_specs=corpus_specs)
+    errors = validate_evidence(
+        data,
+        expected_ver,
+        manifest,
+        args.min_e2e_n,
+        corpus_specs=corpus_specs,
+        expected_queries=args.expected_queries,
+    )
     if errors:
         print(f"EVIDENCE VALIDATION FAILED ({len(errors)} error(s)):", file=sys.stderr)
         for err in errors:

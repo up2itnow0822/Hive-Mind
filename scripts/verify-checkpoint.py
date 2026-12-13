@@ -234,7 +234,7 @@ def main():
 
     ev_path = os.path.join(benchmarks_dir, f"evidence-{tag}.json")
     data = json.loads(open(ev_path, "r", encoding="utf-8").read())
-    errs = ve.validate_evidence(data, ver, manifest, 100_000, corpus_specs=corpus_specs)
+    errs = ve.validate_evidence(data, ver, manifest, 100_000, corpus_specs=corpus_specs, expected_queries=200)
     assert errs == [], f"Release evidence failed validation: {errs}"
     print(f"[2/5 PASS] Release evidence {ev_path} passed defined schema, retrieval-invariant, serial-timing & canonical-threshold validation ({len(data['thresholds'])}/{len(data['thresholds'])})")
 

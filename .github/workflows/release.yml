@@ -177,7 +177,8 @@ jobs:
             "$EVIDENCE_SRC" \
             "$EXPECTED_VER" \
             --manifest repo-src/benchmarks/MANIFEST.sha256 \
-            --min-e2e-n 100000
+            --min-e2e-n 100000 \
+            --expected-queries 200
           python3 repo-src/scripts/check-readme-reconciliation.py "$EVIDENCE_SRC" repo-src/README.md
           python3 repo-src/scripts/verify-checkpoint.py "$EXPECTED_VER"
           cp "$EVIDENCE_SRC" "all-dist/evidence-${TAG}.json"
