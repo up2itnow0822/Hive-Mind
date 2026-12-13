@@ -557,12 +557,8 @@ impl HiveNode {
         if let Some(pol) = store.load_federation_policy()? {
             node.federation_policy = pol;
         }
-        if let Ok(audit) = store.load_recent_egress_audit(MAX_INMEM_EGRESS_AUDIT) {
-            node.egress_audit = audit;
-        }
-        if let Ok(stats) = store.load_egress_lifetime_stats() {
-            node.egress_stats = stats;
-        }
+        node.egress_audit = store.load_recent_egress_audit(MAX_INMEM_EGRESS_AUDIT)?;
+        node.egress_stats = store.load_egress_lifetime_stats()?;
         node.store = Some(store);
         Ok(node)
     }
@@ -1221,7 +1217,12 @@ impl HiveNode {
             };
             queried += 1;
             let res = peer.local_auction(&remote_query);
-            let _ = self.update_egress_outcome(&audit_id, "sent", Some(200));
+            if let Err(audit_err) = self.update_egress_outcome(&audit_id, "sent", Some(200)) {
+                self.mark_audit_degraded("in_process_peer_recall_outcome", &audit_err);
+                local_res.federation_blocked_reason = Some(format!(
+                    "In-process peer recall completed, but egress audit outcome persistence failed: {audit_err}"
+                ));
+            }
             for mut bid in res.winners {
                 // Enforce origin_node matches queried peer to prevent cross-peer framing
                 bid.origin_node = expected_peer_id.clone();

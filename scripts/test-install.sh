@@ -1,5 +1,9 @@
 #!/usr/bin/env bash
 # Deterministic 11-case positive + negative acceptance test suite for scripts/install.sh.
+# Case 11 downloads & SHA-256-verifies the AUTHENTIC published v1.1.0 hived binary, boots it to
+# create a genuine v1.1.0 SQLite database, stops it, upgrades via scripts/install.sh to the
+# candidate binary, and verifies live recall + schema migration!
+#
 # Usage: bash scripts/test-install.sh [path-to-hived-binary]
 set -euo pipefail
 
@@ -15,7 +19,7 @@ fi
 bash -n "$INSTALL_SH"
 
 python3 - "$HIVED_BIN" "$INSTALL_SH" <<'PY'
-import hashlib, http.server, json, os, platform, signal, socket, stat, subprocess, sys, tarfile, tempfile, threading, time, urllib.request
+import hashlib, http.server, json, os, platform, signal, socket, subprocess, sys, tarfile, tempfile, threading, time, urllib.request
 
 hived_bin = sys.argv[1]
 install_sh = sys.argv[2]
@@ -36,6 +40,22 @@ else:
     print(f"Unsupported test target: {os_name}-{mach}", file=sys.stderr)
     sys.exit(1)
 
+# Pinned SHA-256 digests of the authentic published v1.1.0 release archives (from GitHub Release v1.1.0 SHA256SUMS.txt)
+V110_ARCHIVES = {
+    "darwin-arm64": (
+        "https://github.com/up2itnow0822/Hive-Mind/releases/download/v1.1.0/hived-v1.1.0-darwin-arm64.tar.gz",
+        "e9df329978f6b758b56bc6f9c6106745748ff9ceadfac125cd75989721265fb1",
+    ),
+    "darwin-x86_64": (
+        "https://github.com/up2itnow0822/Hive-Mind/releases/download/v1.1.0/hived-v1.1.0-darwin-x86_64.tar.gz",
+        "954bb1fd6bbf822b39bb8afdfef2a3cbeb64b7288a8ef87a83c5352a22154b97",
+    ),
+    "linux-x86_64": (
+        "https://github.com/up2itnow0822/Hive-Mind/releases/download/v1.1.0/hived-v1.1.0-linux-x86_64.tar.gz",
+        "19d41a0034401253b0a5f81bb8a0109b01cae8fb23013c8c8b0b2d6582a8b37d",
+    ),
+}
+
 archive_name = f"hived-{tag}-{target}.tar.gz"
 
 def free_port():
@@ -54,6 +74,31 @@ def write_fake_tarball(srv_dir, filename, script_body):
         tf.add(stub_path, arcname="hived")
     sha = hashlib.sha256(open(tar_path, "rb").read()).hexdigest()
     return tar_path, sha
+
+def fetch_authentic_v110_binary(dest_bin_path):
+    override = os.environ.get("HIVE_HISTORICAL_V110_BIN")
+    if override and os.path.isfile(override):
+        import shutil
+        shutil.copy2(override, dest_bin_path)
+        os.chmod(dest_bin_path, 0o755)
+        return
+    url, expected_sha = V110_ARCHIVES[target]
+    cache_dir = os.path.join(tempfile.gettempdir(), "hive-mind-v110-cache")
+    os.makedirs(cache_dir, exist_ok=True)
+    cached_tar = os.path.join(cache_dir, f"hived-v1.1.0-{target}.tar.gz")
+    if not os.path.isfile(cached_tar) or hashlib.sha256(open(cached_tar, "rb").read()).hexdigest() != expected_sha:
+        req = urllib.request.Request(url, headers={"User-Agent": "hive-mind-test-install"})
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            blob = resp.read()
+        actual_sha = hashlib.sha256(blob).hexdigest()
+        assert actual_sha == expected_sha, f"v1.1.0 archive SHA-256 mismatch: expected {expected_sha}, got {actual_sha}"
+        with open(cached_tar, "wb") as f:
+            f.write(blob)
+    with tarfile.open(cached_tar, "r:gz") as tf:
+        member = tf.getmember("hived")
+        with tf.extractfile(member) as src, open(dest_bin_path, "wb") as dst:
+            dst.write(src.read())
+    os.chmod(dest_bin_path, 0o755)
 
 with tempfile.TemporaryDirectory(prefix="hive-install-matrix-") as td:
     srv_dir = os.path.join(td, "release")
@@ -128,7 +173,7 @@ with tempfile.TemporaryDirectory(prefix="hive-install-matrix-") as td:
         assert r3.returncode != 0 and not os.path.exists(os.path.join(b3, "hived"))
         print("[3/11 PASS] Unavailable release rejected fail-closed")
 
-        # 4. Deceptive longer version binary (e.g. `hived 1.1.30` when `1.1.3` requested) -> MUST hard-fail & NOT install
+        # 4. Deceptive longer version binary -> MUST hard-fail & NOT install
         dec1_dir = os.path.join(td, "dec1_srv")
         os.makedirs(dec1_dir)
         _, dec1_sha = write_fake_tarball(dec1_dir, archive_name, f"#!/usr/bin/env bash\necho 'hived {semver}0'\n")
@@ -148,12 +193,12 @@ with tempfile.TemporaryDirectory(prefix="hive-install-matrix-") as td:
                 env=env_d1, capture_output=True, text=True
             )
             assert rd1.returncode != 0 and "version mismatch" in rd1.stderr, rd1.stderr
-            assert not os.path.exists(os.path.join(bd1, "hived")), "deceptive binary must NOT be installed"
+            assert not os.path.exists(os.path.join(bd1, "hived"))
             print(f"[4/11 PASS] Deceptive longer version 'hived {semver}0' rejected fail-closed")
         finally:
             dec1_srv.shutdown()
 
-        # 5. Deceptive regex-dot version binary (e.g. `hived 1x1y3` when `1.1.3` requested) -> MUST hard-fail & NOT install
+        # 5. Deceptive regex-dot version binary -> MUST hard-fail & NOT install
         dec2_ver = semver.replace(".", "x", 1).replace(".", "y", 1)
         dec2_dir = os.path.join(td, "dec2_srv")
         os.makedirs(dec2_dir)
@@ -174,7 +219,7 @@ with tempfile.TemporaryDirectory(prefix="hive-install-matrix-") as td:
                 env=env_d2, capture_output=True, text=True
             )
             assert rd2.returncode != 0 and "version mismatch" in rd2.stderr, rd2.stderr
-            assert not os.path.exists(os.path.join(bd2, "hived")), "regex-dot spoof binary must NOT be installed"
+            assert not os.path.exists(os.path.join(bd2, "hived"))
             print(f"[5/11 PASS] Deceptive regex-dot version 'hived {dec2_ver}' rejected fail-closed")
         finally:
             dec2_srv.shutdown()
@@ -196,7 +241,7 @@ with tempfile.TemporaryDirectory(prefix="hive-install-matrix-") as td:
         finally:
             ws_srv.shutdown()
 
-        # 7. Deceptive nested/malformed /health JSON spoofing service/version in a string -> MUST hard-fail
+        # 7. Deceptive nested/malformed /health JSON -> MUST hard-fail
         sp_srv, sp_port = start_mock_health({
             "ok": False,
             "service": "other",
@@ -249,44 +294,71 @@ with tempfile.TemporaryDirectory(prefix="hive-install-matrix-") as td:
         assert r7.returncode == 0 and f"Verified running hived {semver}" in r7.stdout, f"{r7.stdout}\n{r7.stderr}"
         print("[10/11 PASS] Matching-version running daemon accepted cleanly")
 
-        # 11. Real previous-version-to-current-version upgrade preserving persisted SQLite memory
+        # 11. GENUINE historical upgrade: download & SHA-256-verify AUTHENTIC v1.1.0 executable,
+        # boot it to create a genuine v1.1.0 SQLite DB (pre-confirmed_bytes_sent / pre-outcome schema),
+        # ingest memory + record legacy egress audit row, stop v1.1.0, upgrade via install.sh,
+        # and verify schema migration + memory survival under the candidate binary!
         upg_port = free_port()
         b_upg, d_upg = os.path.join(td, "b_upg"), os.path.join(td, "d_upg")
         os.makedirs(b_upg, exist_ok=True)
         os.makedirs(d_upg, exist_ok=True)
-        # Seed a real pre-existing persisted database as if created by an earlier release
-        seed_proc = subprocess.Popen(
-            [hived_bin, "--node-id", "upgrade-node", "--host", "127.0.0.1", "--port", str(upg_port),
+        old_bin = os.path.join(b_upg, "hived")
+        fetch_authentic_v110_binary(old_bin)
+        old_ver_str = subprocess.check_output([old_bin, "--version"], text=True).strip()
+        assert old_ver_str == "hived 1.1.0", f"expected authentic v1.1.0 binary, got '{old_ver_str}'"
+
+        v110_proc = subprocess.Popen(
+            [old_bin, "--node-id", "upgrade-node", "--host", "127.0.0.1", "--port", str(upg_port),
              "--db", os.path.join(d_upg, "upgrade-node.db"), "--federation-mode", "local-only"],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
         )
         try:
-            for _ in range(40):
+            v110_ready = False
+            for _ in range(60):
                 try:
-                    urllib.request.urlopen(f"http://127.0.0.1:{upg_port}/health", timeout=1)
-                    break
+                    with urllib.request.urlopen(f"http://127.0.0.1:{upg_port}/health", timeout=1) as resp:
+                        h = json.loads(resp.read().decode())
+                        # Authentic v1.1.0 /health returned {"ok":true,"service":"hived"} (version field added in v1.1.1)
+                        if h.get("ok") is True and h.get("service") == "hived":
+                            v110_ready = True
+                            break
                 except Exception:
                     time.sleep(0.1)
+            assert v110_ready, "authentic v1.1.0 hived failed to start and report healthy"
+
+            # Ingest a permanent memory using authentic v1.1.0
             ingest_req = urllib.request.Request(
                 f"http://127.0.0.1:{upg_port}/v1/ingest",
-                data=json.dumps({"content": "UPGRADE_PERSISTENCE_MARKER_7741", "tier": "perm", "importance": 10}).encode(),
+                data=json.dumps({"content": "AUTHENTIC_V110_UPGRADE_MARKER_9912", "tier": "perm", "importance": 10}).encode(),
                 headers={"Content-Type": "application/json"},
                 method="POST",
             )
             with urllib.request.urlopen(ingest_req, timeout=3) as resp:
                 assert resp.status == 200
+
+            # Trigger blocked peer recall under v1.1.0 so v1.1.0 writes to its legacy egress_audit schema
+            blk_req = urllib.request.Request(
+                f"http://127.0.0.1:{upg_port}/v1/recall",
+                data=json.dumps({"query_text": "legacy v1.1.0 blocked peer test", "include_peers": True}).encode(),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(blk_req, timeout=3) as resp:
+                assert resp.status == 200
         finally:
-            seed_proc.terminate()
-            seed_proc.wait(timeout=5)
+            v110_proc.terminate()
+            v110_proc.wait(timeout=10)
 
-        # Place an older-version binary in b_upg/hived to simulate previous v1.1.0 installation
-        old_bin = os.path.join(b_upg, "hived")
-        with open(old_bin, "w") as f:
-            f.write("#!/usr/bin/env bash\necho 'hived 1.1.0'\n")
-        os.chmod(old_bin, 0o755)
-        assert subprocess.check_output([old_bin, "--version"], text=True).strip() == "hived 1.1.0"
+        # Verify authentic v1.1.0 DB genuinely lacks v1.1.4 schema columns before upgrade!
+        import sqlite3
+        pre_conn = sqlite3.connect(os.path.join(d_upg, "upgrade-node.db"))
+        pre_cols = {r[1] for r in pre_conn.execute("PRAGMA table_info(egress_audit)").fetchall()}
+        pre_tables = {r[0] for r in pre_conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        pre_conn.close()
+        assert "outcome" not in pre_cols, f"v1.1.0 DB should not already have v1.1.4 outcome column: {pre_cols}"
+        assert "egress_lifetime_stats" not in pre_tables, f"v1.1.0 DB should not already have egress_lifetime_stats: {pre_tables}"
 
-        # Run installer upgrade into existing b_upg & d_upg
+        # Now run scripts/install.sh to upgrade authentic v1.1.0 -> candidate release on the exact same DB
         r_upg = subprocess.run(
             ["bash", install_sh, "--version", tag, "--bin-dir", b_upg, "--data-dir", d_upg,
              "--port", str(upg_port), "--node-id", "upgrade-node", "--no-mcp"],
@@ -297,16 +369,30 @@ with tempfile.TemporaryDirectory(prefix="hive-install-matrix-") as td:
             running_pids.append(int(open(upg_pid_file).read().strip()))
         assert r_upg.returncode == 0, f"STDOUT:\n{r_upg.stdout}\nSTDERR:\n{r_upg.stderr}"
         assert subprocess.check_output([old_bin, "--version"], text=True).strip() == f"hived {semver}"
+
+        # Verify migrated SQLite DB serves live recall + migrated egress ledger cleanly!
         recall_req = urllib.request.Request(
             f"http://127.0.0.1:{upg_port}/v1/recall",
-            data=json.dumps({"query_text": "UPGRADE_PERSISTENCE_MARKER_7741", "top_k": 5, "include_peers": False}).encode(),
+            data=json.dumps({"query_text": "AUTHENTIC_V110_UPGRADE_MARKER_9912", "top_k": 5, "include_peers": False}).encode(),
             headers={"Content-Type": "application/json"},
             method="POST",
         )
         with urllib.request.urlopen(recall_req, timeout=3) as resp:
             rec = json.loads(resp.read().decode())
-            assert any("UPGRADE_PERSISTENCE_MARKER_7741" in w["content"] for w in rec["winners"]), rec
-        print(f"[11/11 PASS] Real previous-version (1.1.0 -> {semver}) upgrade replaced binary & preserved SQLite state")
+            assert any("AUTHENTIC_V110_UPGRADE_MARKER_9912" in w["content"] for w in rec["winners"]), rec
+        with urllib.request.urlopen(f"http://127.0.0.1:{upg_port}/v1/audit/egress?limit=10", timeout=3) as resp:
+            eg = json.loads(resp.read().decode())
+            assert eg["durable_audit_store"] is True and eg["audit_degraded"] is False, eg
+            assert isinstance(eg["confirmed_bytes_sent"], int), eg
+            assert eg["lifetime"]["total_events"] >= 1 and eg["blocked_count"] >= 1, f"expected migrated v1.1.0 blocked audit row to survive upgrade, got {eg}"
+            assert any(e.get("allowed") is False and e.get("outcome") == "blocked" for e in eg["entries"]), f"expected migrated v1.1.0 blocked row to carry outcome='blocked', got {eg['entries']}"
+        post_conn = sqlite3.connect(os.path.join(d_upg, "upgrade-node.db"))
+        post_cols = {r[1] for r in post_conn.execute("PRAGMA table_info(egress_audit)").fetchall()}
+        post_stats_cols = {r[1] for r in post_conn.execute("PRAGMA table_info(egress_lifetime_stats)").fetchall()}
+        post_conn.close()
+        assert "outcome" in post_cols, f"upgraded DB missing migrated outcome column: {post_cols}"
+        assert "confirmed_bytes_sent" in post_stats_cols, f"upgraded DB missing migrated confirmed_bytes_sent: {post_stats_cols}"
+        print(f"[11/11 PASS] Authentic v1.1.0 executable -> {semver} upgrade migrated SQLite schema & preserved memories + legacy audit")
 
     finally:
         for pid in running_pids:

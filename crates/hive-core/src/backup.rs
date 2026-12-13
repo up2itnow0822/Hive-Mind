@@ -378,6 +378,14 @@ fn verify_backup_anchored_internal(
     snapshot_dir: impl AsRef<Path>,
     expected_pubkey_hex: Option<&str>,
 ) -> HiveResult<(BackupVerificationReport, BackupManifest)> {
+    verify_backup_anchored_with_hook(snapshot_dir, expected_pubkey_hex, None)
+}
+
+fn verify_backup_anchored_with_hook(
+    snapshot_dir: impl AsRef<Path>,
+    expected_pubkey_hex: Option<&str>,
+    before_temp_cleanup_hook: Option<&dyn Fn(&Path)>,
+) -> HiveResult<(BackupVerificationReport, BackupManifest)> {
     let snap = snapshot_dir.as_ref();
     let manifest_path = snap.join("manifest.json");
     let db_path = snap.join("state.db");
@@ -528,126 +536,199 @@ fn verify_backup_anchored_internal(
     };
 
     // 5. Isolated copy -> PRAGMA integrity_check -> live HiveNode restore + count & recall check
+    // Strict I/O & sensitive-residue cleanup: temp_dir MUST be created, copied, closed, AND removed cleanly;
+    // a failed recursive removal of sensitive verification DB copies causes `passed = false`!
     let temp_dir = std::env::temp_dir().join(format!("hive_verify_{}", uuid::Uuid::new_v4()));
     let mut sqlite_integrity_ok = false;
     let mut counts_match = false;
     let mut recall_probe_ok = false;
+    let mut temp_cleanup_ok = true;
     let mut restored_engrams = 0usize;
     let mut restored_active = 0usize;
     let mut restored_fl = 0u64;
 
-    if db_path.is_file() {
-        let _ = fs::create_dir_all(&temp_dir);
-        let temp_db = temp_dir.join("verify.db");
-        let temp_key = temp_dir.join("verify.ed25519.key");
-        if fs::copy(&db_path, &temp_db).is_ok() {
-            match Connection::open(&temp_db)
-                .and_then(|c| c.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0)))
-            {
-                Ok(res) if res.trim().eq_ignore_ascii_case("ok") => {
-                    sqlite_integrity_ok = true;
-                    checks.push("sqlite_pragma_integrity_check: OK".into());
-                }
-                Ok(other) => {
-                    errors.push(format!("SQLite integrity_check returned '{other}'"));
-                }
-                Err(e) => {
-                    errors.push(format!("SQLite integrity_check error: {e}"));
-                }
-            }
-
-            if sqlite_integrity_ok {
-                match HiveNode::open_persistent_full(
-                    &manifest.node_id,
-                    &temp_db,
-                    Some(&temp_key),
-                    std::sync::Arc::new(crate::LocalHashEmbedder::default()),
-                    std::sync::Arc::new(crate::HeuristicConsolidator),
-                ) {
-                    Ok(mut restored) => {
-                        restored_engrams = restored.engrams.len();
-                        restored_active = restored.active_count();
-                        restored_fl = restored.fl_round;
-                        let parity = restored_engrams == manifest.engram_count
-                            && restored_active == manifest.active_engram_count
-                            && restored_fl == manifest.fl_round
-                            && restored.immune.antibodies.len() == manifest.antibody_count
-                            && restored.vaccines.len() == manifest.vaccine_count
-                            && restored.revocations.len() == manifest.revocation_count
-                            && restored.peer_reputation.len() == manifest.peer_count;
-                        if parity {
-                            counts_match = true;
-                            checks.push(format!(
-                                "isolated_restore_parity: OK (engrams={restored_engrams}, active={restored_active}, fl_round={restored_fl})"
-                            ));
-                        } else {
-                            errors.push(format!(
-                                "restored counts mismatch: engrams {restored_engrams} vs {}, active {restored_active} vs {}, fl_round {restored_fl} vs {}",
-                                manifest.engram_count, manifest.active_engram_count, manifest.fl_round
-                            ));
-                        }
-
-                        if let Some(probe) = &manifest.sample_recall_probe {
-                            let target_actor = restored.engrams.get(&probe.expected_engram_id).cloned();
-                            match target_actor {
-                                Some(actor) => {
-                                    let content_ok = if !probe.content_sha256.is_empty() {
-                                        sha256_bytes(actor.content.as_bytes()) == probe.content_sha256
-                                    } else {
-                                        true
-                                    };
-                                    if !content_ok {
+    match regular_file_exists_strict(&db_path) {
+        Ok(true) => {
+            let mut created_temp = false;
+            match fs::create_dir_all(&temp_dir) {
+                Ok(()) => {
+                    created_temp = true;
+                    let temp_db = temp_dir.join("verify.db");
+                    let temp_key = temp_dir.join("verify.ed25519.key");
+                    match fs::copy(&db_path, &temp_db) {
+                        Ok(_) => {
+                            {
+                                match Connection::open(&temp_db).and_then(|c| {
+                                    c.query_row("PRAGMA integrity_check", [], |r| {
+                                        r.get::<_, String>(0)
+                                    })
+                                }) {
+                                    Ok(res) if res.trim().eq_ignore_ascii_case("ok") => {
+                                        sqlite_integrity_ok = true;
+                                        checks.push("sqlite_pragma_integrity_check: OK".into());
+                                    }
+                                    Ok(other) => {
                                         errors.push(format!(
-                                            "probe engram '{}' content SHA-256 mismatch",
-                                            probe.expected_engram_id
+                                            "SQLite integrity_check returned '{other}'"
                                         ));
-                                    } else {
-                                        let q_text: String = probe
-                                            .query_text
-                                            .clone()
-                                            .unwrap_or_else(|| actor.content.chars().take(120).collect());
-                                        let mut q = QueryPacket::local(&q_text, "backup-verify");
-                                        q.top_k = 10;
-                                        q.sla = SlaBudget::Deep;
-                                        let coalition = restored.local_auction(&q);
-                                        if coalition
-                                            .winners
-                                            .iter()
-                                            .any(|w| w.engram_id == probe.expected_engram_id)
-                                        {
-                                            recall_probe_ok = true;
+                                    }
+                                    Err(e) => {
+                                        errors.push(format!("SQLite integrity_check error: {e}"));
+                                    }
+                                }
+                            }
+
+                            if sqlite_integrity_ok {
+                                // Scope restored HiveNode strictly so every SQLite handle closes BEFORE temp cleanup!
+                                match HiveNode::open_persistent_full(
+                                    &manifest.node_id,
+                                    &temp_db,
+                                    Some(&temp_key),
+                                    std::sync::Arc::new(crate::LocalHashEmbedder::default()),
+                                    std::sync::Arc::new(crate::HeuristicConsolidator),
+                                ) {
+                                    Ok(mut restored) => {
+                                        restored_engrams = restored.engrams.len();
+                                        restored_active = restored.active_count();
+                                        restored_fl = restored.fl_round;
+                                        let parity = restored_engrams == manifest.engram_count
+                                            && restored_active == manifest.active_engram_count
+                                            && restored_fl == manifest.fl_round
+                                            && restored.immune.antibodies.len()
+                                                == manifest.antibody_count
+                                            && restored.vaccines.len() == manifest.vaccine_count
+                                            && restored.revocations.len()
+                                                == manifest.revocation_count
+                                            && restored.peer_reputation.len()
+                                                == manifest.peer_count;
+                                        if parity {
+                                            counts_match = true;
                                             checks.push(format!(
-                                                "isolated_hnsw_recall_probe: OK (recalled {} in {:.2}ms)",
-                                                &probe.expected_engram_id[..probe.expected_engram_id.len().min(8)],
-                                                coalition.latency_ms
+                                                "isolated_restore_parity: OK (engrams={restored_engrams}, active={restored_active}, fl_round={restored_fl})"
                                             ));
                                         } else {
                                             errors.push(format!(
-                                                "recall probe did not retrieve expected engram '{}'",
-                                                probe.expected_engram_id
+                                                "restored counts mismatch: engrams {restored_engrams} vs {}, active {restored_active} vs {}, fl_round {restored_fl} vs {}",
+                                                manifest.engram_count, manifest.active_engram_count, manifest.fl_round
                                             ));
                                         }
+
+                                        if let Some(probe) = &manifest.sample_recall_probe {
+                                            let target_actor = restored
+                                                .engrams
+                                                .get(&probe.expected_engram_id)
+                                                .cloned();
+                                            match target_actor {
+                                                Some(actor) => {
+                                                    let content_ok = if !probe
+                                                        .content_sha256
+                                                        .is_empty()
+                                                    {
+                                                        sha256_bytes(actor.content.as_bytes())
+                                                            == probe.content_sha256
+                                                    } else {
+                                                        true
+                                                    };
+                                                    if !content_ok {
+                                                        errors.push(format!(
+                                                            "probe engram '{}' content SHA-256 mismatch",
+                                                            probe.expected_engram_id
+                                                        ));
+                                                    } else {
+                                                        let q_text: String = probe
+                                                            .query_text
+                                                            .clone()
+                                                            .unwrap_or_else(|| {
+                                                                actor
+                                                                    .content
+                                                                    .chars()
+                                                                    .take(120)
+                                                                    .collect()
+                                                            });
+                                                        let mut q = QueryPacket::local(
+                                                            &q_text,
+                                                            "backup-verify",
+                                                        );
+                                                        q.top_k = 10;
+                                                        q.sla = SlaBudget::Deep;
+                                                        let coalition = restored.local_auction(&q);
+                                                        if coalition.winners.iter().any(|w| {
+                                                            w.engram_id == probe.expected_engram_id
+                                                        }) {
+                                                            recall_probe_ok = true;
+                                                            checks.push(format!(
+                                                                "isolated_hnsw_recall_probe: OK (recalled {} in {:.2}ms)",
+                                                                &probe.expected_engram_id[..probe.expected_engram_id.len().min(8)],
+                                                                coalition.latency_ms
+                                                            ));
+                                                        } else {
+                                                            errors.push(format!(
+                                                                "recall probe did not retrieve expected engram '{}'",
+                                                                probe.expected_engram_id
+                                                            ));
+                                                        }
+                                                    }
+                                                }
+                                                None => {
+                                                    errors.push(format!(
+                                                        "probe engram '{}' missing from restored DB",
+                                                        probe.expected_engram_id
+                                                    ));
+                                                }
+                                            }
+                                        } else {
+                                            recall_probe_ok = true;
+                                            checks.push(
+                                                "isolated_hnsw_recall_probe: SKIPPED (empty snapshot)"
+                                                    .into(),
+                                            );
+                                        }
+                                    }
+                                    Err(e) => {
+                                        errors.push(format!("isolated HiveNode open failed: {e}"));
                                     }
                                 }
-                                None => {
-                                    errors.push(format!(
-                                        "probe engram '{}' missing from restored DB",
-                                        probe.expected_engram_id
-                                    ));
-                                }
                             }
-                        } else {
-                            recall_probe_ok = true;
-                            checks.push("isolated_hnsw_recall_probe: SKIPPED (empty snapshot)".into());
+                        }
+                        Err(e) => {
+                            errors.push(format!(
+                                "failed to copy state.db into isolated verification dir '{}': {e}",
+                                temp_dir.display()
+                            ));
                         }
                     }
-                    Err(e) => {
-                        errors.push(format!("isolated HiveNode open failed: {e}"));
-                    }
+                }
+                Err(e) => {
+                    errors.push(format!(
+                        "failed to create isolated verification dir '{}': {e}",
+                        temp_dir.display()
+                    ));
+                }
+            }
+            if created_temp {
+                if let Some(hook) = before_temp_cleanup_hook {
+                    hook(&temp_dir);
+                }
+                if let Err(e) = fs::remove_dir_all(&temp_dir) {
+                    temp_cleanup_ok = false;
+                    errors.push(format!(
+                        "isolated verification temp cleanup failed (sensitive copy residue may remain at '{}'): {e}",
+                        temp_dir.display()
+                    ));
+                } else {
+                    checks.push("isolated_verification_temp_cleanup: OK".into());
                 }
             }
         }
-        let _ = fs::remove_dir_all(&temp_dir);
+        Ok(false) => {
+            errors.push(format!(
+                "backup snapshot missing state.db at '{}'",
+                db_path.display()
+            ));
+        }
+        Err(e) => {
+            errors.push(format!("state.db metadata inspection failed: {e}"));
+        }
     }
 
     let passed = signature_valid
@@ -656,7 +737,8 @@ fn verify_backup_anchored_internal(
         && key_sha256_valid
         && sqlite_integrity_ok
         && counts_match
-        && recall_probe_ok;
+        && recall_probe_ok
+        && temp_cleanup_ok;
 
     let report = BackupVerificationReport {
         passed,
@@ -911,75 +993,129 @@ fn restore_backup_anchored_with_hooks(
         }
     }
 
-    // 1. Stage files and re-verify staged SHA-256 digests BEFORE modifying live targets
+    // 1. Stage files, re-verify staged SHA-256 digests, and capture complete WAL-inclusive rollback
+    // snapshot BEFORE modifying any live target. Any early error strictly cleans up every staged file
+    // and temporary rollback directory (reporting explicitly if cleanup itself fails so sensitive
+    // residue is NEVER left unreported).
     let tmp_db = PathBuf::from(format!("{}.restore.tmp", target_db.display()));
-    fs::copy(snap.join("state.db"), &tmp_db)?;
-    let (staged_db_hash, staged_db_bytes) = sha256_file(&tmp_db)?;
-    if staged_db_hash != manifest.db_sha256 || staged_db_bytes != manifest.db_bytes {
-        remove_file_if_exists_strict(&tmp_db)?;
-        return Err(HiveError::Security(
-            "staged state.db failed SHA-256 re-verification before swap".into(),
-        ));
-    }
-
-    let tmp_key_opt = if let Some(ref dk) = dest_key_opt {
-        let tk = PathBuf::from(format!("{}.restore.tmp", dk.display()));
-        fs::copy(snap.join("identity.ed25519.key"), &tk)?;
-        set_owner_only_perms(&tk)?;
-        let (staged_key_hash, _) = sha256_file(&tk)?;
-        if Some(staged_key_hash) != manifest.key_sha256 {
-            remove_file_if_exists_strict(&tmp_db)?;
-            remove_file_if_exists_strict(&tk)?;
-            return Err(HiveError::Security(
-                "staged identity.ed25519.key failed SHA-256 re-verification before swap".into(),
-            ));
-        }
-        Some(tk)
-    } else {
-        None
-    };
-
-    // 2. Capture complete WAL-inclusive rollback snapshot + pre-restore logical & SHA-256 digests
+    let tmp_key_path_opt = dest_key_opt
+        .as_ref()
+        .map(|dk| PathBuf::from(format!("{}.restore.tmp", dk.display())));
     let rollback_dir = target_db
         .parent()
         .unwrap_or_else(|| Path::new("."))
         .join(format!(".hive-restore-rollback-{}", uuid::Uuid::new_v4()));
-    fs::create_dir_all(&rollback_dir)?;
-
     let wal_path = PathBuf::from(format!("{}-wal", target_db.display()));
     let shm_path = PathBuf::from(format!("{}-shm", target_db.display()));
-    let had_wal = regular_file_exists_strict(&wal_path)?;
-    let had_shm = regular_file_exists_strict(&shm_path)?;
 
-    let mut orig_db_sha256: Option<String> = None;
-    let mut orig_logical_digest: Option<String> = None;
-    let mut orig_key_sha256: Option<String> = None;
-    if had_db {
-        let dst = rollback_dir.join("orig.db");
-        // Snapshot via SQLite Online Backup API so ALL WAL-resident committed transactions are captured!
-        let live_logical = compute_sqlite_logical_digest(target_db, false)?;
-        snapshot_live_db_with_wal(target_db, &dst)?;
-        let snap_logical = compute_sqlite_logical_digest(&dst, true)?;
-        if snap_logical != live_logical {
-            return Err(HiveError::Storage(
-                "rollback snapshot logical digest diverged from live WAL-inclusive state; aborting before modifying live DB".into(),
-            ));
+    let cleanup_pre_swap = || -> Result<(), String> {
+        let mut errs = Vec::new();
+        if let Err(e) = remove_file_if_exists_strict(&tmp_db) {
+            errs.push(e.to_string());
         }
-        orig_db_sha256 = Some(sha256_file(&dst)?.0);
-        orig_logical_digest = Some(live_logical);
-    }
-    if had_wal {
-        fs::copy(&wal_path, rollback_dir.join("orig.db-wal.raw"))?;
-    }
-    if had_shm {
-        fs::copy(&shm_path, rollback_dir.join("orig.db-shm.raw"))?;
-    }
-    if let (true, Some(ref dk)) = (had_key, &dest_key_opt) {
-        let dst = rollback_dir.join("orig.key");
-        fs::copy(dk, &dst)?;
-        set_owner_only_perms(&dst)?;
-        orig_key_sha256 = Some(sha256_file(&dst)?.0);
-    }
+        if let Some(ref tk) = tmp_key_path_opt {
+            if let Err(e) = remove_file_if_exists_strict(tk) {
+                errs.push(e.to_string());
+            }
+        }
+        match fs::symlink_metadata(&rollback_dir) {
+            Ok(_) => {
+                if let Err(e) = fs::remove_dir_all(&rollback_dir) {
+                    errs.push(format!(
+                        "failed to remove pre-swap rollback dir '{}': {e}",
+                        rollback_dir.display()
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => errs.push(format!(
+                "metadata check failed for rollback dir '{}': {e}",
+                rollback_dir.display()
+            )),
+        }
+        if errs.is_empty() {
+            Ok(())
+        } else {
+            Err(errs.join("; "))
+        }
+    };
+
+    let stage_result: HiveResult<(Option<PathBuf>, Option<String>, Option<String>, Option<String>)> =
+        (|| {
+            fs::copy(snap.join("state.db"), &tmp_db)?;
+            let (staged_db_hash, staged_db_bytes) = sha256_file(&tmp_db)?;
+            if staged_db_hash != manifest.db_sha256 || staged_db_bytes != manifest.db_bytes {
+                return Err(HiveError::Security(
+                    "staged state.db failed SHA-256 re-verification before swap".into(),
+                ));
+            }
+
+            let tmp_key_opt = if let Some(ref tk) = tmp_key_path_opt {
+                fs::copy(snap.join("identity.ed25519.key"), tk)?;
+                set_owner_only_perms(tk)?;
+                let (staged_key_hash, _) = sha256_file(tk)?;
+                if Some(staged_key_hash) != manifest.key_sha256 {
+                    return Err(HiveError::Security(
+                        "staged identity.ed25519.key failed SHA-256 re-verification before swap"
+                            .into(),
+                    ));
+                }
+                Some(tk.clone())
+            } else {
+                None
+            };
+
+            fs::create_dir_all(&rollback_dir)?;
+            let had_wal = regular_file_exists_strict(&wal_path)?;
+            let had_shm = regular_file_exists_strict(&shm_path)?;
+
+            let mut orig_db_sha256: Option<String> = None;
+            let mut orig_logical_digest: Option<String> = None;
+            let mut orig_key_sha256: Option<String> = None;
+            if had_db {
+                let dst = rollback_dir.join("orig.db");
+                let live_logical = compute_sqlite_logical_digest(target_db, false)?;
+                snapshot_live_db_with_wal(target_db, &dst)?;
+                let snap_logical = compute_sqlite_logical_digest(&dst, true)?;
+                if snap_logical != live_logical {
+                    return Err(HiveError::Storage(
+                        "rollback snapshot logical digest diverged from live WAL-inclusive state; aborting before modifying live DB".into(),
+                    ));
+                }
+                orig_db_sha256 = Some(sha256_file(&dst)?.0);
+                orig_logical_digest = Some(live_logical);
+            }
+            if had_wal {
+                fs::copy(&wal_path, rollback_dir.join("orig.db-wal.raw"))?;
+            }
+            if had_shm {
+                fs::copy(&shm_path, rollback_dir.join("orig.db-shm.raw"))?;
+            }
+            if let (true, Some(ref dk)) = (had_key, &dest_key_opt) {
+                let dst = rollback_dir.join("orig.key");
+                fs::copy(dk, &dst)?;
+                set_owner_only_perms(&dst)?;
+                orig_key_sha256 = Some(sha256_file(&dst)?.0);
+            }
+            Ok((
+                tmp_key_opt,
+                orig_db_sha256,
+                orig_logical_digest,
+                orig_key_sha256,
+            ))
+        })();
+
+    let (tmp_key_opt, orig_db_sha256, orig_logical_digest, orig_key_sha256) = match stage_result {
+        Ok(vals) => vals,
+        Err(primary_err) => match cleanup_pre_swap() {
+            Ok(()) => return Err(primary_err),
+            Err(cleanup_err) => {
+                return Err(HiveError::Storage(format!(
+                    "{primary_err}; WARNING: pre-swap staging cleanup failed (residue may remain): {cleanup_err}"
+                )));
+            }
+        },
+    };
 
     // Verified rollback: checks EVERY I/O error strictly (zero unchecked `let _ =` or `.is_file()`),
     // validates restored DB SHA-256 + SQLite integrity_check + WAL-inclusive logical digest + key SHA-256,
@@ -1061,17 +1197,20 @@ fn restore_backup_anchored_with_hooks(
             remove_file_if_exists_strict(tk)
                 .map_err(|e| format!("failed to clean staging key after rollback: {e}"))?;
         }
-        // Only remove rollback_dir AFTER every rollback verification & cleanup check completely succeeds
-        fs::remove_dir_all(&rollback_dir)
-            .map_err(|e| format!("rollback verified, but failed to clean rollback dir '{}': {e}", rollback_dir.display()))?;
         Ok(())
     };
 
     let fail_with_rollback = |primary_err: String| -> HiveError {
         match execute_verified_rollback() {
-            Ok(()) => HiveError::Storage(format!(
-                "{primary_err}; automatic rollback verified (original WAL-inclusive state restored)"
-            )),
+            Ok(()) => match fs::remove_dir_all(&rollback_dir) {
+                Ok(()) => HiveError::Storage(format!(
+                    "{primary_err}; automatic rollback verified (original WAL-inclusive state restored)"
+                )),
+                Err(cleanup_err) => HiveError::Storage(format!(
+                    "{primary_err}; automatic rollback verified (original WAL-inclusive state restored), but post-rollback cleanup of '{}' failed (partial residue may remain): {cleanup_err}",
+                    rollback_dir.display()
+                )),
+            },
             Err(rb_err) => HiveError::Storage(format!(
                 "{primary_err}; CRITICAL: automatic rollback ALSO failed ({rb_err}). Recovery copies have been PRESERVED intact at '{}'",
                 rollback_dir.display()
@@ -1723,26 +1862,70 @@ mod tests {
         );
         let _ = fs::remove_dir_all(format!("{}-wal", sidecar_db.display()));
 
-        // --- Fault 3: Metadata permission error (Unix non-root) MUST fail loudly, not look absent ---
+        // --- Fault 3: Unconditional non-NotFound metadata error (ENOTDIR works even as root/UID 0!) ---
+        let file_as_parent = dir.join("regular_file_not_a_dir");
+        fs::write(&file_as_parent, b"not a directory").unwrap();
+        let impossible_child = file_as_parent.join("child.db");
+        let enotdir_res = regular_file_exists_strict(&impossible_child);
+        assert!(
+            enotdir_res.is_err(),
+            "non-NotFound metadata error (ENOTDIR) MUST return Err, never Ok(false)"
+        );
+
+        // --- Fault 4: Verification temp-dir cleanup failure MUST fail verification (no unreported sensitive residue!) ---
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let locked_dir = dir.join("no_exec_dir");
-            fs::create_dir_all(&locked_dir).unwrap();
-            let hidden_db = locked_dir.join("secret.db");
-            fs::write(&hidden_db, b"placeholder").unwrap();
-            fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o000)).unwrap();
-            let meta_res = regular_file_exists_strict(&hidden_db);
-            // Restore perms immediately so cleanup succeeds
-            fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o700)).unwrap();
-            // Skip assertion only if running as root (UID 0 bypasses chmod 000)
+            let locked_holder = std::sync::Mutex::new(None::<PathBuf>);
+            let block_cleanup = |tmp_d: &Path| {
+                // Make temp_dir read-only (0o500) so removing files inside it fails for non-root,
+                // OR replace a child with an unremovable state; we also unlock immediately after checking!
+                let _ = fs::set_permissions(tmp_d, fs::Permissions::from_mode(0o500));
+                *locked_holder.lock().unwrap() = Some(tmp_d.to_path_buf());
+            };
+            let (rep, _) = verify_backup_anchored_with_hook(&snap_dir, Some(&pubkey), Some(&block_cleanup))
+                .unwrap();
+            if let Some(td) = locked_holder.lock().unwrap().take() {
+                let _ = fs::set_permissions(&td, fs::Permissions::from_mode(0o700));
+                let _ = fs::remove_dir_all(&td);
+            }
             if std::env::var("USER").as_deref() != Ok("root") {
                 assert!(
-                    meta_res.is_err(),
-                    "permission-denied metadata lookup MUST return Err, not Ok(false)"
+                    !rep.passed,
+                    "verification MUST fail (passed=false) when sensitive temp cleanup fails"
+                );
+                assert!(
+                    rep.errors.iter().any(|e| e.contains("temp cleanup failed")),
+                    "expected explicit temp cleanup error, got: {:?}",
+                    rep.errors
                 );
             }
         }
+
+        // --- Fault 5: Pre-swap staging error MUST clean up staged .restore.tmp and rollback_dir ---
+        let stage_dir = dir.join("stage_fault_sub");
+        fs::create_dir_all(&stage_dir).unwrap();
+        let stage_fail_db = stage_dir.join("stage_fail.db");
+        fs::write(&stage_fail_db, b"not valid sqlite content").unwrap();
+        let stage_err = restore_backup_anchored(&snap_dir, &stage_fail_db, None, Some(&pubkey), true).unwrap_err();
+        assert!(
+            !stage_err.to_string().is_empty(),
+            "invalid live DB during rollback capture must fail pre-swap"
+        );
+        let leftover_tmp = PathBuf::from(format!("{}.restore.tmp", stage_fail_db.display()));
+        assert!(
+            !leftover_tmp.exists(),
+            "pre-swap failure MUST clean up staged .restore.tmp without leaving residue"
+        );
+        let leftover_rb_dirs: Vec<_> = fs::read_dir(&stage_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".hive-restore-rollback-"))
+            .collect();
+        assert!(
+            leftover_rb_dirs.is_empty(),
+            "pre-swap failure MUST clean up temporary rollback dir, found: {leftover_rb_dirs:?}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -164,6 +164,11 @@ impl GovernedHttpClient {
     }
 
     #[cfg(test)]
+    pub fn subscribe_consent_epoch(&self) -> watch::Receiver<u64> {
+        self.revoke_tx.subscribe()
+    }
+
+    #[cfg(test)]
     async fn run_pre_send_hook(&self) {
         let hook = self.pre_send_hook.lock().unwrap().clone();
         if let Some(h) = hook {

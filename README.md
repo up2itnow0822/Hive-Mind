@@ -24,9 +24,9 @@ Every time you switch between **Claude Code**, **Cursor**, **Grok**, **Claude De
 
 - **Follows you across every AI assistant** via native MCP (`11` tools, `3` resources), REST, CLI, and TypeScript SDK.
 - **Learns from real outcomes** — relevance-gated MemRL reinforcement lifts proven fixes and demotes failed workarounds or superseded decisions while preventing reinforced memories from hijacking unrelated queries (`engram::tests::reinforced_unrelated_memory_does_not_hijack_fresh_query`).
-- **Enforces local-only federation defaults through one centralized outbound HTTP transport (`GovernedHttpClient`)** — all governed outbound HTTP paths (including startup `--peers` bootstrap, API peer discovery, peer recall, FL rounds, gossip, vaccine attestation/revocation, TAXII, and MISP) share one encapsulated client enforcing granular consent, atomic consent/dispatch revocation barriers, verified file-backed SQLite `--db` pre-send audit logging (rejecting `:memory:` and empty-path transient stores), zero silent audit discards, and mechanically wire-derived field inventories ([PRIVACY.md](./PRIVACY.md)).
-- **Protects your operational history** with **verified online SQLite backups** — Ed25519-signed zero-plaintext manifests, single-manifest restore authentication, anchored `--expected-pubkey` identity checks, undeclared-artifact rejection, exclusive `.restore.lock`, strict metadata & sidecar error checking, closed verification DB handles before rollback, WAL-inclusive logical state verification across rollback, and recovery artifact preservation on disk if rollback itself fails.
-- **Evaluated at 100,000 persisted memories on single-node reference hardware** — measured end-to-end HTTP `POST /v1/recall` at `p50 = 4.84ms` / `p95 = 5.68ms` (`212 QPS`, `15.0s` cold SQLite boot, verified `100,000` live persisted engrams) on Apple Silicon (`macos/aarch64`, 18 logical CPUs) with `100.0%` exact-ID recall@5 (`25` probes) and `86.0%` zero-sigil pure semantic-paraphrase recall@5 (`50` probes).
+- **Enforces local-only federation defaults through one centralized outbound HTTP transport (`GovernedHttpClient`)** — all governed outbound HTTP paths (including startup `--peers` bootstrap, API peer discovery, peer recall, FL rounds, gossip, vaccine attestation/revocation, TAXII, and MISP) share one encapsulated client enforcing granular consent, atomic consent/dispatch revocation barriers (verified without sleep via `watch` epoch acknowledgment), verified file-backed SQLite `--db` pre-send audit logging (rejecting `:memory:` and empty-path transient stores), retention-protected `pending` audit rows, explicit error propagation on missing/degraded audit writes, cold-restart persistence (`Weak::strong_count == 0`), and mechanically wire-derived field inventories ([PRIVACY.md](./PRIVACY.md)).
+- **Protects your operational history** with **verified online SQLite backups** — Ed25519-signed zero-plaintext manifests, single-manifest restore authentication, anchored `--expected-pubkey` identity checks, undeclared-artifact rejection, exclusive `.restore.lock`, strict metadata/sidecar/staging/verification-temp-cleanup error handling (reporting residue paths on cleanup failure), closed verification DB handles before rollback, WAL-inclusive logical state verification across rollback, and recovery artifact preservation on disk if rollback itself fails.
+- **Evaluated at 100,000 persisted memories on single-node reference hardware** — measured end-to-end HTTP `POST /v1/recall` at `p50 = 3.23ms` / `p95 = 3.65ms` (`307 QPS`, `13.0s` cold SQLite boot, verified `100,000` live persisted engrams) on Apple Silicon (`macos/aarch64`, 18 logical CPUs) with `100.0%` exact-ID recall@5 (`25` probes) and `86.0%` zero-sigil pure semantic-paraphrase recall@5 (`50` probes).
 
 ---
 
@@ -34,16 +34,16 @@ Every time you switch between **Claude Code**, **Cursor**, **Grok**, **Claude De
 
 ### Option A: Failure-Propagating Version-Pinned Install (macOS & Linux)
 
-A single `&&`-chained command downloads the release-pinned `install.sh` and `SHA256SUMS.txt` for `v1.1.3`, verifies `install.sh` against `SHA256SUMS.txt` **before** executing it (aborting immediately on checksum mismatch), verifies the platform tarball SHA-256, checks the extracted binary's exact semantic version (`hived 1.1.3`) before installing it into `BIN_DIR`, validates top-level JSON `/health` (`ok: true`, `service: "hived"`, exact `version: "1.1.3"`) and `/v1/federation/consent` (`local_only`), and starts a persistent `local_only` node on `http://127.0.0.1:7701`:
+A single `&&`-chained command downloads the release-pinned `install.sh` and `SHA256SUMS.txt` for `v1.1.4`, verifies `install.sh` against `SHA256SUMS.txt` **before** executing it (aborting immediately on checksum mismatch), verifies the platform tarball SHA-256, checks the extracted binary's exact semantic version (`hived 1.1.4`) before installing it into `BIN_DIR`, validates top-level JSON `/health` (`ok: true`, `service: "hived"`, exact `version: "1.1.4"`) and `/v1/federation/consent` (`local_only`), and starts a persistent `local_only` node on `http://127.0.0.1:7701`:
 
 ```bash
-curl -fsSL https://github.com/up2itnow0822/Hive-Mind/releases/download/v1.1.3/install.sh -o install.sh \
-  && curl -fsSL https://github.com/up2itnow0822/Hive-Mind/releases/download/v1.1.3/SHA256SUMS.txt -o SHA256SUMS.txt \
+curl -fsSL https://github.com/up2itnow0822/Hive-Mind/releases/download/v1.1.4/install.sh -o install.sh \
+  && curl -fsSL https://github.com/up2itnow0822/Hive-Mind/releases/download/v1.1.4/SHA256SUMS.txt -o SHA256SUMS.txt \
   && grep " install.sh$" SHA256SUMS.txt | (command -v sha256sum >/dev/null && sha256sum -c - || shasum -a 256 -c -) \
-  && bash install.sh --version v1.1.3
+  && bash install.sh --version v1.1.4
 ```
 
-> **Distribution Integrity & Verification:** `SHA256SUMS.txt` verifies archive and script transport integrity against corruption or partial downloads (independent Sigstore/cosign publisher code-signing is planned for a future release). Installer failure and upgrade semantics (11 cases: corrupted checksum, missing checksum, HTTP 404, deceptive longer version `1.1.30`, deceptive regex-dot version `1x1y3`, wrong service, deceptive nested `/health` JSON, wrong running version, clean install, matching-version re-run, and real `1.1.0 → 1.1.3` binary upgrade preserving persisted SQLite state) are verified on every CI run by [`scripts/test-install.sh`](./scripts/test-install.sh). Release publication in `.github/workflows/release.yml` blocks until exact-commit `CI/build` succeeds and [`scripts/validate-evidence.py`](./scripts/validate-evidence.py) validates the full `100,000`-memory release evidence schema.
+> **Distribution Integrity & Verification:** `SHA256SUMS.txt` verifies archive and script transport integrity against corruption or partial downloads (independent Sigstore/cosign publisher code-signing is planned for a future release). Installer failure and upgrade semantics (11 cases: corrupted checksum, missing checksum, HTTP 404, deceptive longer version `1.1.40`, deceptive regex-dot version `1x1y4`, wrong service, deceptive nested `/health` JSON, wrong running version, clean install, matching-version re-run, and authentic SHA-256-verified `v1.1.0 → 1.1.4` binary upgrade migrating legacy SQLite `egress_audit` & `egress_lifetime_stats` schema while preserving memories) are verified on every CI run by [`scripts/test-install.sh`](./scripts/test-install.sh). Release publication in `.github/workflows/release.yml` binds to exact `.github/workflows/ci.yml` (`branch=main`, `event=push`, `head_sha == TAG_COMMIT`, `build` job `completed:success`), builds all platform archives from that single immutable commit SHA, runs [`scripts/test-evidence-validator.py`](./scripts/test-evidence-validator.py) (`14` checks: `1` valid + `13` malformed), [`scripts/validate-evidence.py`](./scripts/validate-evidence.py) (recomputing all `20/20` thresholds from raw observations), and [`scripts/verify-checkpoint.py`](./scripts/verify-checkpoint.py), uploads all 6 assets to a `--draft` release, asserts `ASSET_COUNT >= 6`, and only then publishes atomically.
 
 Then open **`http://127.0.0.1:7701/ui`** and click **"Run Live 4-Step Walkthrough"** to execute a strictly asserted live demonstration (two balanced disposable notes, exact baseline assertion `bad === #1 && fix === #2`, identical post-feedback query asserting exact `#2 → #1` reranking with Q separation, finite numeric egress delta = `0 B`, anchored backup verification, and verified archive cleanup).
 
@@ -78,7 +78,7 @@ pnpm hive init
 
 ### 1. Granular Federation Consent & Centralized Governed Outbound Audit
 
-Federation is **disabled (`local_only`) by default**. Every governed outbound HTTP operation routes exclusively through `GovernedHttpClient` (`crates/hive-node/src/egress.rs`), enforcing granular consent (`allow_peer_recall`, `allow_fl_updates`, `allow_gossip`, `allow_peer_discovery`), atomic consent/dispatch revocation barriers, verified file-backed SQLite `--db` pre-send audit logging (rejecting missing stores, `:memory:`, and empty-path transient SQLite stores), and zero silent audit discards (`api::tests::governed_egress_blocks_wire_requests_on_denial_startup_missing_store_revocation_and_audit_failure` and `api::tests::v113_transient_store_concurrent_revocation_degraded_audit_and_restart_persistence`):
+Federation is **disabled (`local_only`) by default**. Every governed outbound HTTP operation routes exclusively through `GovernedHttpClient` (`crates/hive-node/src/egress.rs`), enforcing granular consent (`allow_peer_recall`, `allow_fl_updates`, `allow_gossip`, `allow_peer_discovery`), atomic consent/dispatch revocation barriers, verified file-backed SQLite `--db` pre-send audit logging (rejecting missing stores, `:memory:`, and empty-path transient SQLite stores), retention-protected `pending` audit rows, explicit missing-row/degraded-audit error propagation, and cold-restart persistence (`store::tests::pending_egress_audit_survives_retention_pressure_and_missing_rows_fail_loudly`, `api::tests::governed_egress_blocks_wire_requests_on_denial_startup_missing_store_revocation_and_audit_failure`, and `api::tests::v113_transient_store_concurrent_revocation_degraded_audit_and_restart_persistence`):
 
 ```bash
 # Inspect current consent policy (defaults to mode="local_only", all 4 outbound gates false, strip_query_metadata=true)
@@ -126,9 +126,9 @@ pnpm hive backup create --include-key
 
 ---
 
-## Reproducible Benchmarks & Hardware Qualification (`v1.1.3`)
+## Reproducible Benchmarks & Hardware Qualification (`v1.1.4`)
 
-Full version-pinned machine-readable evidence is published in [`benchmarks/evidence-v1.1.3.json`](./benchmarks/evidence-v1.1.3.json) (independently schema- and threshold-validated by [`scripts/validate-evidence.py`](./scripts/validate-evidence.py) in `.github/workflows/release.yml` and hashed in `SHA256SUMS.txt`; see [`benchmarks/PROTOCOL.md`](./benchmarks/PROTOCOL.md) for the exact evaluation protocol and independence boundaries), evaluated over two SHA-256 manifest-verified, project-authored disjoint corpora (`benchmarks/MANIFEST.sha256`):
+Full version-pinned machine-readable evidence is published in [`benchmarks/evidence-v1.1.4.json`](./benchmarks/evidence-v1.1.4.json) (independently schema- and observation-recomputed validated by [`scripts/validate-evidence.py`](./scripts/validate-evidence.py) and [`scripts/verify-checkpoint.py`](./scripts/verify-checkpoint.py) in `.github/workflows/release.yml` and hashed in `SHA256SUMS.txt`; see [`benchmarks/PROTOCOL.md`](./benchmarks/PROTOCOL.md) for the exact evaluation protocol and independence boundaries), evaluated over two SHA-256 manifest-verified, project-authored disjoint corpora (`benchmarks/MANIFEST.sha256`):
 - [`benchmarks/corpus/blind_v1.1.1.json`](./benchmarks/corpus/blind_v1.1.1.json) (`120` scenarios + `360` unique distractors)
 - [`benchmarks/corpus/holdout_v1.1.2.json`](./benchmarks/corpus/holdout_v1.1.2.json) (`60` disjoint holdout scenarios + `180` fresh unique distractors; zero `hive-core` retrieval-scoring commits since introduction, though project-authored rather than third-party blind)
 
@@ -137,7 +137,7 @@ Reproduce all `20/20` release gates locally and run the fail-closed evidence val
 ```bash
 cargo build --release -p hive-node -p hive-bench
 ./target/release/hive-bench --scale-max 100000 --e2e-n 100000 --min-e2e-n 100000 --queries 200 --hived-bin ./target/release/hived --check-thresholds --release-gate --json > /tmp/evidence.json
-python3 scripts/validate-evidence.py /tmp/evidence.json 1.1.3 --manifest benchmarks/MANIFEST.sha256 --min-e2e-n 100000
+python3 scripts/validate-evidence.py /tmp/evidence.json 1.1.4 --manifest benchmarks/MANIFEST.sha256 --min-e2e-n 100000
 ```
 
 ### 1. Scale, 75-Probe Accuracy & End-to-End HTTP Latency (`200` timed queries after `25` warmup)
@@ -146,13 +146,13 @@ Evaluated on `macos/aarch64` (Apple Silicon, 18 logical CPUs, release profile) a
 
 | Workload | Population (`N`) | Strategy | Latency (`macos/aarch64`, 18 CPUs) | Exact-ID R@5 (`25` probes) | Pure Semantic R@5 (`50` probes) |
 |---|---:|---|---|---:|---:|
-| Internal `local_auction` | `1,000` | `exact_f32` | `p50=1.81ms` · `p95=2.12ms` · `p99=2.27ms` (`553 QPS`) | `100.0%` | `100.0%` |
-| Internal `local_auction` | `10,000` | `quantized_int8` | `p50=2.74ms` · `p95=3.27ms` · `p99=3.92ms` (`373 QPS`) | `100.0%` | `100.0%` |
-| Internal `local_auction` | `50,000` | `hnsw_ann` | `p50=3.89ms` · `p95=4.53ms` · `p99=4.79ms` (`271 QPS`) | `100.0%` | `92.0%` |
-| Internal `local_auction` | `100,000` | `hnsw_ann` | `p50=4.22ms` · `p95=4.91ms` · `p99=5.25ms` (`248 QPS`) | `100.0%` | `88.0%` |
-| **End-to-End HTTP `POST /v1/recall`** | **`100,000`** *(live `/v1/status`-verified SQLite)* | `hnsw_ann` | **`p50=4.84ms` · `p95=5.68ms` · `p99=6.06ms` (`212 QPS`)** | **`100.0%`** | **`86.0%`** |
+| Internal `local_auction` | `1,000` | `exact_f32` | `p50=1.36ms` · `p95=1.51ms` · `p99=1.80ms` (`722 QPS`) | `100.0%` | `100.0%` |
+| Internal `local_auction` | `10,000` | `quantized_int8` | `p50=1.87ms` · `p95=2.09ms` · `p99=2.24ms` (`529 QPS`) | `100.0%` | `100.0%` |
+| Internal `local_auction` | `50,000` | `hnsw_ann` | `p50=2.51ms` · `p95=3.15ms` · `p99=4.00ms` (`388 QPS`) | `100.0%` | `92.0%` |
+| Internal `local_auction` | `100,000` | `hnsw_ann` | `p50=2.90ms` · `p95=3.31ms` · `p99=4.52ms` (`336 QPS`) | `100.0%` | `88.0%` |
+| **End-to-End HTTP `POST /v1/recall`** | **`100,000`** *(live `/v1/status`-verified SQLite)* | `hnsw_ann` | **`p50=3.23ms` · `p95=3.65ms` · `p99=4.02ms` (`307 QPS`)** | **`100.0%`** | **`86.0%`** |
 
-> **Hardware & Scope Qualification:** Single-machine loopback benchmark, not a multi-host distributed load test. Cold startup loading `100,000` persisted SQLite memories and rebuilding HNSW measured `15.0s` on Apple Silicon (`0 B` outbound egress in `local_only` mode; daemon version `1.1.3` and persisted `total_engrams == 100000` verified live via `/health` and `/v1/status`). Shared virtualized CI runners (`ubuntu-latest`, 4 vCPUs) run `100,000` native + `10,000` E2E HTTP on PRs and typically observe **~3–4× higher latency**. Always benchmark on your target deployment hardware.
+> **Hardware & Scope Qualification:** Single-machine loopback benchmark, not a multi-host distributed load test. Cold startup loading `100,000` persisted SQLite memories and rebuilding HNSW measured `13.0s` on Apple Silicon (`0 B` outbound egress in `local_only` mode; daemon version `1.1.4` and persisted `total_engrams == 100000` verified live via `/health` and `/v1/status`). Shared virtualized CI runners (`ubuntu-latest`, 4 vCPUs) run `100,000` native + `10,000` E2E HTTP on PRs (not `100,000` E2E HTTP) and typically observe **~3–4× higher latency**. Always benchmark on your target deployment hardware.
 
 ### 2. Five-Arm Information-Parity Ablation Ladder (`1,000`-Resample Paired 95% Bootstrap CIs)
 
@@ -181,7 +181,7 @@ To avoid conflating query-side parity, document-side parity, and full system arc
 
 ### 3. Controlled Privacy, FL & Immune Audit
 
-- **Cross-Node Privacy Audit (`300` recalls / `2,400` bids):** `0` `LocalOnly` leaks · `0` raw PII/secret leaks · `0` query metadata leaks (`strip_query_metadata=true`) · `4` coarse DP centroids for `50` shareable cells (`max_cos_to_LocalOnly = 0.435`, `mean_DP_L2 = 0.495`). Empirical controlled-condition audit; see [PRIVACY.md](./PRIVACY.md) for exact scope and third-party audit caveats.
+- **Cross-Node Privacy Audit (`300` recalls / `2,400` bids):** `0` `LocalOnly` leaks · `0` raw PII/secret leaks · `0` query metadata leaks (`strip_query_metadata=true`) · `4` coarse DP centroids for `50` shareable cells (`max_cos_to_LocalOnly = 0.431`, `mean_DP_L2 = 0.497`). Empirical controlled-condition audit; see [PRIVACY.md](./PRIVACY.md) for exact scope and third-party audit caveats.
 - **Byzantine FL Poisoning Defense (`Multi-Krum` / `TrimmedMean`):** `3/3` attacker rounds rejected (`100%`).
 - **Digital Immune System:** Canary dry-run `0` benign false positives · `1/1` first-contact peer injection blocked · scrubbed `STIX 2.1` + `OSV 1.6.0` verified.
 
@@ -285,8 +285,9 @@ Launches `hive-alpha` (`:7711`), `hive-beta` (`:7712`), and `hive-gamma` (`:7713
 
 - [PRIVACY.md](./PRIVACY.md) — Centralized `GovernedHttpClient` boundary, granular consent matrix, durability caveats, and honest limitations
 - [SECURITY.md](./SECURITY.md) — Strictly defensive security model and vulnerability disclosure
-- [CHANGELOG.md](./CHANGELOG.md) — Release history (`v1.0.0` → `v1.1.2`)
-- [benchmarks/evidence-v1.1.2.json](./benchmarks/evidence-v1.1.2.json) — Mandatory version-pinned 19-gate release evidence bundle
+- [CHANGELOG.md](./CHANGELOG.md) — Release history (`v1.0.0` → `v1.1.4`)
+- [benchmarks/PROTOCOL.md](./benchmarks/PROTOCOL.md) — Benchmark methodology, authorship disclosure & validation protocol
+- [benchmarks/evidence-v1.1.4.json](./benchmarks/evidence-v1.1.4.json) — Version-pinned 20-gate release evidence bundle (independently recomputed by `scripts/validate-evidence.py`)
 - [CONTRIBUTING.md](./CONTRIBUTING.md) — Development setup, testing requirements, and PR guidelines
 - [CODE_OF_CONDUCT.md](./CODE_OF_CONDUCT.md) — Community standards
 - [AGENTS.md](./AGENTS.md) — Engineering contract for AI coding agents & contributors
