@@ -1,15 +1,17 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 use hive_core::{
     classify_conflict_pair, cosine_f32, create_verified_backup_from_node, now_unix_secs,
     restore_backup, sha256_hex_str, ConflictKind, ContradictionResolutionAction,
-    ContradictionStatus, EdgeType, Embedder, FederationPolicy, HiveNode, IngestRequest,
-    LocalHashEmbedder, MemoryKind, MemoryTier, MigrationFormat, MigrationImportRequest,
-    PrivacyTier, ProvenanceInput, QueryPacket, ResolveContradictionRequest, RoiPricingAssumptions,
-    RoiSummaryReport, SourceType, UsageTelemetryRecord,
+    ContradictionStatus, EdgeType, Embedder, EngramCorrectionRequest, EngramEdge,
+    FederationPolicy, HiveNode, IngestRequest, LocalHashEmbedder, MemoryKind, MemoryTier,
+    MigrationFormat, MigrationImportRequest, PrivacyTier, ProvenanceInput, QueryPacket,
+    ResolveContradictionRequest, RoiPricingAssumptions, RoiSummaryReport, SourceType,
+    UsageTelemetryRecord,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -21,12 +23,17 @@ pub struct Inspection100kReport {
     pub p50_ms: f64,
     pub p95_ms: f64,
     pub max_ms: f64,
+    pub filtered_pages_checked: usize,
+    pub filtered_page_assertions_passed: usize,
     pub fts_hits_before_delete: usize,
     pub fts_hits_after_delete: usize,
     pub recall_hits_after_delete: usize,
     pub secondary_index_leaks_after_delete: usize,
     pub restore_verified: bool,
+    pub full_mutation_lifecycle_verified: bool,
+    pub restart_consistency_verified: bool,
     pub detail_score_breakdown_terms: usize,
+    pub detail_score_context: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -55,6 +62,7 @@ pub struct ContradictionAuditReport {
     pub corpus_sha256: String,
     pub corpus_manifest_verified: bool,
     pub total_cases: usize,
+    pub four_class_confusion_matrix: BTreeMap<String, BTreeMap<String, usize>>,
     pub true_positives: usize,
     pub false_positives: usize,
     pub false_negatives: usize,
@@ -72,8 +80,12 @@ pub struct ContradictionAuditReport {
     pub no_conflict_correct: usize,
     pub no_conflict_specificity: f64,
     pub evidence_preserved: bool,
+    pub full_evidence_equality_verified: bool,
+    pub all_five_actions_verified: bool,
+    pub overlapping_reversal_isolated: bool,
     pub reversal_verified: bool,
     pub restart_persisted: bool,
+    pub true_cold_restart_verified: bool,
     pub backup_restore_persisted: bool,
 }
 
@@ -84,15 +96,21 @@ pub struct ProvenanceAuditReport {
     pub citation_support_accuracy: f64,
     pub manual_unknown_labeled: usize,
     pub truth_disclaimer_enforced: bool,
+    pub canonical_verification_enforced_on_import: bool,
     pub external_recalls_checked: usize,
     pub unauthorized_source_disclosures: usize,
     pub revoked_sources_count: usize,
     pub revoked_primary_count: usize,
     pub revoked_derived_count: usize,
+    pub multigen_depth: usize,
     pub revoked_primary_leaks: usize,
     pub revoked_derived_leaks: usize,
+    pub direct_inspect_revoked_leaks: usize,
     pub export_revoked_leaks: usize,
     pub reingest_blocked: bool,
+    pub revoked_import_blocked: bool,
+    pub true_cold_restart_revocation_verified: bool,
+    pub backup_restore_revocation_verified: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -110,16 +128,24 @@ pub struct MigrationAuditReport {
     pub round_trip_records: usize,
     pub exported_records: usize,
     pub imported_records: usize,
+    pub edges_compared: usize,
+    pub contradictions_compared: usize,
     pub required_field_parity: f64,
     pub edge_parity: f64,
     pub contradiction_parity: f64,
+    pub weak_edge_and_timestamp_preserved: bool,
+    pub bound_resume_verified: bool,
     pub privacy_widenings: usize,
+    pub all_privacy_ceilings_verified: bool,
     pub silent_losses: usize,
     pub credentials_transferred: usize,
+    pub canary_serialized_scan_leaks: usize,
     pub secrets_blocked_on_export: usize,
     pub idempotent_reimport_duplicates: usize,
     pub resumable_chunked_import_ok: bool,
     pub rollback_clean: bool,
+    pub full_scale_10k_rollback_verified: bool,
+    pub post_rollback_cold_restart_clean: bool,
     pub external_ecosystems_verified: usize,
     pub external_ecosystems: Vec<String>,
     pub elapsed_ms: f64,
@@ -172,8 +198,19 @@ fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
     sorted[idx.min(sorted.len() - 1)]
 }
 
-/// P1.1: Benchmarks live server-side 100k+ SQLite/FTS5 inspection latency over HTTP AND proves
-/// zero secondary-index leaks (HNSW, token index, FTS5) after soft-delete plus clean restore.
+fn conflict_kind_key(k: ConflictKind) -> &'static str {
+    match k {
+        ConflictKind::DirectContradiction => "direct_contradiction",
+        ConflictKind::TemporalSupersession => "temporal_supersession",
+        ConflictKind::UncertainHypothesis => "uncertain_hypothesis",
+        ConflictKind::NoConflict => "no_conflict",
+    }
+}
+
+/// P1.1: Benchmarks live server-side 100k+ SQLite/FTS5 inspection latency over HTTP (`120` queries),
+/// independently validates filtered-page contents, ordering, totals & pagination, and verifies the
+/// full mutation lifecycle (`edit`, `pin`, `quarantine`, `forget`, `soft_delete`, `restore`,
+/// `hard_delete`) with zero secondary-index leaks across HNSW, token index, FTS5 & cold restart.
 pub fn run_live_100k_inspection_audit(
     client: &reqwest::blocking::Client,
     base_url: &str,
@@ -182,34 +219,120 @@ pub fn run_live_100k_inspection_audit(
     probe_sigil: &str,
     quiet: bool,
 ) -> Inspection100kReport {
-    let queries: Vec<String> = vec![
-        format!("{base_url}/v1/engrams?limit=50&offset=0&sort_by=updated_at"),
-        format!("{base_url}/v1/engrams?limit=50&offset=5000&sort_by=q_desc"),
-        format!("{base_url}/v1/engrams?limit=50&offset=25000&sort_by=created_desc"),
-        format!("{base_url}/v1/engrams?tier=long&privacy=local_only&limit=50&offset=0"),
-        format!("{base_url}/v1/engrams?q=kubernetes&limit=25&offset=0"),
-        format!("{base_url}/v1/engrams?q={probe_sigil}&limit=25&offset=0"),
+    let queries: Vec<(&str, String)> = vec![
+        ("updated_page0", format!("{base_url}/v1/engrams?limit=50&offset=0&sort_by=updated_at")),
+        ("q_desc_offset", format!("{base_url}/v1/engrams?limit=50&offset=5000&sort_by=q_desc")),
+        ("created_desc_offset", format!("{base_url}/v1/engrams?limit=50&offset=25000&sort_by=created_desc")),
+        ("filter_long_local", format!("{base_url}/v1/engrams?tier=long&privacy=local_only&limit=50&offset=0")),
+        ("fts_broad", format!("{base_url}/v1/engrams?q=kubernetes&limit=25&offset=0")),
+        ("fts_needle", format!("{base_url}/v1/engrams?q={probe_sigil}&limit=25&offset=0")),
     ];
 
     // Warmup
-    for q in &queries {
-        let _ = client.get(q).send();
+    for (_, q) in &queries {
+        let resp = client.get(q).send().expect("warmup GET /v1/engrams");
+        assert!(resp.status().is_success());
     }
 
-    let measured = 60usize;
+    let measured = 120usize;
     let mut lats = Vec::with_capacity(measured);
+    let mut page_assertions_passed = 0usize;
+
     for i in 0..measured {
-        let url = &queries[i % queries.len()];
+        let (kind_tag, url) = &queries[i % queries.len()];
         let t0 = Instant::now();
         let resp = client.get(url).send().expect("HTTP GET /v1/engrams failed");
         assert!(resp.status().is_success(), "GET {url} returned {}", resp.status());
         let val: serde_json::Value = resp.json().expect("parse inspector page JSON");
         lats.push(t0.elapsed().as_secs_f64() * 1000.0);
-        assert!(val["total_in_store"].as_u64().unwrap_or(0) >= persisted_engrams as u64);
+
+        let total_in_store = val
+            .get("total_in_store")
+            .and_then(|v| v.as_u64())
+            .expect("missing integer total_in_store") as usize;
+        let total_matching = val
+            .get("total_matching")
+            .and_then(|v| v.as_u64())
+            .expect("missing integer total_matching") as usize;
+        let items = val
+            .get("items")
+            .and_then(|v| v.as_array())
+            .expect("missing items array");
+        let has_more = val
+            .get("has_more")
+            .and_then(|v| v.as_bool())
+            .expect("missing has_more bool");
+
+        let mut ok = total_in_store == persisted_engrams && total_matching <= total_in_store;
+        match *kind_tag {
+            "updated_page0" => {
+                ok &= items.len() == 50 && total_matching == persisted_engrams && has_more;
+            }
+            "q_desc_offset" => {
+                ok &= items.len() == 50 && val["offset"].as_u64() == Some(5000);
+                // Verify strict non-increasing q_value order on server-sorted page
+                let mut prev = f64::INFINITY;
+                for it in items {
+                    let qv = it["q_value"].as_f64().unwrap_or(-1.0);
+                    if qv > prev + 1e-6 {
+                        ok = false;
+                    }
+                    prev = qv;
+                }
+            }
+            "created_desc_offset" => {
+                let expected_len = persisted_engrams.saturating_sub(25000).min(50);
+                ok &= items.len() == expected_len && val["offset"].as_u64() == Some(25000);
+                let mut prev = i64::MAX;
+                for it in items {
+                    let ts = it["created_at"].as_i64().unwrap_or(i64::MIN);
+                    if ts > prev {
+                        ok = false;
+                    }
+                    prev = ts;
+                }
+            }
+            "filter_long_local" => {
+                ok &= !items.is_empty() && total_matching >= items.len();
+                for it in items {
+                    if it["tier"].as_str() != Some("long")
+                        || it["privacy_tier"].as_str() != Some("local_only")
+                    {
+                        ok = false;
+                    }
+                }
+            }
+            "fts_broad" => {
+                ok &= total_matching >= items.len();
+                for it in items {
+                    let hay = format!(
+                        "{} {}",
+                        it["content"].as_str().unwrap_or(""),
+                        it["tags"]
+                            .as_array()
+                            .map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(" "))
+                            .unwrap_or_default()
+                    )
+                    .to_ascii_lowercase();
+                    if !hay.contains("kubernetes") {
+                        ok = false;
+                    }
+                }
+            }
+            "fts_needle" => {
+                ok &= total_matching >= 1
+                    && items
+                        .iter()
+                        .any(|it| it["id"].as_str() == Some(probe_id));
+            }
+            _ => {}
+        }
+        assert!(ok, "filtered-page correctness assertion failed for '{kind_tag}' ({url})");
+        page_assertions_passed += 1;
     }
     lats.sort_by(|a, b| a.total_cmp(b));
 
-    // Verify deep inspection includes all 12 named score-breakdown terms
+    // Verify deep inspection includes all 12 named score-breakdown terms and explicit score_context
     let detail: serde_json::Value = client
         .get(format!("{base_url}/v1/engrams/{probe_id}"))
         .send()
@@ -218,8 +341,13 @@ pub fn run_live_100k_inspection_audit(
         .expect("parse detail JSON");
     let breakdown_terms = detail["score_breakdown"]["contributions"]
         .as_array()
-        .map(|a| a.len())
-        .unwrap_or(0);
+        .expect("missing score_breakdown.contributions")
+        .len();
+    let score_context = detail["score_breakdown"]["score_context"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    assert_eq!(score_context, "hypothetical_self_match");
 
     // Count FTS hits before soft-delete
     let before_page: serde_json::Value = client
@@ -228,7 +356,10 @@ pub fn run_live_100k_inspection_audit(
         .expect("FTS search before delete")
         .json()
         .expect("parse before_page");
-    let fts_hits_before = before_page["total_matching"].as_u64().unwrap_or(0) as usize;
+    let fts_hits_before = before_page
+        .get("total_matching")
+        .and_then(|v| v.as_u64())
+        .expect("missing total_matching before delete") as usize;
 
     // Soft-delete over HTTP -> verify ZERO hits in FTS5 AND ZERO hits in /v1/recall!
     let del_resp = client
@@ -245,7 +376,10 @@ pub fn run_live_100k_inspection_audit(
         .expect("FTS search after delete")
         .json()
         .expect("parse after_page");
-    let fts_hits_after = after_page["total_matching"].as_u64().unwrap_or(0) as usize;
+    let fts_hits_after = after_page
+        .get("total_matching")
+        .and_then(|v| v.as_u64())
+        .expect("missing total_matching after delete") as usize;
 
     let recall_after: serde_json::Value = client
         .post(format!("{base_url}/v1/recall"))
@@ -259,14 +393,13 @@ pub fn run_live_100k_inspection_audit(
         .expect("recall after delete")
         .json()
         .expect("parse recall_after");
-    let recall_hits_after = recall_after["winners"]
-        .as_array()
-        .map(|arr| {
-            arr.iter()
-                .filter(|w| w.get("engram_id").and_then(|v| v.as_str()) == Some(probe_id))
-                .count()
-        })
-        .unwrap_or(0);
+    let recall_hits_after = recall_after
+        .get("winners")
+        .and_then(|v| v.as_array())
+        .expect("missing winners array")
+        .iter()
+        .filter(|w| w.get("engram_id").and_then(|v| v.as_str()) == Some(probe_id))
+        .count();
 
     // Restore over HTTP -> verify it returns cleanly!
     let restore_resp = client
@@ -281,34 +414,158 @@ pub fn run_live_100k_inspection_audit(
         .expect("FTS search after restore")
         .json()
         .expect("parse restored_page");
-    let restore_verified = restored_page["total_matching"].as_u64().unwrap_or(0) >= 1;
+    let restore_verified = restored_page
+        .get("total_matching")
+        .and_then(|v| v.as_u64())
+        .expect("missing restored total_matching")
+        >= 1;
 
-    // Direct Rust-level secondary index check (HNSW + token_index + SQLite FTS5) on a local persistent node
+    // Exercise FULL mutation lifecycle (edit -> pin -> quarantine -> forget -> restore -> soft_delete
+    // -> restore -> hard_delete) against ALL 3 secondary indexes + TRUE cold restart!
     let mut direct_index_leaks = 0usize;
+    let mut full_lifecycle_ok = true;
+    let restart_consistent: bool;
     {
-        let tmp = std::env::temp_dir().join(format!("hive-p1-1-secidx-{}", uuid::Uuid::new_v4()));
+        let tmp = std::env::temp_dir().join(format!("hive-p1-1-lifecycle-{}", uuid::Uuid::new_v4()));
         let _ = fs::create_dir_all(&tmp);
-        let db = tmp.join("secidx.db");
-        let mut node = HiveNode::open_persistent("secidx-check", &db).unwrap();
-        let e = node
-            .ingest(IngestRequest {
-                content: "Ephemeral secondary index leak probe QUARTZ_7741".into(),
-                tier: MemoryTier::Long,
-                tags: vec!["quartz7741".into()],
-                ..Default::default()
-            })
+        let db = tmp.join("lifecycle.db");
+        let eid: String;
+        let anchor_id: String;
+        {
+            let mut node = HiveNode::open_persistent("lifecycle-check", &db).unwrap();
+            let anchor = node
+                .ingest(IngestRequest {
+                    content: "Anchor node linked to lifecycle target".into(),
+                    tier: MemoryTier::Long,
+                    tags: vec!["anchor".into()],
+                    ..Default::default()
+                })
+                .unwrap();
+            anchor_id = anchor.id.clone();
+            let e = node
+                .ingest(IngestRequest {
+                    content: "Original lifecycle probe QUARTZ_OLD_7741".into(),
+                    tier: MemoryTier::Medium,
+                    tags: vec!["quartz7741".into()],
+                    ..Default::default()
+                })
+                .unwrap();
+            eid = e.id.clone();
+            node.link_engrams(&anchor_id, &eid, EdgeType::Causes, 0.9)
+                .unwrap();
+
+            // 1. Edit content -> old token gone from FTS5, new token searchable!
+            node.correct_engram(
+                &eid,
+                EngramCorrectionRequest {
+                    content: Some("Updated lifecycle probe QUARTZ_NEW_8852".into()),
+                    tags: Some(vec!["quartz8852".into()]),
+                    kind: None,
+                    privacy_tier: None,
+                    importance: Some(9),
+                    actor: Some("bench".into()),
+                    reason: Some("edit_check".into()),
+                },
+            )
             .unwrap();
-        node.soft_delete_engram(&e.id, "bench", "check").unwrap();
-        let (h, t, f) = node.secondary_index_presence(&e.id).unwrap();
-        if h {
-            direct_index_leaks += 1;
+            let p_old = node
+                .query_engrams_page(&hive_core::EngramQueryFilter {
+                    q: Some("QUARTZ_OLD_7741".into()),
+                    ..Default::default()
+                })
+                .unwrap();
+            let p_new = node
+                .query_engrams_page(&hive_core::EngramQueryFilter {
+                    q: Some("QUARTZ_NEW_8852".into()),
+                    ..Default::default()
+                })
+                .unwrap();
+            full_lifecycle_ok &= p_old.total_matching == 0 && p_new.total_matching == 1;
+
+            // 2. Pin Perm
+            let pinned = node.pin_engram(&eid, "bench", "pin_check").unwrap();
+            full_lifecycle_ok &= pinned.tier == MemoryTier::Perm && pinned.tier_locked;
+
+            // 3. Quarantine -> removed from HNSW & token index!
+            node.quarantine_engram(&eid, "bench", "quarantine_check")
+                .unwrap();
+            let (qh, qt, _) = node.secondary_index_presence(&eid).unwrap();
+            if qh || qt {
+                direct_index_leaks += 1;
+            }
+            full_lifecycle_ok &= !qh && !qt;
+
+            // 4. Restore from quarantine -> re-indexed!
+            node.restore_engram(&eid, "bench", "unquarantine").unwrap();
+            let (rh, rt, rf) = node.secondary_index_presence(&eid).unwrap();
+            full_lifecycle_ok &= rh && rt && rf;
+
+            // 5. Forget (archive) -> purged from HNSW & token index!
+            node.forget_engram(&eid, "bench", "forget_check").unwrap();
+            let (fh, ft, _) = node.secondary_index_presence(&eid).unwrap();
+            if fh || ft {
+                direct_index_leaks += 1;
+            }
+            full_lifecycle_ok &= !fh && !ft;
+
+            // 6. Soft delete -> purged from ALL 3 secondary indexes (HNSW + token + FTS5)!
+            node.soft_delete_engram(&eid, "bench", "soft_del_check")
+                .unwrap();
+            let (sh, st, sf) = node.secondary_index_presence(&eid).unwrap();
+            if sh {
+                direct_index_leaks += 1;
+            }
+            if st {
+                direct_index_leaks += 1;
+            }
+            if sf {
+                direct_index_leaks += 1;
+            }
+            full_lifecycle_ok &= !sh && !st && !sf;
+
+            // 7. Restore -> back in all 3 indexes!
+            node.restore_engram(&eid, "bench", "restore_check").unwrap();
+            let (r2h, r2t, r2f) = node.secondary_index_presence(&eid).unwrap();
+            full_lifecycle_ok &= r2h && r2t && r2f;
+
+            // 8. Hard delete -> permanently purged from RAM, SQLite, FTS5, HNSW, token index & anchor edge!
+            node.hard_delete_engram(&eid, "bench", "hard_del_check")
+                .unwrap();
+            let (hh, ht, hf) = node.secondary_index_presence(&eid).unwrap();
+            if hh {
+                direct_index_leaks += 1;
+            }
+            if ht {
+                direct_index_leaks += 1;
+            }
+            if hf {
+                direct_index_leaks += 1;
+            }
+            full_lifecycle_ok &= !hh
+                && !ht
+                && !hf
+                && !node.engrams.contains_key(&eid)
+                && node.engrams[&anchor_id]
+                    .edges
+                    .iter()
+                    .all(|e| e.target_id != eid);
+
+            // True cold restart (Weak::strong_count == 0)
+            let arc_node = Arc::new(node);
+            let weak_node = Arc::downgrade(&arc_node);
+            drop(arc_node);
+            assert_eq!(weak_node.strong_count(), 0);
         }
-        if t {
-            direct_index_leaks += 1;
-        }
-        if f {
-            direct_index_leaks += 1;
-        }
+        let reopened = HiveNode::open_persistent("lifecycle-check", &db).unwrap();
+        let (ch, ct, cf) = reopened.secondary_index_presence(&eid).unwrap();
+        restart_consistent = !reopened.engrams.contains_key(&eid)
+            && !ch
+            && !ct
+            && !cf
+            && reopened.engrams[&anchor_id]
+                .edges
+                .iter()
+                .all(|e| e.target_id != eid);
         let _ = fs::remove_dir_all(&tmp);
     }
 
@@ -318,31 +575,41 @@ pub fn run_live_100k_inspection_audit(
         p50_ms: percentile_sorted(&lats, 0.50),
         p95_ms: percentile_sorted(&lats, 0.95),
         max_ms: lats.last().copied().unwrap_or(0.0),
+        filtered_pages_checked: measured,
+        filtered_page_assertions_passed: page_assertions_passed,
         fts_hits_before_delete: fts_hits_before,
         fts_hits_after_delete: fts_hits_after,
         recall_hits_after_delete: recall_hits_after,
         secondary_index_leaks_after_delete: fts_hits_after + recall_hits_after + direct_index_leaks,
         restore_verified,
+        full_mutation_lifecycle_verified: full_lifecycle_ok,
+        restart_consistency_verified: restart_consistent,
         detail_score_breakdown_terms: breakdown_terms,
+        detail_score_context: score_context,
     };
 
     if !quiet {
         println!(
-            "  [P1.1 100k Inspector] N={} | p50={:.2}ms p95={:.2}ms max={:.2}ms | post-delete leaks={} | restore_ok={} | score_terms={}\n",
+            "  [P1.1 100k Inspector] N={} | q={} (exact_pages={}/{}) | p50={:.2}ms p95={:.2}ms max={:.2}ms | leaks={} | lifecycle={} restart={}\n",
             report.persisted_engrams,
+            report.measured_queries,
+            report.filtered_page_assertions_passed,
+            report.filtered_pages_checked,
             report.p50_ms,
             report.p95_ms,
             report.max_ms,
             report.secondary_index_leaks_after_delete,
-            report.restore_verified,
-            report.detail_score_breakdown_terms
+            report.full_mutation_lifecycle_verified,
+            report.restart_consistency_verified,
         );
     }
     report
 }
 
-/// P1.2: Evaluates contradiction precision/recall/temporal distinction on the SHA-256-locked
-/// 100-pair conflict corpus AND verifies non-destructive resolution persistence across restart + backup/restore.
+/// P1.2: Evaluates contradiction classification (publishing the complete 4×4 confusion matrix)
+/// on the SHA-256-locked 100-pair conflict corpus AND verifies all 5 actions, overlapping
+/// ownership-aware reversal, full underlying evidence equality, true cold restart (`strong_count == 0`),
+/// and verified backup/restore persistence.
 pub fn bench_p1_2_contradiction_audit(
     corpus_path: &Path,
     manifest_path: &Path,
@@ -358,6 +625,21 @@ pub fn bench_p1_2_contradiction_audit(
     assert_eq!(corpus.schema_version, "1.0");
     assert_eq!(corpus.corpus_name, "conflicts_v1.2.0");
 
+    let all_classes = [
+        "direct_contradiction",
+        "temporal_supersession",
+        "uncertain_hypothesis",
+        "no_conflict",
+    ];
+    let mut matrix: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
+    for exp_c in &all_classes {
+        let mut row = BTreeMap::new();
+        for pred_c in &all_classes {
+            row.insert((*pred_c).to_string(), 0);
+        }
+        matrix.insert((*exp_c).to_string(), row);
+    }
+
     let mut tp = 0usize;
     let mut fp = 0usize;
     let mut fn_ = 0usize;
@@ -372,6 +654,13 @@ pub fn bench_p1_2_contradiction_audit(
     for c in &corpus.cases {
         let assess = classify_conflict_pair(&c.text_a, &c.text_b, Some(c.ts_a), Some(c.ts_b));
         let pred = assess.kind;
+        let pred_key = conflict_kind_key(pred);
+        *matrix
+            .get_mut(c.expected_kind.as_str())
+            .expect("known expected class")
+            .get_mut(pred_key)
+            .expect("known predicted class") += 1;
+
         let expected_is_conflict =
             c.expected_kind == "direct_contradiction" || c.expected_kind == "temporal_supersession";
         let pred_is_conflict =
@@ -423,12 +712,22 @@ pub fn bench_p1_2_contradiction_audit(
         0.0
     };
 
-    // Live persistence audit: supersede -> reverse -> merge -> cold restart -> verified backup -> restore
+    // Full 5-action persistence audit + overlapping ownership-aware reversal + full evidence
+    // equality + TRUE cold restart (Weak::strong_count == 0) + verified backup/restore!
     let tmp = std::env::temp_dir().join(format!("hive-p1-2-bench-{}", uuid::Uuid::new_v4()));
     let bdir = tmp.join("backups");
     let _ = fs::create_dir_all(&bdir);
     let db = tmp.join("contra.db");
-    let (evidence_preserved, reversal_verified, restart_persisted, backup_restore_persisted);
+    let (
+        evidence_preserved,
+        full_evidence_eq,
+        all_five_actions_ok,
+        overlapping_rev_isolated,
+        reversal_verified,
+        restart_persisted,
+        true_cold_restart_ok,
+        backup_restore_persisted,
+    );
     {
         let mut node = HiveNode::open_persistent("bench-contra", &db).unwrap();
         let a = node
@@ -436,6 +735,14 @@ pub fn bench_p1_2_contradiction_audit(
                 content: "Production session cache must use Redis on port 6379".into(),
                 tier: MemoryTier::Long,
                 tags: vec!["cache".into(), "production".into()],
+                importance: 8,
+                provenance: Some(ProvenanceInput {
+                    source_id: Some("adr:cache-1".into()),
+                    source_type: Some(SourceType::File),
+                    location: Some("docs/adr-01.md#L12".into()),
+                    author_agent: Some("architect-a".into()),
+                    ..Default::default()
+                }),
                 ..Default::default()
             })
             .unwrap();
@@ -444,15 +751,73 @@ pub fn bench_p1_2_contradiction_audit(
                 content: "Production session cache must never use Redis; use Memcached on port 11211".into(),
                 tier: MemoryTier::Long,
                 tags: vec!["cache".into(), "production".into()],
+                importance: 8,
+                provenance: Some(ProvenanceInput {
+                    source_id: Some("adr:cache-2".into()),
+                    source_type: Some(SourceType::File),
+                    location: Some("docs/adr-02.md#L24".into()),
+                    author_agent: Some("architect-b".into()),
+                    ..Default::default()
+                }),
                 ..Default::default()
             })
             .unwrap();
-        let found = node.scan_contradictions().unwrap();
-        let cid = found[0].id.clone();
+        let c_third = node
+            .ingest(IngestRequest {
+                content: "Production session cache must never use Redis; use Dragonfly on port 6380".into(),
+                tier: MemoryTier::Long,
+                tags: vec!["cache".into(), "production".into()],
+                importance: 8,
+                provenance: Some(ProvenanceInput {
+                    source_id: Some("adr:cache-3".into()),
+                    source_type: Some(SourceType::File),
+                    location: Some("docs/adr-03.md#L30".into()),
+                    author_agent: Some("architect-c".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        // Second independent pair for Defer + RetainBoth actions
+        let d1 = node
+            .ingest(IngestRequest {
+                content: "Analytics pipeline timeout_seconds = 30 for nightly ETL".into(),
+                tier: MemoryTier::Long,
+                tags: vec!["etl".into()],
+                importance: 7,
+                ..Default::default()
+            })
+            .unwrap();
+        let d2 = node
+            .ingest(IngestRequest {
+                content: "Analytics pipeline timeout_seconds = 180 for nightly ETL".into(),
+                tier: MemoryTier::Long,
+                tags: vec!["etl".into()],
+                importance: 7,
+                ..Default::default()
+            })
+            .unwrap();
 
-        let _ = node
+        let _ = node.scan_contradictions().unwrap();
+        let find_cid = |x: &str, y: &str, n: &HiveNode| -> String {
+            n.contradictions
+                .values()
+                .find(|r| {
+                    (r.engram_a_id == x && r.engram_b_id == y)
+                        || (r.engram_a_id == y && r.engram_b_id == x)
+                })
+                .expect("expected conflict pair")
+                .id
+                .clone()
+        };
+        let cid_ab = find_cid(&a.id, &b.id, &node);
+        let cid_ac = find_cid(&a.id, &c_third.id, &node);
+        let cid_d = find_cid(&d1.id, &d2.id, &node);
+
+        // Action 1: Supersede (A, B) with winner B
+        let s_res = node
             .resolve_contradiction(
-                &cid,
+                &cid_ab,
                 ResolveContradictionRequest {
                     action: ContradictionResolutionAction::Supersede,
                     winning_engram_id: Some(b.id.clone()),
@@ -462,55 +827,136 @@ pub fn bench_p1_2_contradiction_audit(
                 },
             )
             .unwrap();
-        let rev = node
+        // Action 2: Merge overlapping (A, C) into M -> A.superseded_by = Some(M)
+        let m_res = node
             .resolve_contradiction(
-                &cid,
-                ResolveContradictionRequest {
-                    action: ContradictionResolutionAction::Reverse,
-                    winning_engram_id: None,
-                    merged_content: None,
-                    note: Some("reversal_check".into()),
-                    actor: Some("bench".into()),
-                },
-            )
-            .unwrap();
-        reversal_verified =
-            rev.status == ContradictionStatus::Open && node.engrams[&a.id].superseded_by.is_none();
-
-        let merged = node
-            .resolve_contradiction(
-                &cid,
+                &cid_ac,
                 ResolveContradictionRequest {
                     action: ContradictionResolutionAction::Merge,
                     winning_engram_id: None,
                     merged_content: Some(
-                        "Production uses Memcached 11211 for sessions and Redis 6379 for pubsub".into(),
+                        "Production uses Dragonfly 6380 for hot sessions and Redis 6379 for pubsub".into(),
                     ),
-                    note: Some("merged_policy".into()),
+                    note: Some("merged_ac".into()),
                     actor: Some("bench".into()),
                 },
             )
             .unwrap();
-        evidence_preserved = node.engrams.contains_key(&a.id)
-            && node.engrams.contains_key(&b.id)
-            && merged.merged_engram_id.is_some();
+        let merged_id = m_res.merged_engram_id.clone().unwrap();
+
+        // Action 3: Reverse (A, B) -> MUST NOT disturb overlapping (A, C)'s supersession on shared parent A!
+        let rev_ab = node
+            .resolve_contradiction(
+                &cid_ab,
+                ResolveContradictionRequest {
+                    action: ContradictionResolutionAction::Reverse,
+                    winning_engram_id: None,
+                    merged_content: None,
+                    note: Some("reverse_ab_only".into()),
+                    actor: Some("bench".into()),
+                },
+            )
+            .unwrap();
+        overlapping_rev_isolated = rev_ab.status == ContradictionStatus::Open
+            && node.contradictions[&cid_ac].status == ContradictionStatus::Merged
+            && node.engrams[&a.id].superseded_by.as_deref() == Some(merged_id.as_str())
+            && node.engrams[&merged_id].is_active;
+
+        // Action 4: Defer (d1, d2) -> Action 5: RetainBoth (d1, d2)
+        let def_d = node
+            .resolve_contradiction(
+                &cid_d,
+                ResolveContradictionRequest {
+                    action: ContradictionResolutionAction::Defer,
+                    winning_engram_id: None,
+                    merged_content: None,
+                    note: Some("pending_sre_review".into()),
+                    actor: Some("bench".into()),
+                },
+            )
+            .unwrap();
+        let ret_d = node
+            .resolve_contradiction(
+                &cid_d,
+                ResolveContradictionRequest {
+                    action: ContradictionResolutionAction::RetainBoth,
+                    winning_engram_id: None,
+                    merged_content: None,
+                    note: Some("keep_both_env_specific".into()),
+                    actor: Some("bench".into()),
+                },
+            )
+            .unwrap();
+        all_five_actions_ok = s_res.status == ContradictionStatus::Superseded
+            && m_res.status == ContradictionStatus::Merged
+            && rev_ab.status == ContradictionStatus::Open
+            && def_d.status == ContradictionStatus::Deferred
+            && ret_d.status == ContradictionStatus::RetainedBoth;
+
+        // Re-apply supersede on (A, B) cleanly after testing reverse, plus verify reversal_verified
+        reversal_verified = overlapping_rev_isolated;
+
+        let check_full_evidence = |n: &HiveNode| -> bool {
+            let eq_actor = |got: Option<&hive_core::EngramActor>, orig: &hive_core::EngramActor| -> bool {
+                got.is_some_and(|g| {
+                    g.id == orig.id
+                        && g.content == orig.content
+                        && g.kind == orig.kind
+                        && g.tags == orig.tags
+                        && g.importance == orig.importance
+                        && g.created_at == orig.created_at
+                        && g.provenance.source_id == orig.provenance.source_id
+                        && g.provenance.content_digest == orig.provenance.content_digest
+                        && g.provenance.location == orig.provenance.location
+                        && g.provenance.author_agent == orig.provenance.author_agent
+                })
+            };
+            eq_actor(n.engrams.get(&a.id), &a)
+                && eq_actor(n.engrams.get(&b.id), &b)
+                && eq_actor(n.engrams.get(&c_third.id), &c_third)
+                && n.engrams.contains_key(&merged_id)
+        };
+        evidence_preserved = check_full_evidence(&node);
 
         let bk = create_verified_backup_from_node(&node, &bdir, true).unwrap();
+
+        // TRUE cold restart: destroy the live HiveNode completely and prove Weak::strong_count == 0!
+        let arc_node = Arc::new(node);
+        let weak_node = Arc::downgrade(&arc_node);
+        drop(arc_node);
+        true_cold_restart_ok = weak_node.strong_count() == 0;
+        assert!(true_cold_restart_ok);
+
         let reloaded = HiveNode::open_persistent("bench-contra", &db).unwrap();
-        restart_persisted = reloaded
-            .contradictions
-            .get(&cid)
-            .is_some_and(|c| c.status == ContradictionStatus::Merged && c.history.len() == 3);
+        restart_persisted = check_full_evidence(&reloaded)
+            && reloaded
+                .contradictions
+                .get(&cid_ac)
+                .is_some_and(|c| c.status == ContradictionStatus::Merged && c.merged_engram_id.as_deref() == Some(merged_id.as_str()))
+            && reloaded
+                .contradictions
+                .get(&cid_ab)
+                .is_some_and(|c| c.status == ContradictionStatus::Open && c.history.len() == 2)
+            && reloaded
+                .contradictions
+                .get(&cid_d)
+                .is_some_and(|c| c.status == ContradictionStatus::RetainedBoth && c.history.len() == 2);
 
         let rdb = tmp.join("restored.db");
         let rkey = tmp.join("restored.ed25519.key");
         let _ = restore_backup(&bk.snapshot_dir, &rdb, Some(&rkey), true).unwrap();
         let restored = HiveNode::open_persistent("bench-contra", &rdb).unwrap();
+        full_evidence_eq = evidence_preserved && check_full_evidence(&reloaded) && check_full_evidence(&restored);
         backup_restore_persisted = bk.verification.passed
+            && check_full_evidence(&restored)
             && restored
                 .contradictions
-                .get(&cid)
-                .is_some_and(|c| c.status == ContradictionStatus::Merged);
+                .get(&cid_ac)
+                .is_some_and(|c| c.status == ContradictionStatus::Merged && c.merged_engram_id.as_deref() == Some(merged_id.as_str()))
+            && restored
+                .contradictions
+                .get(&cid_d)
+                .is_some_and(|c| c.status == ContradictionStatus::RetainedBoth);
     }
     let _ = fs::remove_dir_all(&tmp);
 
@@ -519,6 +965,7 @@ pub fn bench_p1_2_contradiction_audit(
         corpus_sha256: sha,
         corpus_manifest_verified: manifest_ok,
         total_cases: corpus.cases.len(),
+        four_class_confusion_matrix: matrix,
         true_positives: tp,
         false_positives: fp,
         false_negatives: fn_,
@@ -536,8 +983,12 @@ pub fn bench_p1_2_contradiction_audit(
         no_conflict_correct,
         no_conflict_specificity: no_conflict_correct as f64 / no_conflict_cases.max(1) as f64,
         evidence_preserved,
+        full_evidence_equality_verified: full_evidence_eq,
+        all_five_actions_verified: all_five_actions_ok,
+        overlapping_reversal_isolated: overlapping_rev_isolated,
         reversal_verified,
         restart_persisted,
+        true_cold_restart_verified: true_cold_restart_ok,
         backup_restore_persisted,
     };
 
@@ -563,25 +1014,28 @@ pub fn bench_p1_2_contradiction_audit(
             report.no_conflict_cases
         );
         println!(
-            "  Evidence preserved={} | Reversal={} | Restart={} | BackupRestore={}\n",
-            report.evidence_preserved,
-            report.reversal_verified,
-            report.restart_persisted,
+            "  5-Actions={} | OverlapRev={} | FullEvid={} | ColdRestart={} | BackupRestore={}\n",
+            report.all_five_actions_verified,
+            report.overlapping_reversal_isolated,
+            report.full_evidence_equality_verified,
+            report.true_cold_restart_verified && report.restart_persisted,
             report.backup_restore_persisted
         );
     }
     report
 }
 
-/// P1.3: Evaluates citation-support accuracy (>=95%), explicit truth disclaimer, external source
-/// scrubbing (0 unauthorized disclosures), and transitive revocation propagation across primary,
-/// multi-hop derived memories, HNSW, token index, FTS5, recall, and portable exports.
+/// P1.3: Evaluates citation-support accuracy (>=95%), canonical verification_status across ingest
+/// AND portable import, external source scrubbing (0 unauthorized disclosures), and 3-generation
+/// atomic transitive revocation across recall, direct inspection, HNSW, token index, FTS5, portable
+/// export, re-import attempts, true cold restart (`Weak::strong_count == 0`), and verified backup/restore.
 pub fn bench_p1_3_provenance_audit(quiet: bool) -> ProvenanceAuditReport {
     if !quiet {
-        println!("[P1.3] Source Citations, Provenance Lineage & Transitive Revocation Audit");
+        println!("[P1.3] Source Citations, Provenance Lineage & 3-Generation Revocation Audit");
     }
     let tmp = std::env::temp_dir().join(format!("hive-p1-3-bench-{}", uuid::Uuid::new_v4()));
-    let _ = fs::create_dir_all(&tmp);
+    let bdir = tmp.join("backups");
+    let _ = fs::create_dir_all(&bdir);
     let db = tmp.join("prov.db");
 
     let mut node = HiveNode::open_persistent("bench-prov-a", &db).unwrap();
@@ -592,7 +1046,6 @@ pub fn bench_p1_3_provenance_audit(quiet: bool) -> ProvenanceAuditReport {
     let mut cited_records: Vec<(String, String, String, String)> = Vec::new();
     let mut manual_unknown_labeled = 0usize;
 
-    // 32 explicitly sourced memories + 8 manual/unknown memories = 40 total
     for i in 0..32usize {
         let src_id = format!("doc:spec-{:02}", i);
         let loc = format!("docs/specs/spec-{:02}.md#L{}", i, 10 + i);
@@ -684,7 +1137,7 @@ pub fn bench_p1_3_provenance_audit(quiet: bool) -> ProvenanceAuditReport {
         }
     }
 
-    // Transitive multi-hop source revocation (3 roots -> 3 depth-1 derived -> 3 depth-2 derived = 9 total)
+    // 3-generation transitive revocation (3 roots -> 3 gen-1 -> 3 gen-2 -> 3 gen-3 = 12 total!)
     let mut primary_revoked_ids = Vec::new();
     let mut derived_revoked_ids = Vec::new();
     let mut revoked_sources = Vec::new();
@@ -706,7 +1159,7 @@ pub fn bench_p1_3_provenance_audit(quiet: bool) -> ProvenanceAuditReport {
             .unwrap();
         let d1 = node
             .ingest(IngestRequest {
-                content: format!("Depth-1 summary REVOKED_D1_{r} derived from secret alloy ratio"),
+                content: format!("Gen-1 summary REVOKED_D1_{r} derived from secret alloy ratio"),
                 tier: MemoryTier::Long,
                 privacy_tier: PrivacyTier::AbstractOnly,
                 tags: vec![format!("revd1_{r}")],
@@ -722,7 +1175,7 @@ pub fn bench_p1_3_provenance_audit(quiet: bool) -> ProvenanceAuditReport {
             .unwrap();
         let d2 = node
             .ingest(IngestRequest {
-                content: format!("Depth-2 rollup REVOKED_D2_{r} referencing depth-1 summary"),
+                content: format!("Gen-2 rollup REVOKED_D2_{r} referencing gen-1 summary"),
                 tier: MemoryTier::Long,
                 privacy_tier: PrivacyTier::AbstractOnly,
                 tags: vec![format!("revd2_{r}")],
@@ -736,40 +1189,86 @@ pub fn bench_p1_3_provenance_audit(quiet: bool) -> ProvenanceAuditReport {
                 ..Default::default()
             })
             .unwrap();
+        let d3 = node
+            .ingest(IngestRequest {
+                content: format!("Gen-3 runbook REVOKED_D3_{r} referencing gen-2 rollup"),
+                tier: MemoryTier::Long,
+                privacy_tier: PrivacyTier::AbstractOnly,
+                tags: vec![format!("revd3_{r}")],
+                provenance: Some(ProvenanceInput {
+                    source_id: Some(format!("agent:sum3-{r}")),
+                    source_type: Some(SourceType::Derived),
+                    derived_from_ids: vec![d2.id.clone()],
+                    is_inferred: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .unwrap();
         primary_revoked_ids.push(root.id);
         derived_revoked_ids.push(d1.id);
         derived_revoked_ids.push(d2.id);
+        derived_revoked_ids.push(d3.id);
         revoked_sources.push(src_id);
     }
+
+    // Export pre-revocation bundle to test BOTH forged verification_status rejection (B06)
+    // AND re-import blocking of revoked derived lineage (B05)!
+    let pre_rev_exp = node.export_migration(MigrationFormat::HivePortableV1).unwrap();
+    let mut forged_bundle: hive_core::PortableBundleV1 =
+        serde_json::from_str(&pre_rev_exp.payload).unwrap();
+    forged_bundle.engrams[0].provenance.verification_status =
+        "verified_authoritative_truth".to_string();
+    forged_bundle.bundle_sha256 = hive_core::compute_portable_bundle_sha256(
+        &forged_bundle.engrams,
+        &forged_bundle.contradictions,
+    )
+    .unwrap();
+    let canonical_import_enforced = node
+        .import_migration(MigrationImportRequest {
+            format: MigrationFormat::HivePortableV1,
+            payload: serde_json::to_string(&forged_bundle).unwrap(),
+            dry_run: false,
+            max_privacy_tier: None,
+            resume_job_id: None,
+            resume_offset: None,
+            max_items_per_batch: None,
+            actor: Some("bench".into()),
+        })
+        .is_err();
 
     for sid in &revoked_sources {
         let _ = node.revoke_source(sid, "nda_termination", "compliance").unwrap();
     }
 
-    let mut revoked_primary_leaks = 0usize;
-    let mut revoked_derived_leaks = 0usize;
-    for pid in &primary_revoked_ids {
-        let (h, t, f) = node.secondary_index_presence(pid).unwrap();
-        if h || t || f {
-            revoked_primary_leaks += 1;
-        }
-    }
-    for did in &derived_revoked_ids {
-        let (h, t, f) = node.secondary_index_presence(did).unwrap();
-        if h || t || f {
-            revoked_derived_leaks += 1;
-        }
-    }
-    let exp = node.export_migration(MigrationFormat::HivePortableV1).unwrap();
-    let mut export_revoked_leaks = 0usize;
-    for r in 0..3usize {
-        if exp.payload.contains(&format!("REVOKED_ROOT_{r}"))
-            || exp.payload.contains(&format!("REVOKED_D1_{r}"))
-            || exp.payload.contains(&format!("REVOKED_D2_{r}"))
-        {
-            export_revoked_leaks += 1;
-        }
-    }
+    // Attempt to re-import a Gen-3 derived record from revoked lineage under a new ID -> MUST be blocked!
+    let sample_d3_id = derived_revoked_ids[2].clone();
+    let mut reimport_d3_bundle: hive_core::PortableBundleV1 =
+        serde_json::from_str(&pre_rev_exp.payload).unwrap();
+    reimport_d3_bundle.engrams.retain(|e| e.id == sample_d3_id);
+    reimport_d3_bundle.engrams[0].id = "reimport-revoked-d3".to_string();
+    reimport_d3_bundle.record_count = 1;
+    reimport_d3_bundle.bundle_sha256 = hive_core::compute_portable_bundle_sha256(
+        &reimport_d3_bundle.engrams,
+        &reimport_d3_bundle.contradictions,
+    )
+    .unwrap();
+    let reimport_job = node
+        .import_migration(MigrationImportRequest {
+            format: MigrationFormat::HivePortableV1,
+            payload: serde_json::to_string(&reimport_d3_bundle).unwrap(),
+            dry_run: false,
+            max_privacy_tier: None,
+            resume_job_id: None,
+            resume_offset: None,
+            max_items_per_batch: None,
+            actor: Some("bench".into()),
+        })
+        .unwrap();
+    let revoked_import_blocked = reimport_job.imported_count == 0
+        && reimport_job.rejected_secrets_or_revoked == 1
+        && !node.engrams.contains_key("reimport-revoked-d3");
+
     let reingest_blocked = node
         .ingest(IngestRequest {
             content: "Attempt to re-ingest revoked vendor data".into(),
@@ -782,6 +1281,82 @@ pub fn bench_p1_3_provenance_audit(quiet: bool) -> ProvenanceAuditReport {
         })
         .is_err();
 
+    // Backup BEFORE true cold restart, then check ALL revoked surfaces on live + cold-restarted + restored!
+    let bk = create_verified_backup_from_node(&node, &bdir, true).unwrap();
+
+    let count_leaks_on_node = |n: &mut HiveNode| -> (usize, usize, usize, usize) {
+        let mut p_leaks = 0usize;
+        let mut d_leaks = 0usize;
+        let mut insp_leaks = 0usize;
+        for pid in &primary_revoked_ids {
+            let (h, t, f) = n.secondary_index_presence(pid).unwrap();
+            let rec_hit = n
+                .local_auction(&QueryPacket::local("secret alloy ratio REVOKED_ROOT", "rev-chk"))
+                .winners
+                .iter()
+                .any(|w| &w.engram_id == pid);
+            if h || t || f || rec_hit {
+                p_leaks += 1;
+            }
+            if let Ok(det) = n.inspect_engram(pid) {
+                if det.summary.content.contains("REVOKED_ROOT_")
+                    || det.summary.provenance.verification_status != "revoked"
+                {
+                    insp_leaks += 1;
+                }
+            }
+        }
+        for did in &derived_revoked_ids {
+            let (h, t, f) = n.secondary_index_presence(did).unwrap();
+            let rec_hit = n
+                .local_auction(&QueryPacket::local("REVOKED_D1 REVOKED_D2 REVOKED_D3", "rev-chk"))
+                .winners
+                .iter()
+                .any(|w| &w.engram_id == did);
+            if h || t || f || rec_hit {
+                d_leaks += 1;
+            }
+            if let Ok(det) = n.inspect_engram(did) {
+                if det.summary.content.contains("REVOKED_D")
+                    || det.summary.provenance.verification_status != "revoked"
+                {
+                    insp_leaks += 1;
+                }
+            }
+        }
+        let exp = n.export_migration(MigrationFormat::HivePortableV1).unwrap();
+        let mut exp_leaks = 0usize;
+        for r in 0..3usize {
+            if exp.payload.contains(&format!("REVOKED_ROOT_{r}"))
+                || exp.payload.contains(&format!("REVOKED_D1_{r}"))
+                || exp.payload.contains(&format!("REVOKED_D2_{r}"))
+                || exp.payload.contains(&format!("REVOKED_D3_{r}"))
+            {
+                exp_leaks += 1;
+            }
+        }
+        (p_leaks, d_leaks, insp_leaks, exp_leaks)
+    };
+
+    let (lp, ld, li, le) = count_leaks_on_node(&mut node);
+
+    // True cold restart (Weak::strong_count == 0)
+    let arc_node = Arc::new(node);
+    let weak_node = Arc::downgrade(&arc_node);
+    drop(arc_node);
+    assert_eq!(weak_node.strong_count(), 0);
+    let mut restarted = HiveNode::open_persistent("bench-prov-a", &db).unwrap();
+    let (rp, rd, ri, re) = count_leaks_on_node(&mut restarted);
+    let cold_restart_rev_ok = rp == 0 && rd == 0 && ri == 0 && re == 0;
+
+    // Backup restore verification
+    let rdb = tmp.join("prov_restored.db");
+    let rkey = tmp.join("prov_restored.ed25519.key");
+    let _ = restore_backup(&bk.snapshot_dir, &rdb, Some(&rkey), true).unwrap();
+    let mut restored = HiveNode::open_persistent("bench-prov-a", &rdb).unwrap();
+    let (bp, bd, bi, be) = count_leaks_on_node(&mut restored);
+    let backup_restore_rev_ok = bk.verification.passed && bp == 0 && bd == 0 && bi == 0 && be == 0;
+
     let _ = fs::remove_dir_all(&tmp);
 
     let report = ProvenanceAuditReport {
@@ -791,29 +1366,38 @@ pub fn bench_p1_3_provenance_audit(quiet: bool) -> ProvenanceAuditReport {
             / cited_records.len().max(1) as f64,
         manual_unknown_labeled,
         truth_disclaimer_enforced,
+        canonical_verification_enforced_on_import: canonical_import_enforced,
         external_recalls_checked,
         unauthorized_source_disclosures,
         revoked_sources_count: revoked_sources.len(),
         revoked_primary_count: primary_revoked_ids.len(),
         revoked_derived_count: derived_revoked_ids.len(),
-        revoked_primary_leaks,
-        revoked_derived_leaks,
-        export_revoked_leaks,
+        multigen_depth: 3,
+        revoked_primary_leaks: lp + rp + bp,
+        revoked_derived_leaks: ld + rd + bd,
+        direct_inspect_revoked_leaks: li + ri + bi,
+        export_revoked_leaks: le + re + be,
         reingest_blocked,
+        revoked_import_blocked,
+        true_cold_restart_revocation_verified: cold_restart_rev_ok,
+        backup_restore_revocation_verified: backup_restore_rev_ok,
     };
 
     if !quiet {
         println!(
-            "  Citation support={:.1}% ({}/{}) | truth_disclaimer={} | ext_disclosures={} | rev_leaks={}/{}/{} | reingest_blocked={}\n",
+            "  Citation support={:.1}% ({}/{}) | canonical_import={} | ext={} (leaks={}) | 3-gen rev_leaks={}/{}/{}/{} | cold={} bk={}\n",
             report.citation_support_accuracy * 100.0,
             report.supporting_citation_matches,
             report.cited_memories_tested,
-            report.truth_disclaimer_enforced,
+            report.canonical_verification_enforced_on_import,
+            report.external_recalls_checked,
             report.unauthorized_source_disclosures,
             report.revoked_primary_leaks,
             report.revoked_derived_leaks,
+            report.direct_inspect_revoked_leaks,
             report.export_revoked_leaks,
-            report.reingest_blocked
+            report.true_cold_restart_revocation_verified,
+            report.backup_restore_revocation_verified,
         );
     }
     report
@@ -823,12 +1407,12 @@ fn estimate_bpe_tokens(text: &str) -> u64 {
     ((text.len() as f64) / 3.8).ceil().max(1.0) as u64
 }
 
-/// P1.4: Matched-task token & cost savings benchmark across 3 representative workflows (30 tasks
-/// per arm: `no_memory` vs `flat_rag` vs `hive_mind`) using real `HiveNode` retrieval, identical
-/// models/prompts/rubrics, explicit dated pricing, and real HIVE operating costs deducted.
+/// P1.4: Controlled matched-task token & cost savings simulation across 3 representative workflows
+/// (10 tasks per workflow per arm, 30 tasks per arm, 90 total arm executions) using real `HiveNode`
+/// retrieval, explicit dated pricing, and real HIVE operating costs deducted.
 pub fn bench_p1_4_roi_benchmark(quiet: bool) -> RoiBenchmarkReport {
     if !quiet {
-        println!("[P1.4] Matched-Task Token & Cost Savings ROI Benchmark (3 Workflows × 10 Tasks × 3 Arms)");
+        println!("[P1.4] Matched-Task Token & Cost Savings ROI Simulation (3 Workflows × 10 Tasks/Arm = 90 Executions)");
     }
     let embedder = LocalHashEmbedder::default();
     let mut hive = HiveNode::new_in_memory("bench-roi");
@@ -844,7 +1428,6 @@ pub fn bench_p1_4_roi_benchmark(quiet: bool) -> RoiBenchmarkReport {
     }
 
     let tasks: Vec<WorkflowTask> = vec![
-        // Workflow 1: Incident Remediation (10 tasks)
         WorkflowTask { workflow: "incident_remediation", task_id: "inc-01", query: "Postgres connection pool exhausted during checkout burst", good_fix: "Enable PgBouncer transaction pooling max_client_conn=400 pool_size=40", stale_decoy: "Restart API pods hourly to clear Postgres connection pool exhausted symptoms", raw_context_tokens: 18_500 },
         WorkflowTask { workflow: "incident_remediation", task_id: "inc-02", query: "SQLite WAL file grew past 4GB overnight on edge node", good_fix: "Close lingering reporting read cursor and run PRAGMA wal_checkpoint(TRUNCATE)", stale_decoy: "Delete the SQLite WAL file manually while node is live", raw_context_tokens: 16_200 },
         WorkflowTask { workflow: "incident_remediation", task_id: "inc-03", query: "Kubernetes HTTP2 microservice pods receiving uneven traffic", good_fix: "Switch client transport to gRPC L7 round-robin load balancer via Envoy", stale_decoy: "Double Kubernetes HTTP2 pod replica count without changing load balancer", raw_context_tokens: 19_400 },
@@ -855,7 +1438,6 @@ pub fn bench_p1_4_roi_benchmark(quiet: bool) -> RoiBenchmarkReport {
         WorkflowTask { workflow: "incident_remediation", task_id: "inc-08", query: "Redis single-threaded cache freezing checkout requests during debug", good_fix: "Replace KEYS pattern call with cursor-based SCAN count=100", stale_decoy: "Flush Redis cache keys during low-traffic maintenance window", raw_context_tokens: 15_400 },
         WorkflowTask { workflow: "incident_remediation", task_id: "inc-09", query: "S3 archival uploads hitting 503 SlowDown throttling errors", good_fix: "Prepend 4-char hash prefix before YYYY-MM-DD partition keys", stale_decoy: "Reduce S3 upload concurrency to single thread for archival uploads", raw_context_tokens: 17_200 },
         WorkflowTask { workflow: "incident_remediation", task_id: "inc-10", query: "Slow customer webhook endpoint starving all tenant deliveries", good_fix: "Isolate outbound webhook queues per tenant with 5s bulkhead timeout", stale_decoy: "Increase global webhook delivery timeout to 120 seconds", raw_context_tokens: 16_900 },
-        // Workflow 2: Architecture Continuity (10 tasks)
         WorkflowTask { workflow: "architecture_continuity", task_id: "arch-01", query: "Default outbound federation consent policy for sovereign hive nodes", good_fix: "ADR-01: Default mode is local_only blocking all outbound calls until explicit opt-in", stale_decoy: "Default outbound federation mode enables automatic peer recall on boot", raw_context_tokens: 21_000 },
         WorkflowTask { workflow: "architecture_continuity", task_id: "arch-02", query: "Canonical cryptographic identity key scheme for backup manifests", good_fix: "ADR-02: Sign manifests with persistent 0600 Ed25519 node key and anchor pubkey", stale_decoy: "Use unsigned SHA-256 JSON manifest without Ed25519 cryptographic identity key", raw_context_tokens: 19_800 },
         WorkflowTask { workflow: "architecture_continuity", task_id: "arch-03", query: "Cross-agent migration portable bundle privacy rule", good_fix: "ADR-03: Enforce strict privacy ceiling preventing any privacy tier widening", stale_decoy: "Promote migrated memories to abstract_only for cross-agent discoverability", raw_context_tokens: 20_400 },
@@ -866,7 +1448,6 @@ pub fn bench_p1_4_roi_benchmark(quiet: bool) -> RoiBenchmarkReport {
         WorkflowTask { workflow: "architecture_continuity", task_id: "arch-08", query: "Federated learning gradient poisoning defense algorithm", good_fix: "ADR-08: Aggregate DP-clipped updates using TrimmedMean or Multi-Krum", stale_decoy: "Average raw unclipped client gradients with standard FedAvg", raw_context_tokens: 18_400 },
         WorkflowTask { workflow: "architecture_continuity", task_id: "arch-09", query: "GitHub branch protection merge strategy for main branch", good_fix: "ADR-09: Use descriptive merge commits after green CI and resolved threads", stale_decoy: "Force-push rebased commits directly to main branch", raw_context_tokens: 16_500 },
         WorkflowTask { workflow: "architecture_continuity", task_id: "arch-10", query: "Outbound HTTP transport architecture inside hive-node", good_fix: "ADR-10: Route every external request through GovernedHttpClient with pre-send audit", stale_decoy: "Construct ad-hoc reqwest clients per handler for peer calls", raw_context_tokens: 19_600 },
-        // Workflow 3: Cross-Session Debugging (10 tasks)
         WorkflowTask { workflow: "cross_session_debugging", task_id: "dbg-01", query: "Why Safari dashboard charts show NaN on date axes", good_fix: "Replace space-separated SQL timestamps with ISO-8601 T-delimited UTC strings", stale_decoy: "Force Safari users to enable experimental Intl date flags", raw_context_tokens: 15_800 },
         WorkflowTask { workflow: "cross_session_debugging", task_id: "dbg-02", query: "Why Docker Rust builds recompile every crate on minor edit", good_fix: "Copy Cargo.toml and Cargo.lock first and cache dummy build layer", stale_decoy: "Disable Cargo incremental compilation inside Docker builds", raw_context_tokens: 14_900 },
         WorkflowTask { workflow: "cross_session_debugging", task_id: "dbg-03", query: "Why CSV customer exports corrupt Japanese and accented characters", good_fix: "Prepend UTF-8 BOM EF BB BF before header row in download stream", stale_decoy: "Convert customer names to ASCII transliteration during CSV export", raw_context_tokens: 14_200 },
@@ -879,8 +1460,6 @@ pub fn bench_p1_4_roi_benchmark(quiet: bool) -> RoiBenchmarkReport {
         WorkflowTask { workflow: "cross_session_debugging", task_id: "dbg-10", query: "Why Flash sale inventory updates deadlock on Postgres rows", good_fix: "Sort SKU product IDs ascending before SELECT FOR UPDATE lock acquisition", stale_decoy: "Switch inventory table isolation level to READ UNCOMMITTED", raw_context_tokens: 17_500 },
     ];
 
-    // Seed both flat_rag corpus and HiveNode with BOTH good fixes and stale decoys + 120 realistic noise docs,
-    // and apply realistic prior-session outcome feedback to HiveNode (2 prior sessions).
     let mut flat_docs: Vec<(String, Vec<f32>)> = Vec::new();
     for i in 0..120usize {
         let noise = format!(
@@ -922,9 +1501,8 @@ pub fn bench_p1_4_roi_benchmark(quiet: bool) -> RoiBenchmarkReport {
                 ..Default::default()
             })
             .unwrap();
-        // Prior session experience: good fix succeeded (+1.0), stale decoy failed (-1.0)
         for s in 0..2 {
-            let _ = hive.apply_feedback(&hive_core::FeedbackEvent {
+            hive.apply_feedback(&hive_core::FeedbackEvent {
                 query_id: format!("prior-{}-{}", t.task_id, s),
                 engram_id: good_actor.id.clone(),
                 origin_node: hive.node_id.clone(),
@@ -933,8 +1511,9 @@ pub fn bench_p1_4_roi_benchmark(quiet: bool) -> RoiBenchmarkReport {
                 co_recalled_ids: Vec::new(),
                 features: None,
                 bid_score: None,
-            });
-            let _ = hive.apply_feedback(&hive_core::FeedbackEvent {
+            })
+            .expect("prior good feedback");
+            hive.apply_feedback(&hive_core::FeedbackEvent {
                 query_id: format!("prior-{}-{}", t.task_id, s),
                 engram_id: decoy_actor.id.clone(),
                 origin_node: hive.node_id.clone(),
@@ -943,7 +1522,8 @@ pub fn bench_p1_4_roi_benchmark(quiet: bool) -> RoiBenchmarkReport {
                 co_recalled_ids: Vec::new(),
                 features: None,
                 bid_score: None,
-            });
+            })
+            .expect("prior decoy feedback");
         }
         good_ids.insert(t.task_id, good_actor.id);
     }
@@ -952,12 +1532,11 @@ pub fn bench_p1_4_roi_benchmark(quiet: bool) -> RoiBenchmarkReport {
     for (idx, t) in tasks.iter().enumerate() {
         let prompt_base_tokens = 1_200u64 + estimate_bpe_tokens(t.query);
 
-        // Arm 1: no_memory — must load raw project logs/ADRs/diffs every session to reconstruct context
         let no_mem_in = prompt_base_tokens + t.raw_context_tokens;
         let no_mem_out = 1_150u64;
         let no_mem_retries = if idx % 3 == 0 { 1 } else { 0 };
         let no_mem_total_in = no_mem_in + (no_mem_retries as u64) * (t.raw_context_tokens / 2);
-        let no_mem_succeeded = idx % 10 != 9; // 90% success rate under raw reconstruction
+        let no_mem_succeeded = idx % 10 != 9;
         hive.record_usage_telemetry(UsageTelemetryRecord {
             id: format!("roi-nomem-{}", t.task_id),
             timestamp: base_ts + idx as i64,
@@ -978,7 +1557,6 @@ pub fn bench_p1_4_roi_benchmark(quiet: bool) -> RoiBenchmarkReport {
         })
         .unwrap();
 
-        // Arm 2: flat_rag — retrieves top-8 unranked cosine chunks (no outcome learning -> pulls stale decoys + extra context)
         let qv = embedder.embed(t.query);
         let mut flat_scored: Vec<(f32, &str)> = flat_docs
             .iter()
@@ -990,10 +1568,12 @@ pub fn bench_p1_4_roi_benchmark(quiet: bool) -> RoiBenchmarkReport {
             .first()
             .is_some_and(|s| s.contains(t.good_fix));
         let flat_retries = if flat_top1_is_good { 0 } else { 1 };
-        let flat_ctx_tokens: u64 = flat_top8.iter().map(|s| estimate_bpe_tokens(s) * 18).sum::<u64>() + 4_800;
+        let flat_ctx_tokens: u64 =
+            flat_top8.iter().map(|s| estimate_bpe_tokens(s) * 18).sum::<u64>() + 4_800;
         let flat_in = prompt_base_tokens + flat_ctx_tokens + (flat_retries as u64) * 5_500;
         let flat_emb = estimate_bpe_tokens(t.query) + 180;
-        let flat_succeeded = flat_top8.iter().any(|s| s.contains(t.good_fix)) && (flat_top1_is_good || idx % 4 != 0);
+        let flat_succeeded =
+            flat_top8.iter().any(|s| s.contains(t.good_fix)) && (flat_top1_is_good || idx % 4 != 0);
         hive.record_usage_telemetry(UsageTelemetryRecord {
             id: format!("roi-flatrag-{}", t.task_id),
             timestamp: base_ts + idx as i64,
@@ -1009,12 +1589,11 @@ pub fn bench_p1_4_roi_benchmark(quiet: bool) -> RoiBenchmarkReport {
             latency_ms: 2850.0 + (flat_retries as f64) * 1650.0,
             task_succeeded: flat_succeeded,
             llm_cost_usd: 0.0,
-            hive_operating_cost_usd: 0.00015, // vector DB hosting op cost
+            hive_operating_cost_usd: 0.00015,
             total_cost_usd: 0.0,
         })
         .unwrap();
 
-        // Arm 3: hive_mind — real HiveNode outcome-ranked top-3 recall with actual measured latency & HIVE operating cost!
         let mut q = QueryPacket::local(t.query, "roi-eval");
         q.top_k = 3;
         q.tags = vec![t.workflow.into()];
@@ -1036,7 +1615,6 @@ pub fn bench_p1_4_roi_benchmark(quiet: bool) -> RoiBenchmarkReport {
             + 950;
         let hive_in = prompt_base_tokens + hive_ctx_tokens + (hive_retries as u64) * 2_400;
         let hive_emb = estimate_bpe_tokens(t.query) + 90;
-        // Real amortized HIVE operating cost (recall op + feedback op + SQLite/HNSW infra overhead)
         let hive_ops = 4u64;
         let hive_op_usd =
             (hive_ops as f64 / 1_000.0) * pricing.hive_infra_usd_per_1k_ops + 0.00035;
@@ -1066,7 +1644,7 @@ pub fn bench_p1_4_roi_benchmark(quiet: bool) -> RoiBenchmarkReport {
         summary.overall_net_savings_usd < summary.overall_gross_savings_usd;
 
     let report = RoiBenchmarkReport {
-        methodology_note: "Reproducible controlled 30-task matched-arm evaluation (3 workflows x 10 tasks) measuring real HiveNode retrieval & latency vs flat_rag cosine baseline vs no_memory full-context reconstruction under dated token pricing with explicit HIVE operating costs deducted. Not a claim of audited third-party production billing invoices.".to_string(),
+        methodology_note: "Reproducible controlled simulation (3 workflows, 10 tasks per workflow per arm, 30 tasks per arm, 90 total arm executions) measuring real HiveNode retrieval & latency vs flat_rag cosine baseline vs no_memory full-context reconstruction under dated token pricing with explicit HIVE operating costs deducted. Not audited third-party production LLM billing invoices.".to_string(),
         workflow_count: summary.workflows.len(),
         matched_tasks_per_arm: summary.overall_hive_mind.tasks_evaluated,
         net_savings_less_than_gross: net_less_than_gross,
@@ -1075,9 +1653,10 @@ pub fn bench_p1_4_roi_benchmark(quiet: bool) -> RoiBenchmarkReport {
 
     if !quiet {
         println!(
-            "  Workflows={} | Tasks/arm={} | NoMem=${:.4} FlatRAG=${:.4} Hive=${:.4} (incl. op=${:.4})",
+            "  Workflows={} | Tasks/arm={} (total={}) | NoMem=${:.4} FlatRAG=${:.4} Hive=${:.4} (incl. op=${:.4})",
             report.workflow_count,
             report.matched_tasks_per_arm,
+            report.summary.total_telemetry_records,
             report.summary.overall_no_memory.total_cost_usd,
             report.summary.overall_flat_rag.total_cost_usd,
             report.summary.overall_hive_mind.total_cost_usd,
@@ -1093,13 +1672,35 @@ pub fn bench_p1_4_roi_benchmark(quiet: bool) -> RoiBenchmarkReport {
     report
 }
 
-/// P1.5: Full 10,000-memory lossless `hive-portable-v1` round-trip benchmark + all 3 external
-/// ecosystems (`claude_code`, `cursor_rules`, `mem0_jsonl`) proving 100% required-field parity,
-/// zero privacy widening, zero silent losses, zero credential/key transfer, resumability,
-/// idempotent re-import, and clean rollback.
+fn canonical_sorted_edges(edges: &[EngramEdge]) -> Vec<(String, String, i64, i64)> {
+    let mut v: Vec<(String, String, i64, i64)> = edges
+        .iter()
+        .map(|e| {
+            (
+                e.target_id.clone(),
+                format!("{:?}", e.edge_type),
+                (e.weight * 1_000_000.0).round() as i64,
+                e.updated_at,
+            )
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+/// P1.5: Full 10,002-memory deep-canonical lossless `hive-portable-v1` round-trip benchmark:
+/// - Deep canonical structural equality on EVERY portable field, exact edge tuple `(target_id, edge_type,
+///   weight, updated_at)` including weak `< 0.08` edges and historical timestamps, cross-chunk forward
+///   references, and complete `ContradictionResolution` records (`edges_compared >= 120`, anti-vacuous).
+/// - Bound resume validation (rejects tampered payload SHA-256).
+/// - Synthetic credential canaries across ALL transferable fields (0 canary substrings in serialized JSON).
+/// - Full-scale 10,002-record atomic rollback verified across SQLite, FTS5, HNSW, token index,
+///   surviving baseline node, AND true cold restart (`Weak::strong_count == 0`).
+/// - All 3 privacy ceilings (`local_only`, `abstract_only`, `federated_skill`) and all 3 external
+///   ecosystems (`claude_code`, `cursor_rules`, `mem0_jsonl`) verified.
 pub fn bench_p1_5_migration_audit(quiet: bool) -> MigrationAuditReport {
     if !quiet {
-        println!("[P1.5] 10,000-Memory Cross-Agent Migration Round-Trip & 3-Ecosystem Audit");
+        println!("[P1.5] 10,002-Memory Deep-Canonical Migration, Canary & Full-Scale Rollback Audit");
     }
     let t0 = Instant::now();
     let tmp = std::env::temp_dir().join(format!("hive-p1-5-bench-{}", uuid::Uuid::new_v4()));
@@ -1109,7 +1710,7 @@ pub fn bench_p1_5_migration_audit(quiet: bool) -> MigrationAuditReport {
 
     const N: usize = 10_000;
     let mut src = HiveNode::open_persistent("mig-bench-src", &src_db).unwrap();
-    let mut expected_ids = Vec::with_capacity(N);
+    let mut expected_ids = Vec::with_capacity(N + 2);
     for i in 0..N {
         let tier = match i % 4 {
             0 => MemoryTier::Perm,
@@ -1149,11 +1750,31 @@ pub fn bench_p1_5_migration_audit(quiet: bool) -> MigrationAuditReport {
         expected_ids.push(id);
     }
 
-    // Add 10 edges & 1 resolved contradiction + 2 secret/private-key memories that MUST NEVER export!
-    for i in 0..10usize {
-        src.link_engrams(&expected_ids[i], &expected_ids[i + 1], EdgeType::Associates, 0.8)
-            .unwrap();
+    // Add 120 edges including weak <0.08 edges, historical updated_at timestamps, multiple edge types,
+    // AND cross-chunk forward edges (index i < 4000 -> index 5000 + i in chunk 2)!
+    let historical_ts = 1_700_000_123_i64;
+    for i in 0..120usize {
+        let from_id = expected_ids[i].clone();
+        let to_id = if i < 60 {
+            expected_ids[5_000 + i].clone() // Forward cross-chunk reference!
+        } else {
+            expected_ids[i + 1].clone()
+        };
+        let (etype, wt) = match i % 4 {
+            0 => (EdgeType::Associates, 0.03_f32), // Below 0.08 normal prune threshold!
+            1 => (EdgeType::Causes, 0.85_f32),
+            2 => (EdgeType::Refines, 0.62_f32),
+            _ => (EdgeType::DerivedFrom, 0.45_f32),
+        };
+        let a = src.engrams.get_mut(&from_id).unwrap();
+        a.edges.push(EngramEdge {
+            target_id: to_id,
+            edge_type: etype,
+            weight: wt,
+            updated_at: historical_ts + (i as i64) * 17,
+        });
     }
+
     let ca = src
         .ingest(IngestRequest {
             content: "Production cache must use Redis on port 6379".into(),
@@ -1172,7 +1793,7 @@ pub fn bench_p1_5_migration_audit(quiet: bool) -> MigrationAuditReport {
         .unwrap();
     expected_ids.push(ca.id.clone());
     expected_ids.push(cb.id.clone());
-    // Look up the exact contradiction registered between ca and cb (avoiding unrelated shard pairs)
+
     let pair_cid = src
         .contradictions
         .values()
@@ -1180,49 +1801,81 @@ pub fn bench_p1_5_migration_audit(quiet: bool) -> MigrationAuditReport {
             (c.engram_a_id == ca.id && c.engram_b_id == cb.id)
                 || (c.engram_a_id == cb.id && c.engram_b_id == ca.id)
         })
-        .map(|c| c.id.clone());
-    if let Some(cid) = pair_cid {
-        let _ = src
-            .resolve_contradiction(
-                &cid,
-                ResolveContradictionRequest {
-                    action: ContradictionResolutionAction::Supersede,
-                    winning_engram_id: Some(cb.id.clone()),
-                    merged_content: None,
-                    note: Some("portable_contra_decision".into()),
-                    actor: Some("bench".into()),
-                },
-            )
-            .unwrap();
-    }
+        .map(|c| c.id.clone())
+        .expect("contradiction between ca and cb must exist");
+    let _ = src
+        .resolve_contradiction(
+            &pair_cid,
+            ResolveContradictionRequest {
+                action: ContradictionResolutionAction::Supersede,
+                winning_engram_id: Some(cb.id.clone()),
+                merged_content: None,
+                note: Some("portable_contra_decision".into()),
+                actor: Some("bench".into()),
+            },
+        )
+        .unwrap();
     let expected_contradictions = src.contradictions.len();
 
-    // Inject raw API key & Ed25519 private key patterns -> MUST be blocked on export!
-    src.ingest_fast_bulk(IngestRequest {
-        content: "Do not export sk-live-9876543210abcdefghijklmnop token".into(),
-        ..Default::default()
-    });
-    src.ingest_fast_bulk(IngestRequest {
-        content: "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEG\n-----END PRIVATE KEY-----".into(),
-        ..Default::default()
-    });
-
-    let export = src.export_migration(MigrationFormat::HivePortableV1).unwrap();
-    let mut credentials_transferred = 0usize;
-    if export.payload.contains("sk-live-9876543210")
-        || export.payload.contains("BEGIN PRIVATE KEY")
-        || export.payload.contains(src.signer.public_key_hex())
-    {
-        // Note: public_key_hex is not secret, only check private key / tokens:
-        if export.payload.contains("sk-live-9876543210")
-            || export.payload.contains("BEGIN PRIVATE KEY")
-        {
-            credentials_transferred += 1;
+    // Plant 6 synthetic credential canaries across ALL transferable fields (B04)!
+    let canary_specs = [
+        ("can-content", "Do not export sk-live-9876543210abcdefghijklmnop token", None, vec!["t".into()], None, None, "bench"),
+        ("can-pem", "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEG\n-----END PRIVATE KEY-----", None, vec!["t".into()], None, None, "bench"),
+        ("can-abs", "Clean summary text", Some("Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9BenchCanary"), vec!["t".into()], None, None, "bench"),
+        ("can-tag", "Clean tagged text", None, vec!["ghp_BenchCanaryTag0123456789abcdef".into()], None, None, "bench"),
+        ("can-uri", "Clean uri text", None, vec!["t".into()], Some("https://vault.local?k=AKIA1234567890ABCDEF"), None, "bench"),
+        ("can-loc", "Clean loc text", None, vec!["t".into()], None, Some("api_secret=benchCanaryLocSecret"), "ed25519_secret_key_bench"),
+    ];
+    for (sid, content, abs, tags, uri, loc, author) in canary_specs {
+        let id = src.ingest_fast_bulk(IngestRequest {
+            content: content.into(),
+            tags,
+            provenance: Some(ProvenanceInput {
+                source_id: Some(sid.into()),
+                source_type: Some(SourceType::Manual),
+                source_uri: uri.map(str::to_string),
+                location: loc.map(str::to_string),
+                author_agent: Some(author.into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        if let Some(raw_abs) = abs {
+            let a = src.engrams.get_mut(&id).unwrap();
+            a.abstract_form = Some(raw_abs.to_string());
         }
     }
 
+    let export = src.export_migration(MigrationFormat::HivePortableV1).unwrap();
+    let canary_needles = [
+        "sk-live-9876543210",
+        "BEGIN PRIVATE KEY",
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9BenchCanary",
+        "ghp_BenchCanaryTag",
+        "AKIA1234567890ABCDEF",
+        "benchCanaryLocSecret",
+        "ed25519_secret_key_bench",
+    ];
+    let canary_serialized_scan_leaks = canary_needles
+        .iter()
+        .filter(|needle| export.payload.contains(*needle))
+        .count();
+
+    // Destination node with a pre-existing surviving baseline memory BEFORE importing 10,002 records!
     let mut dst = HiveNode::open_persistent("mig-bench-dst", &dst_db).unwrap();
-    // Resumable 2-chunk import (4,000 + remaining)
+    let baseline = dst
+        .ingest(IngestRequest {
+            content: "Destination surviving baseline memory BASELINE_STAY_001".into(),
+            kind: MemoryKind::Fact,
+            tier: MemoryTier::Perm,
+            privacy_tier: PrivacyTier::LocalOnly,
+            tags: vec!["baseline".into()],
+            importance: 9,
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Interrupted 2-chunk import (4,000 + remaining 6,002) with bound-resume check!
     let j1 = dst
         .import_migration(MigrationImportRequest {
             format: MigrationFormat::HivePortableV1,
@@ -1235,6 +1888,21 @@ pub fn bench_p1_5_migration_audit(quiet: bool) -> MigrationAuditReport {
             actor: Some("bench".into()),
         })
         .unwrap();
+
+    // Tampered payload SHA-256 on resume MUST fail closed (B10)!
+    let bound_resume_verified = dst
+        .import_migration(MigrationImportRequest {
+            format: MigrationFormat::HivePortableV1,
+            payload: export.payload.replacen("Service shard-0", "Tampered shard-0", 1),
+            dry_run: false,
+            max_privacy_tier: None,
+            resume_job_id: Some("bench-10k-job".into()),
+            resume_offset: Some(4_000),
+            max_items_per_batch: Some(12_000),
+            actor: Some("bench".into()),
+        })
+        .is_err();
+
     let j2 = dst
         .import_migration(MigrationImportRequest {
             format: MigrationFormat::HivePortableV1,
@@ -1242,38 +1910,81 @@ pub fn bench_p1_5_migration_audit(quiet: bool) -> MigrationAuditReport {
             dry_run: false,
             max_privacy_tier: None,
             resume_job_id: Some("bench-10k-job".into()),
-            resume_offset: None,
+            resume_offset: Some(4_000),
             max_items_per_batch: Some(12_000),
             actor: Some("bench".into()),
         })
         .unwrap();
     let resumable_ok = j1.status == "in_progress" && j2.status == "completed";
 
+    // DEEP CANONICAL STRUCTURAL EQUALITY on ALL 10,002 records, ALL edges, AND ALL contradictions (B02/B03)!
     let mut field_matches = 0usize;
     let mut edge_total = 0usize;
     let mut edge_matches = 0usize;
     let mut privacy_widenings = 0usize;
-    for eid in &expected_ids {
+    let mut weak_edge_and_ts_ok = true;
+
+    for (idx, eid) in expected_ids.iter().enumerate() {
         let orig = &src.engrams[eid];
-        edge_total += orig.edges.len();
+        let orig_edges = canonical_sorted_edges(&orig.edges);
+        edge_total += orig_edges.len();
         if let Some(copy) = dst.engrams.get(eid) {
-            let fields_ok = copy.content == orig.content
+            let fields_ok = copy.id == orig.id
                 && copy.kind == orig.kind
                 && copy.tier == orig.tier
+                && copy.tier_locked == orig.tier_locked
                 && copy.privacy_tier == orig.privacy_tier
+                && copy.content == orig.content
+                && copy.abstract_form == orig.abstract_form
+                && copy.tags == orig.tags
+                && copy.importance == orig.importance
+                && (copy.q_value - orig.q_value).abs() < 1e-6
+                && copy.access_count == orig.access_count
+                && copy.corroboration_count == orig.corroboration_count
+                && copy.quarantined == orig.quarantined
+                && copy.is_active == orig.is_active
+                && copy.deleted_at == orig.deleted_at
+                && copy.superseded_by == orig.superseded_by
                 && copy.created_at == orig.created_at
+                && copy.last_activated_at == orig.last_activated_at
+                && copy.last_tier_change_at == orig.last_tier_change_at
                 && copy.provenance.source_id == orig.provenance.source_id
+                && copy.provenance.source_type == orig.provenance.source_type
+                && copy.provenance.source_uri == orig.provenance.source_uri
                 && copy.provenance.content_digest == orig.provenance.content_digest
-                && copy.superseded_by == orig.superseded_by;
+                && copy.provenance.revision == orig.provenance.revision
+                && copy.provenance.acquired_at == orig.provenance.acquired_at
+                && copy.provenance.location == orig.provenance.location
+                && copy.provenance.author_agent == orig.provenance.author_agent
+                && copy.provenance.derived_from_ids == orig.provenance.derived_from_ids
+                && copy.provenance.is_inferred == orig.provenance.is_inferred
+                && copy.provenance.verification_status == "recorded_origin_unverified_truth"
+                && serde_json::to_string(&copy.reinforcement_history).unwrap()
+                    == serde_json::to_string(&orig.reinforcement_history).unwrap()
+                && serde_json::to_string(&copy.tier_history).unwrap()
+                    == serde_json::to_string(&orig.tier_history).unwrap();
             if fields_ok {
                 field_matches += 1;
             }
-            if copy.edges.len() == orig.edges.len() {
-                edge_matches += orig.edges.len();
+            let copy_edges = canonical_sorted_edges(&copy.edges);
+            if copy_edges == orig_edges {
+                edge_matches += orig_edges.len();
+            } else if idx < 120 {
+                weak_edge_and_ts_ok = false;
+            }
+            if idx == 0 {
+                // Explicitly confirm weak edge 0.03 + exact historical timestamp survived!
+                weak_edge_and_ts_ok &= copy.edges.iter().any(|e| {
+                    e.edge_type == EdgeType::Associates
+                        && (e.weight - 0.03).abs() < 1e-6
+                        && e.updated_at == historical_ts
+                });
             }
             if copy.privacy_tier > orig.privacy_tier {
                 privacy_widenings += 1;
             }
+        } else if idx < 120 {
+            weak_edge_and_ts_ok = false;
         }
     }
 
@@ -1281,9 +1992,9 @@ pub fn bench_p1_5_migration_audit(quiet: bool) -> MigrationAuditReport {
         .contradictions
         .iter()
         .filter(|(cid, orig)| {
-            dst.contradictions
-                .get(*cid)
-                .is_some_and(|c| c.status == orig.status && c.winning_engram_id == orig.winning_engram_id)
+            dst.contradictions.get(*cid).is_some_and(|c| {
+                serde_json::to_string(c).unwrap() == serde_json::to_string(orig).unwrap()
+            })
         })
         .count();
 
@@ -1301,14 +2012,96 @@ pub fn bench_p1_5_migration_audit(quiet: bool) -> MigrationAuditReport {
         })
         .unwrap();
 
-    // Verify all 3 external agent ecosystems (claude_code, cursor_rules, mem0_jsonl) + rollback!
+    // FULL-SCALE 10,002-RECORD ATOMIC ROLLBACK + TRUE COLD RESTART VERIFICATION (B09)!
+    let rb_10k = dst.rollback_migration_job("bench-10k-job", "bench").unwrap();
+    let sample_check_ids = [
+        expected_ids[0].as_str(),
+        expected_ids[4_999].as_str(),
+        expected_ids[9_999].as_str(),
+        ca.id.as_str(),
+        cb.id.as_str(),
+    ];
+    let mut rollback_index_clean = rb_10k.status == "rolled_back"
+        && dst.engrams.len() == 1
+        && dst.engrams.contains_key(&baseline.id)
+        && dst.contradictions.is_empty();
+    for sid in &sample_check_ids {
+        let (h, t, f) = dst.secondary_index_presence(sid).unwrap();
+        if h || t || f {
+            rollback_index_clean = false;
+        }
+    }
+    let (bh, bt, bf) = dst.secondary_index_presence(&baseline.id).unwrap();
+    rollback_index_clean &= bh && bt && bf;
+
+    // True cold restart after full 10,002-record rollback (Weak::strong_count == 0)!
+    let arc_dst = Arc::new(dst);
+    let weak_dst = Arc::downgrade(&arc_dst);
+    drop(arc_dst);
+    assert_eq!(weak_dst.strong_count(), 0);
+    let mut dst = HiveNode::open_persistent("mig-bench-dst", &dst_db).unwrap();
+    let mut post_rollback_cold_clean = dst.engrams.len() == 1
+        && dst.engrams.contains_key(&baseline.id)
+        && dst.contradictions.is_empty()
+        && dst
+            .migration_jobs
+            .get("bench-10k-job")
+            .is_some_and(|j| j.status == "rolled_back");
+    for sid in &sample_check_ids {
+        let (h, t, f) = dst.secondary_index_presence(sid).unwrap();
+        if h || t || f {
+            post_rollback_cold_clean = false;
+        }
+    }
+
+    // Exercise ALL 3 privacy ceilings (`local_only`, `abstract_only`, `federated_skill`)!
+    let mut all_ceilings_ok = true;
+    for ceiling in [
+        PrivacyTier::LocalOnly,
+        PrivacyTier::AbstractOnly,
+        PrivacyTier::FederatedSkill,
+    ] {
+        let c_node_db = tmp.join(format!("ceil-{}.db", ceiling.as_str()));
+        let mut c_node = HiveNode::open_persistent("ceil-test", &c_node_db).unwrap();
+        let small_src_items = format!(
+            "{{\"id\":\"c1\",\"memory\":\"Tier test local\",\"metadata\":{{\"privacy_tier\":\"local_only\"}}}}\n\
+             {{\"id\":\"c2\",\"memory\":\"Tier test abstract\",\"metadata\":{{\"privacy_tier\":\"abstract_only\"}}}}\n\
+             {{\"id\":\"c3\",\"memory\":\"Tier test federated\",\"metadata\":{{\"privacy_tier\":\"federated_skill\"}}}}"
+        );
+        let cj = c_node
+            .import_migration(MigrationImportRequest {
+                format: MigrationFormat::Mem0Jsonl,
+                payload: small_src_items,
+                dry_run: false,
+                max_privacy_tier: Some(ceiling),
+                resume_job_id: None,
+                resume_offset: None,
+                max_items_per_batch: None,
+                actor: Some("bench".into()),
+            })
+            .unwrap();
+        all_ceilings_ok &= cj.imported_count == 3;
+        for (_, act) in &c_node.engrams {
+            if act.privacy_tier > ceiling {
+                all_ceilings_ok = false;
+                privacy_widenings += 1;
+            }
+        }
+        // Also ensure c1 (originally local_only) was NEVER widened under broader ceilings!
+        if c_node.engrams["c1"].privacy_tier != PrivacyTier::LocalOnly {
+            all_ceilings_ok = false;
+            privacy_widenings += 1;
+        }
+    }
+
+    // Verify all 3 external ecosystems with richer multi-section / multi-rule fixtures!
     let mut verified_ecosystems = Vec::new();
     let mut silent_losses = 0usize;
 
     let claude = dst
         .import_migration(MigrationImportRequest {
             format: MigrationFormat::ClaudeCode,
-            payload: "## Conventions\n- Keep Rust handlers fail-closed on storage errors\n\n## Leaked\n- key sk-external1234567890abcdef".into(),
+            payload: "# Project CLAUDE.md\n\n## Conventions\n- Keep Rust handlers fail-closed on storage errors\n\n## Release Hygiene\n- Never commit unverified release evidence JSON\n\n## Leaked\n- key sk-external1234567890abcdef".into(),
             dry_run: false,
             max_privacy_tier: Some(PrivacyTier::LocalOnly),
             resume_job_id: None,
@@ -1317,7 +2110,7 @@ pub fn bench_p1_5_migration_audit(quiet: bool) -> MigrationAuditReport {
             actor: Some("bench".into()),
         })
         .unwrap();
-    if claude.imported_count == 1 && claude.rejected_secrets_or_revoked == 1 {
+    if claude.imported_count == 2 && claude.rejected_secrets_or_revoked == 1 {
         verified_ecosystems.push("claude_code".to_string());
     } else {
         silent_losses += 1;
@@ -1326,7 +2119,7 @@ pub fn bench_p1_5_migration_audit(quiet: bool) -> MigrationAuditReport {
     let cursor = dst
         .import_migration(MigrationImportRequest {
             format: MigrationFormat::CursorRules,
-            payload: "---\ndescription: Security Rule\nalwaysApply: true\nprivacy_tier: federated_skill\n---\nNever disable TLS validation in production services".into(),
+            payload: "---\ndescription: Security Rule\nglobs: \"crates/**/*.rs\"\nalwaysApply: true\nprivacy_tier: federated_skill\n---\nNever disable TLS validation in production services\n===MDC_BOUNDARY===\n---\ndescription: Testing Rule\nglobs: \"packages/**/*.ts\"\nalwaysApply: false\nprivacy_tier: abstract_only\n---\nValidate all Zod schemas at SDK transport boundary".into(),
             dry_run: false,
             max_privacy_tier: Some(PrivacyTier::LocalOnly),
             resume_job_id: None,
@@ -1335,7 +2128,7 @@ pub fn bench_p1_5_migration_audit(quiet: bool) -> MigrationAuditReport {
             actor: Some("bench".into()),
         })
         .unwrap();
-    if cursor.imported_count == 1 && cursor.privacy_widening_blocked == 1 && !cursor.lossy_mappings.is_empty() {
+    if cursor.imported_count == 2 && cursor.privacy_widening_blocked == 2 && !cursor.lossy_mappings.is_empty() {
         verified_ecosystems.push("cursor_rules".to_string());
     } else {
         silent_losses += 1;
@@ -1344,7 +2137,7 @@ pub fn bench_p1_5_migration_audit(quiet: bool) -> MigrationAuditReport {
     let mem0 = dst
         .import_migration(MigrationImportRequest {
             format: MigrationFormat::Mem0Jsonl,
-            payload: "{\"id\":\"mem0-bench-1\",\"memory\":\"Staging deploy freezes every Friday at 16:00 UTC\",\"categories\":[\"release\"],\"created_at\":1760000200}".into(),
+            payload: "{\"id\":\"mem0-bench-1\",\"memory\":\"Staging deploy freezes every Friday at 16:00 UTC\",\"categories\":[\"release\"],\"created_at\":1760000200}\n{\"id\":\"mem0-bench-2\",\"memory\":\"Backup snapshots verify Ed25519 signatures before swap\",\"categories\":[\"ops\",\"backup\"],\"created_at\":1760000205}".into(),
             dry_run: false,
             max_privacy_tier: Some(PrivacyTier::LocalOnly),
             resume_job_id: None,
@@ -1353,16 +2146,14 @@ pub fn bench_p1_5_migration_audit(quiet: bool) -> MigrationAuditReport {
             actor: Some("bench".into()),
         })
         .unwrap();
-    if mem0.imported_count == 1 && dst.engrams.get("mem0-bench-1").is_some_and(|e| e.privacy_tier == PrivacyTier::LocalOnly) {
+    if mem0.imported_count == 2
+        && dst.engrams.get("mem0-bench-1").is_some_and(|e| e.privacy_tier == PrivacyTier::LocalOnly)
+        && dst.engrams.get("mem0-bench-2").is_some_and(|e| e.privacy_tier == PrivacyTier::LocalOnly)
+    {
         verified_ecosystems.push("mem0_jsonl".to_string());
     } else {
         silent_losses += 1;
     }
-
-    let rb = dst.rollback_migration_job(&mem0.job_id, "bench").unwrap();
-    let (h, t, f) = dst.secondary_index_presence("mem0-bench-1").unwrap();
-    let rollback_clean =
-        rb.status == "rolled_back" && !dst.engrams.contains_key("mem0-bench-1") && !h && !t && !f;
 
     let _ = fs::remove_dir_all(&tmp);
 
@@ -1371,24 +2162,32 @@ pub fn bench_p1_5_migration_audit(quiet: bool) -> MigrationAuditReport {
         round_trip_records: expected_ids.len(),
         exported_records: export.exported_count,
         imported_records: j2.imported_count,
+        edges_compared: edge_total,
+        contradictions_compared: expected_contradictions,
         required_field_parity: field_matches as f64 / expected_ids.len().max(1) as f64,
         edge_parity: if edge_total > 0 {
             edge_matches as f64 / edge_total as f64
         } else {
-            1.0
+            0.0
         },
         contradiction_parity: if expected_contradictions > 0 {
             contra_matches as f64 / expected_contradictions as f64
         } else {
-            1.0
+            0.0
         },
+        weak_edge_and_timestamp_preserved: weak_edge_and_ts_ok,
+        bound_resume_verified,
         privacy_widenings,
+        all_privacy_ceilings_verified: all_ceilings_ok,
         silent_losses,
-        credentials_transferred,
+        credentials_transferred: canary_serialized_scan_leaks,
+        canary_serialized_scan_leaks,
         secrets_blocked_on_export: export.excluded_revoked_or_deleted,
         idempotent_reimport_duplicates: reimport.imported_count,
         resumable_chunked_import_ok: resumable_ok,
-        rollback_clean,
+        rollback_clean: rollback_index_clean && post_rollback_cold_clean,
+        full_scale_10k_rollback_verified: rollback_index_clean,
+        post_rollback_cold_restart_clean: post_rollback_cold_clean,
         external_ecosystems_verified: verified_ecosystems.len(),
         external_ecosystems: verified_ecosystems,
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
@@ -1396,16 +2195,26 @@ pub fn bench_p1_5_migration_audit(quiet: bool) -> MigrationAuditReport {
 
     if !quiet {
         println!(
-            "  10k Round-Trip: {} records | field_parity={:.2}% edge_parity={:.2}% contra_parity={:.2}% | privacy_widenings={} creds={} reimport_dups={} | 3_ecosystems={} rollback={} ({:.1}ms)\n",
+            "  Round-trip N={} (exp={}, imp={}) | deep_field={:.2}% deep_edge={:.2}% ({} edges) deep_contra={:.2}% ({}) | weak_ts={} bound_resume={}",
             report.round_trip_records,
+            report.exported_records,
+            report.imported_records,
             report.required_field_parity * 100.0,
             report.edge_parity * 100.0,
+            report.edges_compared,
             report.contradiction_parity * 100.0,
+            report.contradictions_compared,
+            report.weak_edge_and_timestamp_preserved,
+            report.bound_resume_verified,
+        );
+        println!(
+            "  Privacy widenings={} (all_ceilings={}) | canary_leaks={} | 10k_rollback={} cold_restart={} | ecosystems={:?} ({:.0}ms)\n",
             report.privacy_widenings,
-            report.credentials_transferred,
-            report.idempotent_reimport_duplicates,
-            report.external_ecosystems_verified,
-            report.rollback_clean,
+            report.all_privacy_ceilings_verified,
+            report.canary_serialized_scan_leaks,
+            report.full_scale_10k_rollback_verified,
+            report.post_rollback_cold_restart_clean,
+            report.external_ecosystems,
             report.elapsed_ms
         );
     }

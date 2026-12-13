@@ -24,7 +24,7 @@ pub async fn visualizer_html() -> impl IntoResponse {
         header::X_FRAME_OPTIONS,
         HeaderValue::from_static("DENY"),
     );
-    (headers, Html(HIVE_UI_HTML))
+    (headers, Html(HIVE_UI_HTML.replace("__HIVE_VERSION__", env!("CARGO_PKG_VERSION"))))
 }
 
 const HIVE_UI_HTML: &str = r#"<!doctype html>
@@ -164,6 +164,7 @@ const HIVE_UI_HTML: &str = r#"<!doctype html>
   <header>
     <h1>
       HIVE MIND
+      <span id="verBadge" class="pill">v__HIVE_VERSION__</span>
       <span id="nodeId" class="pill">connecting...</span>
       <span id="pubKey" class="pill">ed25519: ...</span>
       <span id="consentBadge" class="pill live">consent: local_only</span>

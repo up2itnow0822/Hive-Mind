@@ -1699,6 +1699,294 @@ impl HiveStore {
         }
         Ok(out)
     }
+
+    // -------------------------------------------------------------------------
+    // v1.2.1 Single-Transaction Atomic Commercial Persistence Helpers
+    // -------------------------------------------------------------------------
+
+    fn upsert_engram_in_tx(tx: &rusqlite::Transaction<'_>, actor: &EngramActor) -> HiveResult<()> {
+        let json = serde_json::to_string(actor)?;
+        let rowid: i64 = tx
+            .query_row(
+                "INSERT INTO engrams (
+                     id, payload_json, tier, is_active, updated_at,
+                     kind, privacy_tier, quarantined, pinned, deleted_at,
+                     revoked, superseded_by, source_id, source_type, author_agent, confidence, created_at
+                 )
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+                 ON CONFLICT(id) DO UPDATE SET
+                   payload_json = excluded.payload_json,
+                   tier = excluded.tier,
+                   is_active = excluded.is_active,
+                   updated_at = excluded.updated_at,
+                   kind = excluded.kind,
+                   privacy_tier = excluded.privacy_tier,
+                   quarantined = excluded.quarantined,
+                   pinned = excluded.pinned,
+                   deleted_at = excluded.deleted_at,
+                   revoked = excluded.revoked,
+                   superseded_by = excluded.superseded_by,
+                   source_id = excluded.source_id,
+                   source_type = excluded.source_type,
+                   author_agent = excluded.author_agent,
+                   confidence = excluded.confidence,
+                   created_at = excluded.created_at
+                 RETURNING rowid",
+                params![
+                    actor.id,
+                    json,
+                    actor.tier.as_str(),
+                    if actor.is_active { 1 } else { 0 },
+                    actor.last_activated_at,
+                    actor.kind.as_str(),
+                    actor.privacy_tier.as_str(),
+                    if actor.quarantined { 1 } else { 0 },
+                    if actor.tier_locked { 1 } else { 0 },
+                    actor.deleted_at,
+                    if actor.provenance.revoked { 1 } else { 0 },
+                    actor.superseded_by,
+                    actor.provenance.source_id,
+                    actor.provenance.source_type.as_str(),
+                    actor.provenance.author_agent,
+                    actor.q_value as f64,
+                    actor.created_at
+                ],
+                |r| r.get(0),
+            )
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        tx.execute("DELETE FROM engrams_fts WHERE rowid = ?1", params![rowid])
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        if actor.deleted_at.is_none() && !actor.provenance.revoked {
+            tx.execute(
+                "INSERT INTO engrams_fts (rowid, engram_id, content, tags, source_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    rowid,
+                    actor.id,
+                    actor.content,
+                    actor.tags.join(" "),
+                    actor.provenance.source_id
+                ],
+            )
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        }
+        Ok(())
+    }
+
+    fn delete_engram_hard_in_tx(tx: &rusqlite::Transaction<'_>, id: &str) -> HiveResult<bool> {
+        tx.execute(
+            "DELETE FROM engrams_fts WHERE rowid IN (SELECT rowid FROM engrams WHERE id = ?1)",
+            params![id],
+        )
+        .map_err(|e| HiveError::Storage(e.to_string()))?;
+        let deleted = tx
+            .execute("DELETE FROM engrams WHERE id = ?1", params![id])
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        Ok(deleted > 0)
+    }
+
+    fn append_mutation_audit_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        entry: &MemoryMutationAudit,
+    ) -> HiveResult<()> {
+        let json = serde_json::to_string(entry)?;
+        tx.execute(
+            "INSERT INTO memory_mutation_audit (id, timestamp, engram_id, action, payload_json)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                entry.id,
+                entry.timestamp,
+                entry.engram_id,
+                entry.action,
+                json
+            ],
+        )
+        .map_err(|e| HiveError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    fn upsert_contradiction_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        item: &ContradictionResolution,
+    ) -> HiveResult<()> {
+        let json = serde_json::to_string(item)?;
+        let updated_at = item.resolved_at.unwrap_or(item.detected_at);
+        tx.execute(
+            "INSERT INTO contradiction_resolutions (id, status, updated_at, payload_json)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(id) DO UPDATE SET
+               status = excluded.status,
+               updated_at = excluded.updated_at,
+               payload_json = excluded.payload_json",
+            params![item.id, item.status.as_str(), updated_at, json],
+        )
+        .map_err(|e| HiveError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    fn upsert_migration_job_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        job: &MigrationJobRecord,
+    ) -> HiveResult<()> {
+        let json = serde_json::to_string(job)?;
+        tx.execute(
+            "INSERT INTO migration_jobs (job_id, updated_at, payload_json)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(job_id) DO UPDATE SET
+               updated_at = excluded.updated_at,
+               payload_json = excluded.payload_json",
+            params![job.job_id, job.updated_at, json],
+        )
+        .map_err(|e| HiveError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Atomically updates all surviving neighbor actors, deletes the target engram from SQLite + FTS5,
+    /// and appends the mutation audit entry in one transaction (B11 closure).
+    pub fn hard_delete_engram_atomic(
+        &self,
+        id: &str,
+        updated_neighbors: &[&EngramActor],
+        audit: &MemoryMutationAudit,
+    ) -> HiveResult<bool> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        for neighbor in updated_neighbors {
+            Self::upsert_engram_in_tx(&tx, neighbor)?;
+        }
+        let deleted = Self::delete_engram_hard_in_tx(&tx, id)?;
+        Self::append_mutation_audit_in_tx(&tx, audit)?;
+        tx.commit().map_err(|e| HiveError::Storage(e.to_string()))?;
+        Ok(deleted)
+    }
+
+    /// Atomically persists contradiction resolution updates (parent/merged engrams + contradiction row + audits)
+    /// in a single SQLite transaction so any persistence fault rolls back completely (B07/B08 closure).
+    pub fn persist_contradiction_resolution_atomic(
+        &self,
+        updated_engrams: &[&EngramActor],
+        contradiction: &ContradictionResolution,
+        audits: &[MemoryMutationAudit],
+    ) -> HiveResult<()> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        for actor in updated_engrams {
+            Self::upsert_engram_in_tx(&tx, actor)?;
+        }
+        Self::upsert_contradiction_in_tx(&tx, contradiction)?;
+        for audit in audits {
+            Self::append_mutation_audit_in_tx(&tx, audit)?;
+        }
+        tx.commit().map_err(|e| HiveError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Atomically persists source revocation record, all redacted primary + derived engrams (and FTS5 purge),
+    /// and mutation audit records in a single SQLite transaction (B05 closure).
+    pub fn persist_revocation_atomic(
+        &self,
+        rec: &SourceRevocationRecord,
+        updated_engrams: &[&EngramActor],
+        audits: &[MemoryMutationAudit],
+    ) -> HiveResult<()> {
+        let rec_json = serde_json::to_string(rec)?;
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        tx.execute(
+            "INSERT INTO revoked_sources (source_id, revoked_at, payload_json)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(source_id) DO UPDATE SET
+               revoked_at = excluded.revoked_at,
+               payload_json = excluded.payload_json",
+            params![rec.source_id, rec.revoked_at, rec_json],
+        )
+        .map_err(|e| HiveError::Storage(e.to_string()))?;
+        for actor in updated_engrams {
+            Self::upsert_engram_in_tx(&tx, actor)?;
+        }
+        for audit in audits {
+            Self::append_mutation_audit_in_tx(&tx, audit)?;
+        }
+        tx.commit().map_err(|e| HiveError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Atomically persists a migration batch (engrams + FTS5 + contradictions + job progress)
+    /// in one SQLite transaction (B09/B10 closure).
+    pub fn persist_migration_batch_atomic(
+        &self,
+        actors: &[&EngramActor],
+        contradictions: &[&ContradictionResolution],
+        job: &MigrationJobRecord,
+    ) -> HiveResult<()> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        for actor in actors {
+            Self::upsert_engram_in_tx(&tx, actor)?;
+        }
+        for c in contradictions {
+            Self::upsert_contradiction_in_tx(&tx, c)?;
+        }
+        Self::upsert_migration_job_in_tx(&tx, job)?;
+        tx.commit().map_err(|e| HiveError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Atomically rolls back an entire migration job across SQLite, FTS5, surviving graph references,
+    /// imported contradictions, job status, and audit trail in a single transaction (B09 closure).
+    pub fn rollback_migration_atomic(
+        &self,
+        delete_engram_ids: &[String],
+        updated_survivors: &[&EngramActor],
+        delete_contradiction_ids: &[String],
+        job: &MigrationJobRecord,
+        audit: &MemoryMutationAudit,
+    ) -> HiveResult<()> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        for survivor in updated_survivors {
+            Self::upsert_engram_in_tx(&tx, survivor)?;
+        }
+        for eid in delete_engram_ids {
+            Self::delete_engram_hard_in_tx(&tx, eid)?;
+        }
+        for cid in delete_contradiction_ids {
+            tx.execute(
+                "DELETE FROM contradiction_resolutions WHERE id = ?1",
+                params![cid],
+            )
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        }
+        Self::upsert_migration_job_in_tx(&tx, job)?;
+        Self::append_mutation_audit_in_tx(&tx, audit)?;
+        tx.commit().map_err(|e| HiveError::Storage(e.to_string()))?;
+        Ok(())
+    }
 }
 
 /// Converts arbitrary user search text into a safe, injection-proof FTS5 prefix query.

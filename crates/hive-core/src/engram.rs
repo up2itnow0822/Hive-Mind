@@ -372,6 +372,7 @@ impl EngramActor {
                     final_bid_score: 0.0,
                     relevance_gate: 0.0,
                     explanation: reason.to_string(),
+                    score_context: "actual_query".to_string(),
                 },
             );
         }
@@ -428,6 +429,7 @@ impl EngramActor {
                 final_bid_score: score,
                 relevance_gate: rel_gate,
                 explanation,
+                score_context: "actual_query".to_string(),
             },
         )
     }

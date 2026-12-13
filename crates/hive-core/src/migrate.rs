@@ -17,15 +17,29 @@ fn credential_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)(-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|sk-[a-zA-Z0-9_-]{16,}|ghp_[a-zA-Z0-9]{20,}|AKIA[0-9A-Z]{16}|Bearer\s+[a-zA-Z0-9._-]{20,}|ed25519_secret_key|private_key_hex|api_secret\s*[:=]\s*\S+)",
+            r"(?i)(-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|sk-[a-zA-Z0-9_-]{16,}|ghp_[a-zA-Z0-9]{20,}|gho_[a-zA-Z0-9]{20,}|glpat-[a-zA-Z0-9_-]{16,}|xox[baprs]-[a-zA-Z0-9-]{16,}|AKIA[0-9A-Z]{16}|Bearer\s+[a-zA-Z0-9._-]{20,}|ed25519_secret_key|private_key_hex|api_secret\s*[:=]\s*\S+|secret_token\s*[:=]\s*\S+|client_secret\s*[:=]\s*\S+)",
         )
         .unwrap()
     })
 }
 
-/// Returns true if a memory content or metadata string contains raw secret/credential/private-key material.
+/// Returns true if any text contains raw secret/credential/private-key material.
 pub fn contains_credential_or_private_key(text: &str) -> bool {
     credential_re().is_match(text)
+}
+
+/// Scans the ENTIRE canonical serialized JSON of a `PortableEngramV1` (all textual fields,
+/// abstract_form, tags, provenance URI/location/author/source_id, edges, histories) for credentials.
+pub fn portable_engram_contains_credential(item: &PortableEngramV1) -> HiveResult<bool> {
+    let serialized = serde_json::to_string(item)?;
+    Ok(contains_credential_or_private_key(&serialized))
+}
+
+/// Scans the ENTIRE canonical serialized JSON of a `ContradictionResolution` (notes, history, ids)
+/// for credentials or private-key material.
+pub fn contradiction_contains_credential(c: &ContradictionResolution) -> HiveResult<bool> {
+    let serialized = serde_json::to_string(c)?;
+    Ok(contains_credential_or_private_key(&serialized))
 }
 
 /// Computes deterministic bundle SHA-256 over canonical serialized engrams + contradictions.
@@ -42,6 +56,8 @@ pub fn compute_portable_bundle_sha256(
 
 /// Converts a live `EngramActor` to a credential-free `PortableEngramV1` record.
 pub fn engram_to_portable(actor: &EngramActor) -> PortableEngramV1 {
+    let mut provenance = actor.provenance.clone();
+    provenance.enforce_canonical_verification_status();
     PortableEngramV1 {
         id: actor.id.clone(),
         kind: actor.kind,
@@ -62,7 +78,7 @@ pub fn engram_to_portable(actor: &EngramActor) -> PortableEngramV1 {
         created_at: actor.created_at,
         last_activated_at: actor.last_activated_at,
         last_tier_change_at: actor.last_tier_change_at,
-        provenance: actor.provenance.clone(),
+        provenance,
         edges: actor.edges.clone(),
         reinforcement_history: actor.reinforcement_history.clone(),
         tier_history: actor.tier_history.clone(),
@@ -122,45 +138,93 @@ pub fn validate_portable_bundle(bundle: &PortableBundleV1) -> HiveResult<()> {
                 e.importance, e.id
             )));
         }
+        if !e.provenance.has_canonical_verification_status() {
+            return Err(HiveError::Security(format!(
+                "engram '{}' carries non-canonical verification_status '{}'; only canonical recorded-origin semantics are permitted",
+                e.id, e.provenance.verification_status
+            )));
+        }
+        for ed in &e.edges {
+            if ed.target_id.trim().is_empty() || !ed.weight.is_finite() || ed.weight < 0.0 {
+                return Err(HiveError::InvalidTransition(format!(
+                    "engram '{}' carries invalid edge to '{}' (weight={})",
+                    e.id, ed.target_id, ed.weight
+                )));
+            }
+        }
+        if portable_engram_contains_credential(e)? {
+            return Err(HiveError::Security(format!(
+                "portable bundle declares credentials_excluded=true but engram '{}' contains serialized credential/private-key material",
+                e.id
+            )));
+        }
+    }
+    for c in &bundle.contradictions {
+        if contradiction_contains_credential(c)? {
+            return Err(HiveError::Security(format!(
+                "portable bundle declares credentials_excluded=true but contradiction '{}' contains serialized credential/private-key material",
+                c.id
+            )));
+        }
     }
     Ok(())
 }
 
-/// Exports eligible memories (strictly excluding revoked, soft-deleted, or secret-bearing records)
-/// into any of the 4 supported formats with explicit lossy-mapping disclosures.
+/// Exports eligible memories (strictly excluding revoked, soft-deleted, or any record whose
+/// complete serialized form contains credential/private-key material) into any of the 4 formats
+/// with explicit lossy-mapping disclosures.
 pub fn export_memories(
     node_id: &str,
     engrams: &[&EngramActor],
     contradictions: &[ContradictionResolution],
     format: MigrationFormat,
 ) -> HiveResult<MigrationExportResponse> {
-    let mut eligible: Vec<&EngramActor> = Vec::new();
+    let mut eligible: Vec<(&EngramActor, PortableEngramV1)> = Vec::new();
     let mut excluded = 0usize;
     let mut lossy = Vec::new();
 
     for e in engrams {
-        if e.provenance.revoked || e.deleted_at.is_some() || contains_credential_or_private_key(&e.content) {
+        if e.provenance.revoked || e.deleted_at.is_some() {
             excluded += 1;
             continue;
         }
-        eligible.push(*e);
+        let portable = engram_to_portable(e);
+        if portable_engram_contains_credential(&portable)? {
+            excluded += 1;
+            lossy.push(MigrationLossyMapping {
+                source_ref: e.id.clone(),
+                field: "serialized_record".into(),
+                reason: "excluded record containing credential or private-key material across serialized fields".into(),
+            });
+            continue;
+        }
+        eligible.push((*e, portable));
     }
-    eligible.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
-    let eligible_ids: HashSet<&str> = eligible.iter().map(|e| e.id.as_str()).collect();
-    let mut eligible_contradictions: Vec<ContradictionResolution> = contradictions
-        .iter()
-        .filter(|c| {
-            eligible_ids.contains(c.engram_a_id.as_str())
-                && eligible_ids.contains(c.engram_b_id.as_str())
-        })
-        .cloned()
-        .collect();
+    eligible.sort_by(|a, b| a.0.created_at.cmp(&b.0.created_at).then_with(|| a.0.id.cmp(&b.0.id)));
+    let eligible_ids: HashSet<&str> = eligible.iter().map(|(e, _)| e.id.as_str()).collect();
+    let mut eligible_contradictions: Vec<ContradictionResolution> = Vec::new();
+    for c in contradictions {
+        if !eligible_ids.contains(c.engram_a_id.as_str())
+            || !eligible_ids.contains(c.engram_b_id.as_str())
+        {
+            continue;
+        }
+        if contradiction_contains_credential(c)? {
+            lossy.push(MigrationLossyMapping {
+                source_ref: c.id.clone(),
+                field: "contradiction".into(),
+                reason: "excluded contradiction containing credential or private-key material".into(),
+            });
+            continue;
+        }
+        eligible_contradictions.push(c.clone());
+    }
     eligible_contradictions.sort_by(|a, b| a.id.cmp(&b.id));
 
     let payload = match format {
         MigrationFormat::HivePortableV1 => {
             let portable_engrams: Vec<PortableEngramV1> =
-                eligible.iter().map(|e| engram_to_portable(e)).collect();
+                eligible.iter().map(|(_, p)| p.clone()).collect();
             let bundle_sha256 =
                 compute_portable_bundle_sha256(&portable_engrams, &eligible_contradictions)?;
             let bundle = PortableBundleV1 {
@@ -188,7 +252,7 @@ pub fn export_memories(
                 });
             }
             let mut out = String::from("# CLAUDE.md — Exported HIVE MIND Project Memory\n\n");
-            for e in &eligible {
+            for (e, _) in &eligible {
                 if !e.edges.is_empty() {
                     lossy.push(MigrationLossyMapping {
                         source_ref: e.id.clone(),
@@ -229,7 +293,7 @@ pub fn export_memories(
                 });
             }
             let mut docs = Vec::with_capacity(eligible.len());
-            for e in &eligible {
+            for (e, _) in &eligible {
                 if !e.edges.is_empty() {
                     lossy.push(MigrationLossyMapping {
                         source_ref: e.id.clone(),
@@ -269,7 +333,7 @@ pub fn export_memories(
                 });
             }
             let mut lines = Vec::with_capacity(eligible.len());
-            for e in &eligible {
+            for (e, _) in &eligible {
                 if !e.edges.is_empty() {
                     lossy.push(MigrationLossyMapping {
                         source_ref: e.id.clone(),
@@ -298,6 +362,13 @@ pub fn export_memories(
             lines.join("\n")
         }
     };
+
+    // Belt-and-suspenders fail-closed scan on the complete final serialized payload.
+    if contains_credential_or_private_key(&payload) {
+        return Err(HiveError::Security(
+            "serialized migration export payload unexpectedly matched credential/private-key filter; refusing export".into(),
+        ));
+    }
 
     let payload_sha256 = sha256_hex_str(&payload);
     Ok(MigrationExportResponse {
