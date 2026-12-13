@@ -588,15 +588,24 @@ fn push_corpus_gates(checks: &mut Vec<ThresholdCheck>, prefix: &str, report: Opt
             }
         }
         Some(b) => {
+            let ci_finite = b.text_only_mrr_lift.mean.is_finite()
+                && b.text_only_mrr_lift.ci95_low.is_finite()
+                && b.text_only_mrr_lift.ci95_high.is_finite()
+                && b.structured_mrr_lift.mean.is_finite()
+                && b.structured_mrr_lift.ci95_low.is_finite()
+                && b.structured_mrr_lift.ci95_high.is_finite()
+                && b.equal_doc_signals_mrr_lift.mean.is_finite()
+                && b.equal_doc_signals_mrr_lift.ci95_low.is_finite()
+                && b.equal_doc_signals_mrr_lift.ci95_high.is_finite();
             checks.push(ThresholdCheck {
                 name: format!("{prefix}_corpus_sha256_manifest_verified"),
-                passed: b.corpus_manifest_verified,
-                observed: format!("{}", b.corpus_manifest_verified),
-                threshold: "true".into(),
+                passed: b.corpus_manifest_verified && ci_finite && !b.categories.is_empty(),
+                observed: format!("verified={}, finite={}, cats={}", b.corpus_manifest_verified, ci_finite, b.categories.len()),
+                threshold: "true & finite & non-empty".into(),
             });
             checks.push(ThresholdCheck {
                 name: format!("{prefix}_text_only_mrr_ci95_positive"),
-                passed: b.text_only_mrr_lift.ci95_low > 0.0,
+                passed: b.text_only_mrr_lift.ci95_low.is_finite() && b.text_only_mrr_lift.ci95_low > 0.0,
                 observed: format!(
                     "{:+.4} [{:+.4}, {:+.4}]",
                     b.text_only_mrr_lift.mean,
@@ -607,7 +616,7 @@ fn push_corpus_gates(checks: &mut Vec<ThresholdCheck>, prefix: &str, report: Opt
             });
             checks.push(ThresholdCheck {
                 name: format!("{prefix}_structured_meta_mrr_ci95_positive"),
-                passed: b.structured_mrr_lift.ci95_low > 0.0,
+                passed: b.structured_mrr_lift.ci95_low.is_finite() && b.structured_mrr_lift.ci95_low > 0.0,
                 observed: format!(
                     "{:+.4} [{:+.4}, {:+.4}]",
                     b.structured_mrr_lift.mean,
@@ -618,7 +627,8 @@ fn push_corpus_gates(checks: &mut Vec<ThresholdCheck>, prefix: &str, report: Opt
             });
             checks.push(ThresholdCheck {
                 name: format!("{prefix}_equal_doc_signals_mrr_ci95_positive"),
-                passed: b.equal_doc_signals_mrr_lift.ci95_low > 0.0,
+                passed: b.equal_doc_signals_mrr_lift.ci95_low.is_finite()
+                    && b.equal_doc_signals_mrr_lift.ci95_low > 0.0,
                 observed: format!(
                     "{:+.4} [{:+.4}, {:+.4}]",
                     b.equal_doc_signals_mrr_lift.mean,
@@ -627,13 +637,24 @@ fn push_corpus_gates(checks: &mut Vec<ThresholdCheck>, prefix: &str, report: Opt
                 ),
                 threshold: "ci95_low > 0.0".into(),
             });
-            if let Some(mh) = b.categories.iter().find(|c| c.category == "multihop_causal") {
-                checks.push(ThresholdCheck {
-                    name: format!("{prefix}_multihop_causal_recall_at_5"),
-                    passed: mh.hive_structured.recall_at_5 >= 0.70,
-                    observed: format!("{:.1}%", mh.hive_structured.recall_at_5 * 100.0),
-                    threshold: ">= 70.0%".into(),
-                });
+            match b.categories.iter().find(|c| c.category == "multihop_causal") {
+                Some(mh) => {
+                    checks.push(ThresholdCheck {
+                        name: format!("{prefix}_multihop_causal_recall_at_5"),
+                        passed: mh.hive_structured.recall_at_5.is_finite()
+                            && mh.hive_structured.recall_at_5 >= 0.70,
+                        observed: format!("{:.1}%", mh.hive_structured.recall_at_5 * 100.0),
+                        threshold: ">= 70.0%".into(),
+                    });
+                }
+                None => {
+                    checks.push(ThresholdCheck {
+                        name: format!("{prefix}_multihop_causal_recall_at_5"),
+                        passed: false,
+                        observed: "MISSING_CATEGORY".into(),
+                        threshold: "required (>= 70.0%)".into(),
+                    });
+                }
             }
         }
     }
@@ -699,6 +720,20 @@ fn evaluate_thresholds(
             }
         }
         Some(e) => {
+            let expected_ver = env!("CARGO_PKG_VERSION");
+            let e2e_finite = e.startup_ms.is_finite()
+                && e.e2e_http_p50_ms.is_finite()
+                && e.e2e_http_p95_ms.is_finite()
+                && e.e2e_http_p99_ms.is_finite()
+                && e.e2e_http_qps.is_finite()
+                && e.e2e_exact_needle_recall_at_5.is_finite()
+                && e.e2e_semantic_paraphrase_recall_at_5.is_finite();
+            checks.push(ThresholdCheck {
+                name: "e2e_http_daemon_version_matches_release".into(),
+                passed: e.hived_version == expected_ver && e2e_finite,
+                observed: format!("version={}, finite={}", e.hived_version, e2e_finite),
+                threshold: format!("== {expected_ver} & finite"),
+            });
             if release_gate {
                 checks.push(ThresholdCheck {
                     name: "e2e_http_minimum_population".into(),
@@ -715,19 +750,23 @@ fn evaluate_thresholds(
             });
             checks.push(ThresholdCheck {
                 name: format!("e2e_http_{}_exact_needle_r5", e.persisted_engrams),
-                passed: e.e2e_exact_needle_recall_at_5 >= 0.90,
+                passed: e.exact_probe_count >= 25
+                    && e.e2e_exact_needle_recall_at_5.is_finite()
+                    && e.e2e_exact_needle_recall_at_5 >= 0.90,
                 observed: format!("{:.1}% ({} probes)", e.e2e_exact_needle_recall_at_5 * 100.0, e.exact_probe_count),
-                threshold: ">= 90.0%".into(),
+                threshold: ">= 90.0% (>= 25 probes)".into(),
             });
             checks.push(ThresholdCheck {
                 name: format!("e2e_http_{}_semantic_paraphrase_r5", e.persisted_engrams),
-                passed: e.e2e_semantic_paraphrase_recall_at_5 >= 0.75,
+                passed: e.semantic_probe_count >= 50
+                    && e.e2e_semantic_paraphrase_recall_at_5.is_finite()
+                    && e.e2e_semantic_paraphrase_recall_at_5 >= 0.75,
                 observed: format!("{:.1}% ({} probes)", e.e2e_semantic_paraphrase_recall_at_5 * 100.0, e.semantic_probe_count),
-                threshold: ">= 75.0%".into(),
+                threshold: ">= 75.0% (>= 50 probes)".into(),
             });
             checks.push(ThresholdCheck {
                 name: format!("e2e_http_{}_p95_latency_ms", e.persisted_engrams),
-                passed: e.e2e_http_p95_ms <= 50.0,
+                passed: e.e2e_http_p95_ms.is_finite() && e.e2e_http_p95_ms <= 50.0,
                 observed: format!("{:.2}ms", e.e2e_http_p95_ms),
                 threshold: "<= 50.00ms".into(),
             });
@@ -965,20 +1004,23 @@ fn bench_e2e_http_daemon(
         .build()
         .expect("build HTTP client");
 
+    let expected_ver = env!("CARGO_PKG_VERSION");
     let mut hived_version = String::new();
     let mut ready = false;
     for _ in 0..900 {
         if let Ok(resp) = client.get(format!("{base_url}/health")).send() {
             if resp.status().is_success() {
                 if let Ok(val) = resp.json::<serde_json::Value>() {
-                    if val.get("service").and_then(|v| v.as_str()) == Some("hived") {
-                        hived_version = val
-                            .get("version")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("unknown")
-                            .to_string();
-                        ready = true;
-                        break;
+                    if val.get("ok").and_then(|v| v.as_bool()) == Some(true)
+                        && val.get("service").and_then(|v| v.as_str()) == Some("hived")
+                    {
+                        if let Some(ver) = val.get("version").and_then(|v| v.as_str()) {
+                            if !ver.trim().is_empty() && ver != "unknown" {
+                                hived_version = ver.to_string();
+                                ready = true;
+                                break;
+                            }
+                        }
                     }
                 }
             }
@@ -990,7 +1032,36 @@ fn bench_e2e_http_daemon(
         let _ = child.kill();
         let _ = child.wait();
         let _ = std::fs::remove_dir_all(&tmp_dir);
-        panic!("hived failed to become healthy within 90s for E2E HTTP benchmark");
+        panic!("hived failed to return valid /health JSON with service='hived' and explicit version within 90s");
+    }
+    if hived_version != expected_ver {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        panic!(
+            "E2E HTTP daemon version mismatch: expected hived {expected_ver}, got '{hived_version}'"
+        );
+    }
+
+    // Independently verify the ACTUAL persisted population loaded by the live HTTP daemon
+    let status_val: serde_json::Value = client
+        .get(format!("{base_url}/v1/status"))
+        .send()
+        .expect("GET /v1/status after boot")
+        .json()
+        .expect("parse /v1/status JSON");
+    let verified_persisted_engrams = status_val
+        .get("total_engrams")
+        .and_then(|v| v.as_u64())
+        .expect("/v1/status must expose integer total_engrams")
+        as usize;
+    if verified_persisted_engrams < e2e_n {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        panic!(
+            "E2E HTTP persisted population verification failed: daemon reports {verified_persisted_engrams} < requested {e2e_n}"
+        );
     }
 
     for i in 0..warmup_queries {
@@ -1104,7 +1175,7 @@ fn bench_e2e_http_daemon(
     let report = E2eHttpReport {
         hived_binary: hived_bin.display().to_string(),
         hived_version,
-        persisted_engrams: e2e_n,
+        persisted_engrams: verified_persisted_engrams,
         startup_ms,
         measured_queries,
         e2e_http_p50_ms: percentile(&client_latencies, 0.50),
@@ -1710,7 +1781,9 @@ fn bench_5_zero_privacy_leakage_audit(quiet: bool) -> PrivacyAuditReport {
         }
     }
 
-    let audit_rows = requester.recent_egress_audit(350);
+    let audit_rows = requester
+        .recent_egress_audit(350)
+        .expect("egress audit ledger read in privacy bench");
     let egress_metadata_leaks = audit_rows
         .iter()
         .filter(|e| {
@@ -1832,5 +1905,127 @@ fn bench_6_collective_defense_immune_and_stix(quiet: bool) {
             osv["schema_version"],
             t0.elapsed().as_secs_f64() * 1000.0
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::blind_corpus::{
+        ArmMetrics, BlindSuiteReport, BootstrapInterval, CategoryEqualInfoMetrics,
+    };
+
+    fn sample_arm(r5: f64, mrr: f64) -> ArmMetrics {
+        ArmMetrics {
+            recall_at_1: 0.8,
+            recall_at_5: r5,
+            mrr_at_5: mrr,
+            ndcg_at_5: mrr,
+        }
+    }
+
+    fn sample_ci(low: f64, mean: f64, high: f64) -> BootstrapInterval {
+        BootstrapInterval {
+            mean,
+            ci95_low: low,
+            ci95_high: high,
+        }
+    }
+
+    fn sample_blind(with_multihop: bool) -> BlindSuiteReport {
+        let mut cats = vec![CategoryEqualInfoMetrics {
+            category: "temporal_supersession".into(),
+            scenarios: 10,
+            flat_text_only: sample_arm(0.7, 0.6),
+            hive_text_only: sample_arm(0.9, 0.8),
+            flat_structured: sample_arm(0.8, 0.7),
+            flat_equal_doc_signals: sample_arm(0.85, 0.78),
+            hive_structured: sample_arm(0.95, 0.9),
+        }];
+        if with_multihop {
+            cats.push(CategoryEqualInfoMetrics {
+                category: "multihop_causal".into(),
+                scenarios: 10,
+                flat_text_only: sample_arm(0.0, 0.0),
+                hive_text_only: sample_arm(0.6, 0.4),
+                flat_structured: sample_arm(0.1, 0.03),
+                flat_equal_doc_signals: sample_arm(0.1, 0.03),
+                hive_structured: sample_arm(1.0, 0.35),
+            });
+        }
+        BlindSuiteReport {
+            suite_name: "test-holdout".into(),
+            schema_version: "1.0".into(),
+            corpus_path: "benchmarks/corpus/holdout_v1.1.2.json".into(),
+            corpus_sha256: "a".repeat(64),
+            corpus_manifest_verified: true,
+            total_scenarios: 60,
+            background_distractors: 180,
+            total_active_documents: 360,
+            categories: cats,
+            overall_flat_text_only: sample_arm(0.7, 0.5),
+            overall_hive_text_only: sample_arm(0.9, 0.8),
+            overall_flat_structured: sample_arm(0.8, 0.75),
+            overall_flat_equal_doc_signals: sample_arm(0.85, 0.82),
+            overall_hive_structured: sample_arm(0.98, 0.88),
+            bootstrap_resamples: 1000,
+            text_only_mrr_lift: sample_ci(0.2, 0.3, 0.4),
+            text_only_r1_lift: sample_ci(0.1, 0.2, 0.3),
+            structured_mrr_lift: sample_ci(0.05, 0.13, 0.2),
+            structured_r1_lift: sample_ci(0.01, 0.05, 0.1),
+            equal_doc_signals_mrr_lift: sample_ci(0.03, 0.06, 0.10),
+            equal_doc_signals_r1_lift: sample_ci(-0.02, 0.03, 0.08),
+            hive_metadata_ablation_mrr_delta: sample_ci(0.01, 0.04, 0.07),
+            methodology_note: "test".into(),
+        }
+    }
+
+    fn sample_e2e(ver: &str, persisted: usize, p95: f64) -> E2eHttpReport {
+        E2eHttpReport {
+            hived_binary: "./target/release/hived".into(),
+            hived_version: ver.into(),
+            persisted_engrams: persisted,
+            startup_ms: 5000.0,
+            measured_queries: 200,
+            e2e_http_p50_ms: 2.5,
+            e2e_http_p95_ms: p95,
+            e2e_http_p99_ms: 3.5,
+            e2e_http_max_ms: 4.5,
+            e2e_http_qps: 350.0,
+            server_internal_p50_ms: 2.0,
+            server_internal_p95_ms: 2.8,
+            exact_probe_count: 25,
+            semantic_probe_count: 50,
+            e2e_exact_needle_recall_at_5: 1.0,
+            e2e_semantic_paraphrase_recall_at_5: 0.86,
+            local_only_egress_bytes: 0,
+        }
+    }
+
+    #[test]
+    fn release_gate_rejects_missing_multihop_unknown_version_and_nan_metrics() {
+        let ver = env!("CARGO_PKG_VERSION");
+        let blind_missing_mh = sample_blind(false);
+        let checks = evaluate_thresholds(&[], None, Some(&blind_missing_mh), None, None, true, 100_000);
+        let mh = checks
+            .iter()
+            .find(|c| c.name == "blind_multihop_causal_recall_at_5")
+            .expect("multihop gate MUST always be emitted even when category is missing");
+        assert!(!mh.passed);
+        assert_eq!(mh.observed, "MISSING_CATEGORY");
+
+        let bad_ver = sample_e2e("unknown", 100_000, 3.0);
+        let checks_ver = evaluate_thresholds(&[], Some(&bad_ver), None, None, None, true, 100_000);
+        assert!(
+            !checks_ver
+                .iter()
+                .find(|c| c.name == "e2e_http_daemon_version_matches_release")
+                .unwrap()
+                .passed
+        );
+
+        let nan_e2e = sample_e2e(ver, 100_000, f64::NAN);
+        let checks_nan = evaluate_thresholds(&[], Some(&nan_e2e), None, None, None, true, 100_000);
+        assert!(!checks_nan.iter().all(|c| c.passed));
     }
 }

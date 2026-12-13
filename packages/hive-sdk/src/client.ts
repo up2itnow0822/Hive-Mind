@@ -26,6 +26,29 @@ import {
   SlaBudget,
 } from "./types.js";
 
+/**
+ * Structured HTTP error thrown by `HiveClient` whenever `hived` returns a non-2xx status.
+ * Exposes the exact numeric HTTP `status` separately from response `body` so callers never
+ * conflate server-error body strings with actual HTTP status codes (e.g. 500 vs 403).
+ */
+export class HiveHttpError extends Error {
+  public readonly status: number;
+  public readonly statusText: string;
+  public readonly method: string;
+  public readonly path: string;
+  public readonly body: string;
+
+  constructor(method: string, path: string, status: number, statusText: string, body: string) {
+    super(`hived ${method} ${path} failed (${status}): ${body}`);
+    this.name = "HiveHttpError";
+    this.status = status;
+    this.statusText = statusText;
+    this.method = method;
+    this.path = path;
+    this.body = body;
+  }
+}
+
 export class HiveClient {
   public readonly baseUrl: string;
   private readonly apiToken?: string;
@@ -45,6 +68,7 @@ export class HiveClient {
   }
 
   private async requestJson<T>(path: string, init?: RequestInit): Promise<T> {
+    const method = init?.method ?? "GET";
     const resp = await fetch(`${this.baseUrl}${path}`, {
       ...init,
       signal: init?.signal ?? AbortSignal.timeout(this.timeoutMs),
@@ -56,7 +80,7 @@ export class HiveClient {
     });
     if (!resp.ok) {
       const body = await resp.text();
-      throw new Error(`hived ${init?.method ?? "GET"} ${path} failed (${resp.status}): ${body}`);
+      throw new HiveHttpError(method, path, resp.status, resp.statusText, body);
     }
     return (await resp.json()) as T;
   }

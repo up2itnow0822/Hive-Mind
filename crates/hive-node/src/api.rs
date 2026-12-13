@@ -527,7 +527,7 @@ async fn link_engrams(
 async fn recall(
     State(state): State<AppState>,
     Json(mut query): Json<QueryPacket>,
-) -> Json<RecallCoalition> {
+) -> Result<Json<RecallCoalition>, (StatusCode, String)> {
     if query.query_id.is_empty() {
         query.query_id = uuid::Uuid::new_v4().to_string();
     }
@@ -542,7 +542,7 @@ async fn recall(
                 "Outbound peer recall blocked: node federation mode is '{}' (allow_peer_recall=false). Grant explicit consent via POST /v1/federation/consent or --federation-mode explicit-opt-in.",
                 pol.mode.as_str()
             );
-            let _ = node.record_egress(EgressAuditEntry {
+            node.record_egress_blocked(EgressAuditEntry {
                 id: uuid::Uuid::new_v4().to_string(),
                 timestamp: now_unix_secs(),
                 direction: "outbound".into(),
@@ -557,7 +557,15 @@ async fn recall(
                 outcome: "blocked".into(),
                 http_status: None,
                 reason: Some(reason.clone()),
-            });
+            })
+            .map_err(|audit_err| {
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    format!(
+                        "{reason} (AND blocked egress audit persistence failed: {audit_err})"
+                    ),
+                )
+            })?;
             local_res.federation_blocked_reason = Some(reason);
             (local_res, Vec::new(), String::new(), node.node_id.clone(), pol)
         } else {
@@ -583,7 +591,7 @@ async fn recall(
     state.flush_events().await;
 
     if peer_targets.is_empty() {
-        return Json(local_res);
+        return Ok(Json(local_res));
     }
 
     let endpoints = state.peer_endpoints.read().await.clone();
@@ -667,7 +675,7 @@ async fn recall(
         if peers_queried == 0 {
             let mut blocked_res = local_res;
             blocked_res.federation_blocked_reason = Some(reason);
-            return Json(blocked_res);
+            return Ok(Json(blocked_res));
         }
     }
 
@@ -697,7 +705,7 @@ async fn recall(
     };
     state.flush_events().await;
 
-    Json(RecallCoalition {
+    Ok(Json(RecallCoalition {
         query_id: query.query_id,
         winners,
         contradictions,
@@ -706,7 +714,7 @@ async fn recall(
         latency_ms: start.elapsed().as_secs_f64() * 1000.0,
         index_strategy: local_res.index_strategy,
         federation_blocked_reason: None,
-    })
+    }))
 }
 
 async fn feedback(
@@ -797,50 +805,52 @@ async fn update_federation_consent(
     State(state): State<AppState>,
     Json(req): Json<UpdateConsentReq>,
 ) -> Result<Json<FederationPolicy>, (StatusCode, String)> {
-    let updated = {
-        let mut node = state.node.write().await;
-        let mut policy = match req.mode {
-            Some(m) => FederationPolicy::for_mode(
-                m,
-                req.updated_by.clone().unwrap_or_else(|| "operator-api".into()),
-            ),
-            None => node.federation_policy.clone(),
-        };
-        if let Some(v) = req.allow_peer_recall {
-            policy.allow_peer_recall = v;
-        }
-        if let Some(v) = req.allow_fl_updates {
-            policy.allow_fl_updates = v;
-        }
-        if let Some(v) = req.allow_gossip {
-            policy.allow_gossip = v;
-        }
-        if let Some(v) = req.allow_peer_discovery {
-            policy.allow_peer_discovery = v;
-        }
-        if let Some(v) = req.strip_query_metadata {
-            policy.strip_query_metadata = v;
-        }
-        if let Some(by) = req.updated_by {
-            policy.updated_by = by;
-        }
-        // If any outbound permission was explicitly turned on while mode was still local_only, promote mode to explicit_opt_in
-        if req.mode.is_none()
-            && policy.mode == FederationMode::LocalOnly
-            && (policy.allow_peer_recall
-                || policy.allow_fl_updates
-                || policy.allow_gossip
-                || policy.allow_peer_discovery)
-        {
-            policy.mode = if policy.allow_gossip {
-                FederationMode::MeshEnabled
-            } else {
-                FederationMode::ExplicitOptIn
+    let updated = state
+        .egress
+        .apply_consent_update_atomically(&state, |node| {
+            let mut policy = match req.mode {
+                Some(m) => FederationPolicy::for_mode(
+                    m,
+                    req.updated_by.clone().unwrap_or_else(|| "operator-api".into()),
+                ),
+                None => node.federation_policy.clone(),
             };
-        }
-        node.set_federation_policy(policy)
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-    };
+            if let Some(v) = req.allow_peer_recall {
+                policy.allow_peer_recall = v;
+            }
+            if let Some(v) = req.allow_fl_updates {
+                policy.allow_fl_updates = v;
+            }
+            if let Some(v) = req.allow_gossip {
+                policy.allow_gossip = v;
+            }
+            if let Some(v) = req.allow_peer_discovery {
+                policy.allow_peer_discovery = v;
+            }
+            if let Some(v) = req.strip_query_metadata {
+                policy.strip_query_metadata = v;
+            }
+            if let Some(by) = req.updated_by {
+                policy.updated_by = by;
+            }
+            // If any outbound permission was explicitly turned on while mode was still local_only, promote mode to explicit_opt_in
+            if req.mode.is_none()
+                && policy.mode == FederationMode::LocalOnly
+                && (policy.allow_peer_recall
+                    || policy.allow_fl_updates
+                    || policy.allow_gossip
+                    || policy.allow_peer_discovery)
+            {
+                policy.mode = if policy.allow_gossip {
+                    FederationMode::MeshEnabled
+                } else {
+                    FederationMode::ExplicitOptIn
+                };
+            }
+            node.set_federation_policy(policy)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+        })
+        .await?;
     state.flush_events().await;
     Ok(Json(updated))
 }
@@ -853,15 +863,44 @@ struct EgressAuditQuery {
 async fn get_egress_audit(
     State(state): State<AppState>,
     Query(q): Query<EgressAuditQuery>,
-) -> Json<serde_json::Value> {
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let limit = q.limit.unwrap_or(50).clamp(1, 500);
     let node = state.node.read().await;
-    let entries = node.recent_egress_audit(limit);
-    let lifetime = node.egress_lifetime_stats();
+    let durable_audit_store = node.has_durable_store();
+    let entries = node.recent_egress_audit(limit).map_err(|e| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "error": "egress_audit_ledger_unavailable",
+                "detail": e.to_string(),
+                "durable_audit_store": durable_audit_store,
+                "audit_degraded": true,
+                "audit_write_failures": node.audit_write_failures,
+                "last_audit_error": node.last_audit_error,
+            })),
+        )
+    })?;
+    let lifetime = node.egress_lifetime_stats().map_err(|e| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "error": "egress_lifetime_stats_unavailable",
+                "detail": e.to_string(),
+                "durable_audit_store": durable_audit_store,
+                "audit_degraded": true,
+                "audit_write_failures": node.audit_write_failures,
+                "last_audit_error": node.last_audit_error,
+            })),
+        )
+    })?;
     let window_count = entries.len();
     let truncated = (lifetime.total_events as usize) > window_count;
-    Json(serde_json::json!({
+    Ok(Json(serde_json::json!({
         "federation_policy": node.federation_policy,
+        "durable_audit_store": durable_audit_store,
+        "audit_degraded": node.audit_degraded,
+        "audit_write_failures": node.audit_write_failures,
+        "last_audit_error": node.last_audit_error,
         "count": window_count,
         "window_count": window_count,
         "window_limit": limit,
@@ -871,7 +910,7 @@ async fn get_egress_audit(
         "confirmed_bytes_sent": lifetime.confirmed_bytes_sent,
         "lifetime": lifetime,
         "entries": entries,
-    }))
+    })))
 }
 
 #[derive(Deserialize)]
@@ -2451,11 +2490,286 @@ mod tests {
             .send()
             .await
             .unwrap();
-        assert_eq!(r_audit_fail.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(r_audit_fail.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(
             wire_hits.load(Ordering::SeqCst),
             1,
             "SQLite audit failure MUST abort BEFORE sending any HTTP wire request"
+        );
+
+        srv.abort();
+        mock_srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn v113_transient_store_concurrent_revocation_degraded_audit_and_restart_persistence() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::sync::Notify;
+
+        let dir = std::env::temp_dir().join(format!("hive_v113_p03_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let wire_hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = wire_hits.clone();
+        let mock_app = axum::Router::new().route(
+            "/v1/federation/manifest",
+            axum::routing::get(move || {
+                let h = hits_clone.clone();
+                async move {
+                    h.fetch_add(1, Ordering::SeqCst);
+                    Json(serde_json::json!({
+                        "node_id": "v113-receiver",
+                        "public_key_hex": "bb".repeat(32),
+                        "endpoint": "http://127.0.0.1:1",
+                        "dp_centroids": [[0.1, 0.2]],
+                        "topic_tags": ["trust"],
+                        "active_shareable_count": 1,
+                        "updated_at": chrono::Utc::now()
+                    }))
+                }
+            }),
+        );
+        let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_listener.local_addr().unwrap();
+        let mock_ep = format!("http://{mock_addr}");
+        let mock_srv = tokio::spawn(async move {
+            axum::serve(mock_listener, mock_app).await.unwrap();
+        });
+
+        // --- 1. Transient SQLite stores (:memory:, empty path "", open_in_memory) MUST send 0 wire hits ---
+        let transient_stores = vec![
+            ("colon_memory", hive_core::HiveStore::open(":memory:").unwrap()),
+            ("empty_path", hive_core::HiveStore::open("").unwrap()),
+            ("open_in_memory", hive_core::HiveStore::open_in_memory().unwrap()),
+        ];
+        for (label, tstore) in transient_stores {
+            let mut n = HiveNode::new_in_memory(format!("transient-{label}"));
+            n.attach_store(tstore);
+            assert!(
+                !n.has_durable_store(),
+                "transient SQLite store ({label}) MUST NOT satisfy has_durable_store()"
+            );
+            n.set_federation_policy(FederationPolicy::mesh_enabled()).unwrap();
+            let st = AppState::new(n, "http://127.0.0.1:2".into());
+            let lst = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let b = format!("http://{}", lst.local_addr().unwrap());
+            let s = tokio::spawn(async move { axum::serve(lst, build_router(st)).await.unwrap() });
+            let c = reqwest::Client::new();
+            let resp = c
+                .post(format!("{b}/v1/federation/peers"))
+                .json(&serde_json::json!({ "endpoint": mock_ep }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "transient store ({label}) MUST fail closed with 503"
+            );
+            assert_eq!(
+                wire_hits.load(Ordering::SeqCst),
+                0,
+                "transient store ({label}) MUST emit 0 wire requests"
+            );
+            s.abort();
+        }
+
+        // --- 2. Deterministic concurrent revocation race -> 0 wire hits + revoked_before_dispatch ---
+        let db_path = dir.join("atomic-revocation.db");
+        let mut node = HiveNode::open_persistent("atomic-node", &db_path).unwrap();
+        assert!(node.has_durable_store());
+        node.set_federation_policy(FederationPolicy::explicit_opt_in())
+            .unwrap();
+        let st = AppState::new(node, "http://127.0.0.1:3".into());
+
+        let entered_hook = Arc::new(Notify::new());
+        let release_hook = Arc::new(Notify::new());
+        {
+            let e_notify = entered_hook.clone();
+            let r_notify = release_hook.clone();
+            st.egress.set_pre_send_hook(Some(Arc::new(move || {
+                let e = e_notify.clone();
+                let r = r_notify.clone();
+                Box::pin(async move {
+                    e.notify_one();
+                    r.notified().await;
+                })
+            })));
+        }
+
+        let lst = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", lst.local_addr().unwrap());
+        let st_for_srv = st.clone();
+        let srv = tokio::spawn(async move {
+            axum::serve(lst, build_router(st_for_srv)).await.unwrap();
+        });
+
+        let c_out = reqwest::Client::new();
+        let base_out = base.clone();
+        let ep_out = mock_ep.clone();
+        let outbound_task = tokio::spawn(async move {
+            c_out
+                .post(format!("{base_out}/v1/federation/peers"))
+                .json(&serde_json::json!({ "endpoint": ep_out }))
+                .send()
+                .await
+                .unwrap()
+        });
+
+        // Wait deterministically until outbound_task passed consent check + pre-send audit and is right before socket send
+        entered_hook.notified().await;
+
+        // Concurrently revoke consent to local_only
+        let c_rev = reqwest::Client::new();
+        let base_rev = base.clone();
+        let revoke_task = tokio::spawn(async move {
+            c_rev
+                .post(format!("{base_rev}/v1/federation/consent"))
+                .json(&serde_json::json!({ "mode": "local_only", "updated_by": "concurrent-revoke-test" }))
+                .send()
+                .await
+                .unwrap()
+        });
+
+        // Give revoke_task a brief moment to fire revoke_tx and queue on dispatch_gate.write(), then release hook
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        release_hook.notify_one();
+
+        let out_resp = outbound_task.await.unwrap();
+        let rev_resp = revoke_task.await.unwrap();
+        assert_eq!(rev_resp.status(), StatusCode::OK);
+        assert_eq!(
+            out_resp.status(),
+            StatusCode::FORBIDDEN,
+            "concurrently revoked outbound request MUST abort with 403 before socket send"
+        );
+        assert_eq!(
+            wire_hits.load(Ordering::SeqCst),
+            0,
+            "concurrently revoked outbound request MUST transmit 0 packets on the wire"
+        );
+
+        // Clear hook, verify audit entry recorded revoked_before_dispatch
+        st.egress.set_pre_send_hook(None);
+        let client = reqwest::Client::new();
+        let egress_after_rev: serde_json::Value = client
+            .get(format!("{base}/v1/audit/egress?limit=10"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(egress_after_rev["durable_audit_store"], true);
+        assert_eq!(egress_after_rev["audit_degraded"], false);
+        assert_eq!(
+            egress_after_rev["entries"][0]["outcome"],
+            "revoked_before_dispatch"
+        );
+
+        // --- 3. Perform 1 real authorized request, verify close & reopen preserves persisted ledger ---
+        client
+            .post(format!("{base}/v1/federation/consent"))
+            .json(&serde_json::json!({ "mode": "explicit_opt_in", "updated_by": "restart-test" }))
+            .send()
+            .await
+            .unwrap();
+        let ok_resp = client
+            .post(format!("{base}/v1/federation/peers"))
+            .json(&serde_json::json!({ "endpoint": mock_ep }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        assert_eq!(wire_hits.load(Ordering::SeqCst), 1);
+
+        let before_restart: serde_json::Value = client
+            .get(format!("{base}/v1/audit/egress?limit=20"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let expected_total = before_restart["lifetime"]["total_events"].as_u64().unwrap();
+        let expected_confirmed = before_restart["confirmed_bytes_sent"].as_u64().unwrap();
+        assert!(expected_total >= 2);
+        assert!(expected_confirmed > 0);
+
+        // Reopen persisted SQLite DB on a brand-new HiveNode instance
+        let reopened = HiveNode::open_persistent("atomic-node", &db_path).unwrap();
+        let reopened_stats = reopened.egress_lifetime_stats().unwrap();
+        let reopened_entries = reopened.recent_egress_audit(20).unwrap();
+        assert_eq!(reopened_stats.total_events, expected_total);
+        assert_eq!(reopened_stats.confirmed_bytes_sent, expected_confirmed);
+        assert_eq!(reopened_entries.len(), before_restart["entries"].as_array().unwrap().len());
+        drop(reopened);
+
+        // --- 4. Post-send audit failure + blocked audit failure + ledger read failure MUST NOT be silent ---
+        // Inject post-send audit write failure by dropping egress_audit INSIDE pre_send_hook
+        let db_for_drop = db_path.clone();
+        st.egress.set_pre_send_hook(Some(Arc::new(move || {
+            let p = db_for_drop.clone();
+            Box::pin(async move {
+                let conn = rusqlite::Connection::open(&p).unwrap();
+                conn.execute_batch("DROP TABLE egress_audit;").unwrap();
+            })
+        })));
+        let r_post_fail = client
+            .post(format!("{base}/v1/federation/peers"))
+            .json(&serde_json::json!({ "endpoint": mock_ep }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            r_post_fail.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "post-send audit outcome persistence failure MUST surface explicitly as 503"
+        );
+        st.egress.set_pre_send_hook(None);
+
+        // GET /v1/audit/egress MUST fail with 503 (never silently serve RAM fallback!)
+        let r_ledger_fail = client
+            .get(format!("{base}/v1/audit/egress?limit=10"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_ledger_fail.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let ledger_body: serde_json::Value = r_ledger_fail.json().await.unwrap();
+        assert_eq!(ledger_body["audit_degraded"], true);
+        assert_eq!(ledger_body["error"], "egress_audit_ledger_unavailable");
+
+        // GET /v1/status MUST report audit_degraded=true and audit_write_failures>=1
+        let status_body: serde_json::Value = client
+            .get(format!("{base}/v1/status"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(status_body["audit_degraded"], true);
+        assert!(status_body["audit_write_failures"].as_u64().unwrap() >= 1);
+
+        // Revoke to local_only, then attempt blocked peer recall while egress_audit is missing -> MUST return 503!
+        client
+            .post(format!("{base}/v1/federation/consent"))
+            .json(&serde_json::json!({ "mode": "local_only", "updated_by": "blocked-audit-fail-test" }))
+            .send()
+            .await
+            .unwrap();
+        let r_blocked_audit_fail = client
+            .post(format!("{base}/v1/recall"))
+            .json(&serde_json::json!({ "query_text": "blocked test", "include_peers": true }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            r_blocked_audit_fail.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "blocked egress audit write failure MUST NOT be silently swallowed"
         );
 
         srv.abort();

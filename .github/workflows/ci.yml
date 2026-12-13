@@ -58,9 +58,12 @@ jobs:
       - name: Build release binaries & run scale (100k), E2E HTTP, equal-info blind, holdout & security benchmark with strict gates
         run: |
           cargo build --release -p hive-node -p hive-bench
-          ./target/release/hive-bench --scale-max 100000 --e2e-n 10000 --min-e2e-n 10000 --queries 200 --hived-bin ./target/release/hived --check-thresholds --release-gate
+          python3 scripts/test-evidence-validator.py
+          CRATE_VER=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          ./target/release/hive-bench --scale-max 100000 --e2e-n 10000 --min-e2e-n 10000 --queries 200 --hived-bin ./target/release/hived --check-thresholds --release-gate --json > /tmp/ci-evidence.json
+          python3 scripts/validate-evidence.py /tmp/ci-evidence.json "$CRATE_VER" --manifest benchmarks/MANIFEST.sha256 --min-e2e-n 10000
 
-      - name: Run 7-case fail-closed installer matrix & live CLI demo/tour assertions
+      - name: Run 11-case fail-closed installer matrix & live CLI demo/tour assertions
         run: |
           ruby -ryaml -e 'Dir.glob(".github/workflows/*.yml").each { |f| YAML.load_file(f) }; puts "Workflow YAML OK"'
           bash scripts/test-install.sh ./target/release/hived

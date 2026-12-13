@@ -131,6 +131,10 @@ export type EgressAuditEntry = z.infer<typeof EgressAuditEntrySchema>;
 
 export const EgressAuditReportSchema = z.object({
   federation_policy: FederationPolicySchema,
+  durable_audit_store: z.boolean().optional(),
+  audit_degraded: z.boolean().optional(),
+  audit_write_failures: z.number().optional(),
+  last_audit_error: z.string().nullable().optional(),
   count: z.number(),
   window_count: z.number().optional(),
   window_limit: z.number().optional(),
