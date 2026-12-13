@@ -1472,7 +1472,7 @@ fn bench_3_self_evolving_tiers_and_hard_switch(quiet: bool) {
     let mut history = vec![climber.tier];
     for step in 0..8 {
         let sess = format!("sess-{}", step % 3);
-        let _ = node.apply_feedback(&FeedbackEvent {
+        node.apply_feedback(&FeedbackEvent {
             query_id: format!("q-{step}"),
             engram_id: climber.id.clone(),
             origin_node: node.node_id.clone(),
@@ -1481,7 +1481,8 @@ fn bench_3_self_evolving_tiers_and_hard_switch(quiet: bool) {
             co_recalled_ids: vec![],
             features: None,
             bid_score: Some(0.55),
-        });
+        })
+        .expect("tier benchmark feedback must succeed");
         let cur = node.engrams[&climber.id].tier;
         if history.last() != Some(&cur) {
             history.push(cur);
@@ -1577,7 +1578,7 @@ fn bench_4_fl_cold_start_and_byzantine_defense(quiet: bool) {
                 } else {
                     0.0
                 };
-                let _ = node.apply_feedback(&FeedbackEvent {
+                node.apply_feedback(&FeedbackEvent {
                     query_id: format!("fl-{step}"),
                     engram_id: w.engram_id.clone(),
                     origin_node: node.node_id.clone(),
@@ -1586,7 +1587,8 @@ fn bench_4_fl_cold_start_and_byzantine_defense(quiet: bool) {
                     co_recalled_ids: vec![],
                     features: Some(w.features),
                     bid_score: Some(w.bid_score),
-                });
+                })
+                .expect("FL benchmark feedback must succeed");
             }
         }
     }

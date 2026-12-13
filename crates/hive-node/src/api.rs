@@ -2601,9 +2601,18 @@ mod tests {
 
         let lst = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", lst.local_addr().unwrap());
+        let weak_node = Arc::downgrade(&st.node);
+        let mut epoch_rx = st.egress.subscribe_consent_epoch();
+        let epoch_before = *epoch_rx.borrow_and_update();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
         let st_for_srv = st.clone();
         let srv = tokio::spawn(async move {
-            axum::serve(lst, build_router(st_for_srv)).await.unwrap();
+            axum::serve(lst, build_router(st_for_srv))
+                .with_graceful_shutdown(async move {
+                    let _ = shutdown_rx.await;
+                })
+                .await
+                .unwrap();
         });
 
         let c_out = reqwest::Client::new();
@@ -2633,8 +2642,12 @@ mod tests {
                 .unwrap()
         });
 
-        // Give revoke_task a brief moment to fire revoke_tx and queue on dispatch_gate.write(), then release hook
-        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        // Zero-sleep deterministic synchronization: await exact consent_epoch watch transition before releasing hook
+        epoch_rx.changed().await.unwrap();
+        assert!(
+            *epoch_rx.borrow() > epoch_before,
+            "consent_epoch must deterministically advance on revocation before releasing hook"
+        );
         release_hook.notify_one();
 
         let out_resp = outbound_task.await.unwrap();
@@ -2669,7 +2682,7 @@ mod tests {
             "revoked_before_dispatch"
         );
 
-        // --- 3. Perform 1 real authorized request, verify close & reopen preserves persisted ledger ---
+        // --- 3. Perform 1 real authorized request, then SHUT DOWN & DROP ALL HANDLES before cold restart ---
         client
             .post(format!("{base}/v1/federation/consent"))
             .json(&serde_json::json!({ "mode": "explicit_opt_in", "updated_by": "restart-test" }))
@@ -2694,31 +2707,71 @@ mod tests {
             .await
             .unwrap();
         let expected_total = before_restart["lifetime"]["total_events"].as_u64().unwrap();
+        let expected_allowed = before_restart["lifetime"]["allowed_events"].as_u64().unwrap();
         let expected_confirmed = before_restart["confirmed_bytes_sent"].as_u64().unwrap();
+        let expected_entry_ids: Vec<String> = before_restart["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["id"].as_str().unwrap().to_string())
+            .collect();
         assert!(expected_total >= 2);
         assert!(expected_confirmed > 0);
 
-        // Reopen persisted SQLite DB on a brand-new HiveNode instance
-        let reopened = HiveNode::open_persistent("atomic-node", &db_path).unwrap();
-        let reopened_stats = reopened.egress_lifetime_stats().unwrap();
-        let reopened_entries = reopened.recent_egress_audit(20).unwrap();
-        assert_eq!(reopened_stats.total_events, expected_total);
-        assert_eq!(reopened_stats.confirmed_bytes_sent, expected_confirmed);
-        assert_eq!(reopened_entries.len(), before_restart["entries"].as_array().unwrap().len());
-        drop(reopened);
+        // TRUE COLD SHUTDOWN: drop client connections, gracefully shut down Axum server & drain every
+        // connection task, drop AppState, and prove weak_node.strong_count() == 0 (zero live SQLite handles!)
+        drop(epoch_rx);
+        drop(st);
+        drop(client);
+        let _ = shutdown_tx.send(());
+        srv.await.unwrap();
+        assert_eq!(
+            weak_node.strong_count(),
+            0,
+            "ALL original HiveNode/SQLite handles MUST be closed before cold restart verification"
+        );
+
+        // Cold-boot a brand-new HiveNode + HTTP server from the exact same on-disk SQLite DB
+        let restarted_node = HiveNode::open_persistent("atomic-node", &db_path).unwrap();
+        let st_cold = AppState::new(restarted_node, "http://127.0.0.1:4".into());
+        let lst_cold = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_cold = format!("http://{}", lst_cold.local_addr().unwrap());
+        let st_cold_srv = st_cold.clone();
+        let srv_cold = tokio::spawn(async move {
+            axum::serve(lst_cold, build_router(st_cold_srv)).await.unwrap();
+        });
+        let client_cold = reqwest::Client::new();
+
+        let after_restart: serde_json::Value = client_cold
+            .get(format!("{base_cold}/v1/audit/egress?limit=20"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(after_restart["lifetime"]["total_events"].as_u64().unwrap(), expected_total);
+        assert_eq!(after_restart["lifetime"]["allowed_events"].as_u64().unwrap(), expected_allowed);
+        assert_eq!(after_restart["confirmed_bytes_sent"].as_u64().unwrap(), expected_confirmed);
+        let restarted_entry_ids: Vec<String> = after_restart["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["id"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(restarted_entry_ids, expected_entry_ids);
 
         // --- 4. Post-send audit failure + blocked audit failure + ledger read failure MUST NOT be silent ---
-        // Inject post-send audit write failure by dropping egress_audit INSIDE pre_send_hook
         let db_for_drop = db_path.clone();
-        st.egress.set_pre_send_hook(Some(Arc::new(move || {
+        st_cold.egress.set_pre_send_hook(Some(Arc::new(move || {
             let p = db_for_drop.clone();
             Box::pin(async move {
                 let conn = rusqlite::Connection::open(&p).unwrap();
                 conn.execute_batch("DROP TABLE egress_audit;").unwrap();
             })
         })));
-        let r_post_fail = client
-            .post(format!("{base}/v1/federation/peers"))
+        let r_post_fail = client_cold
+            .post(format!("{base_cold}/v1/federation/peers"))
             .json(&serde_json::json!({ "endpoint": mock_ep }))
             .send()
             .await
@@ -2728,11 +2781,11 @@ mod tests {
             StatusCode::SERVICE_UNAVAILABLE,
             "post-send audit outcome persistence failure MUST surface explicitly as 503"
         );
-        st.egress.set_pre_send_hook(None);
+        st_cold.egress.set_pre_send_hook(None);
 
         // GET /v1/audit/egress MUST fail with 503 (never silently serve RAM fallback!)
-        let r_ledger_fail = client
-            .get(format!("{base}/v1/audit/egress?limit=10"))
+        let r_ledger_fail = client_cold
+            .get(format!("{base_cold}/v1/audit/egress?limit=10"))
             .send()
             .await
             .unwrap();
@@ -2742,8 +2795,8 @@ mod tests {
         assert_eq!(ledger_body["error"], "egress_audit_ledger_unavailable");
 
         // GET /v1/status MUST report audit_degraded=true and audit_write_failures>=1
-        let status_body: serde_json::Value = client
-            .get(format!("{base}/v1/status"))
+        let status_body: serde_json::Value = client_cold
+            .get(format!("{base_cold}/v1/status"))
             .send()
             .await
             .unwrap()
@@ -2754,14 +2807,14 @@ mod tests {
         assert!(status_body["audit_write_failures"].as_u64().unwrap() >= 1);
 
         // Revoke to local_only, then attempt blocked peer recall while egress_audit is missing -> MUST return 503!
-        client
-            .post(format!("{base}/v1/federation/consent"))
+        client_cold
+            .post(format!("{base_cold}/v1/federation/consent"))
             .json(&serde_json::json!({ "mode": "local_only", "updated_by": "blocked-audit-fail-test" }))
             .send()
             .await
             .unwrap();
-        let r_blocked_audit_fail = client
-            .post(format!("{base}/v1/recall"))
+        let r_blocked_audit_fail = client_cold
+            .post(format!("{base_cold}/v1/recall"))
             .json(&serde_json::json!({ "query_text": "blocked test", "include_peers": true }))
             .send()
             .await
@@ -2772,7 +2825,7 @@ mod tests {
             "blocked egress audit write failure MUST NOT be silently swallowed"
         );
 
-        srv.abort();
+        srv_cold.abort();
         mock_srv.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }

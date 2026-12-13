@@ -165,7 +165,8 @@ impl HiveStore {
                  CREATE TABLE IF NOT EXISTS egress_audit (
                      id TEXT PRIMARY KEY,
                      timestamp INTEGER NOT NULL,
-                     payload_json TEXT NOT NULL
+                     payload_json TEXT NOT NULL,
+                     outcome TEXT NOT NULL DEFAULT 'sent'
                  );
                  CREATE INDEX IF NOT EXISTS idx_egress_audit_ts ON egress_audit(timestamp DESC);
 
@@ -179,17 +180,95 @@ impl HiveStore {
                  );",
         )
         .map_err(|e| HiveError::Storage(e.to_string()))?;
-        // Safe idempotent migration for pre-v1.1.2 databases BEFORE inserting seed row
+        // Safe idempotent migrations for pre-v1.1.4 databases BEFORE seeding/indexing
+        let added_outcome_col = conn
+            .execute(
+                "ALTER TABLE egress_audit ADD COLUMN outcome TEXT NOT NULL DEFAULT 'sent'",
+                [],
+            )
+            .is_ok();
+        let _ = conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_egress_audit_outcome ON egress_audit(outcome)",
+            [],
+        );
         let _ = conn.execute(
             "ALTER TABLE egress_lifetime_stats ADD COLUMN confirmed_bytes_sent INTEGER NOT NULL DEFAULT 0",
             [],
         );
-        conn.execute(
-            "INSERT OR IGNORE INTO egress_lifetime_stats (id, total_events, allowed_events, blocked_events, total_bytes_sent, confirmed_bytes_sent)
-             VALUES (1, 0, 0, 0, 0, 0)",
-            [],
-        )
-        .map_err(|e| HiveError::Storage(e.to_string()))?;
+        let stats_exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM egress_lifetime_stats WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+
+        // Backfill legacy egress_audit outcome column/JSON and seed egress_lifetime_stats from
+        // existing v1.1.0/v1.1.x audit rows when upgrading a genuine historical database.
+        if added_outcome_col || stats_exists == 0 {
+            let existing_rows: Vec<(String, String)> = {
+                let mut stmt = conn
+                    .prepare("SELECT id, payload_json FROM egress_audit")
+                    .map_err(|e| HiveError::Storage(e.to_string()))?;
+                let iter = stmt
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                    .map_err(|e| HiveError::Storage(e.to_string()))?;
+                iter.collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| HiveError::Storage(e.to_string()))?
+            };
+            let mut total_events: i64 = 0;
+            let mut allowed_events: i64 = 0;
+            let mut blocked_events: i64 = 0;
+            let mut total_bytes_sent: i64 = 0;
+            let mut confirmed_bytes_sent: i64 = 0;
+
+            for (row_id, raw_json) in existing_rows {
+                let raw_val: serde_json::Value =
+                    serde_json::from_str(&raw_json).unwrap_or(serde_json::Value::Null);
+                let has_explicit_outcome = raw_val
+                    .get("outcome")
+                    .and_then(|v| v.as_str())
+                    .map(|s| !s.is_empty())
+                    .unwrap_or(false);
+                if let Ok(mut entry) = serde_json::from_str::<EgressAuditEntry>(&raw_json) {
+                    if !has_explicit_outcome && !entry.allowed {
+                        entry.outcome = "blocked".to_string();
+                    }
+                    if added_outcome_col {
+                        let normalized_json = serde_json::to_string(&entry)?;
+                        conn.execute(
+                            "UPDATE egress_audit SET payload_json = ?1, outcome = ?2 WHERE id = ?3",
+                            params![normalized_json, entry.outcome, row_id],
+                        )
+                        .map_err(|e| HiveError::Storage(e.to_string()))?;
+                    }
+                    total_events += 1;
+                    if entry.allowed {
+                        allowed_events += 1;
+                        total_bytes_sent += entry.bytes_sent as i64;
+                        if entry.outcome == "sent" {
+                            confirmed_bytes_sent += entry.bytes_sent as i64;
+                        }
+                    } else {
+                        blocked_events += 1;
+                    }
+                }
+            }
+            if stats_exists == 0 {
+                conn.execute(
+                    "INSERT INTO egress_lifetime_stats (id, total_events, allowed_events, blocked_events, total_bytes_sent, confirmed_bytes_sent)
+                     VALUES (1, ?1, ?2, ?3, ?4, ?5)",
+                    params![
+                        total_events,
+                        allowed_events,
+                        blocked_events,
+                        total_bytes_sent,
+                        confirmed_bytes_sent
+                    ],
+                )
+                .map_err(|e| HiveError::Storage(e.to_string()))?;
+            }
+        }
         Ok(())
     }
 
@@ -569,29 +648,40 @@ impl HiveStore {
             .transaction()
             .map_err(|e| HiveError::Storage(e.to_string()))?;
         tx.execute(
-            "INSERT INTO egress_audit (id, timestamp, payload_json) VALUES (?1, ?2, ?3)
-             ON CONFLICT(id) DO UPDATE SET timestamp = excluded.timestamp, payload_json = excluded.payload_json",
-            params![entry.id, entry.timestamp, json],
+            "INSERT INTO egress_audit (id, timestamp, payload_json, outcome) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(id) DO UPDATE SET timestamp = excluded.timestamp, payload_json = excluded.payload_json, outcome = excluded.outcome",
+            params![entry.id, entry.timestamp, json, entry.outcome],
         )
         .map_err(|e| HiveError::Storage(e.to_string()))?;
         let inc_allowed: i64 = if entry.allowed { 1 } else { 0 };
         let inc_blocked: i64 = if entry.allowed { 0 } else { 1 };
         let inc_bytes: i64 = if entry.allowed { entry.bytes_sent as i64 } else { 0 };
+        let stats_updated = tx
+            .execute(
+                "UPDATE egress_lifetime_stats
+                 SET total_events = total_events + 1,
+                     allowed_events = allowed_events + ?1,
+                     blocked_events = blocked_events + ?2,
+                     total_bytes_sent = total_bytes_sent + ?3
+                 WHERE id = 1",
+                params![inc_allowed, inc_blocked, inc_bytes],
+            )
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        if stats_updated != 1 {
+            return Err(HiveError::Storage(format!(
+                "egress_lifetime_stats singleton row missing during append (updated {stats_updated} rows)"
+            )));
+        }
+        // Retain latest 5,000 COMPLETED detail rows while NEVER evicting unfinished (`pending`) entries!
         tx.execute(
-            "UPDATE egress_lifetime_stats
-             SET total_events = total_events + 1,
-                 allowed_events = allowed_events + ?1,
-                 blocked_events = blocked_events + ?2,
-                 total_bytes_sent = total_bytes_sent + ?3
-             WHERE id = 1",
-            params![inc_allowed, inc_blocked, inc_bytes],
-        )
-        .map_err(|e| HiveError::Storage(e.to_string()))?;
-        // Retain latest 5,000 detail rows while preserving monotonic lifetime totals above
-        tx.execute(
-            "DELETE FROM egress_audit WHERE id NOT IN (
-                 SELECT id FROM egress_audit ORDER BY timestamp DESC, rowid DESC LIMIT 5000
-             )",
+            "DELETE FROM egress_audit
+             WHERE outcome != 'pending'
+               AND id NOT IN (
+                   SELECT id FROM egress_audit
+                   WHERE outcome != 'pending'
+                   ORDER BY timestamp DESC, rowid DESC
+                   LIMIT 5000
+               )",
             [],
         )
         .map_err(|e| HiveError::Storage(e.to_string()))?;
@@ -621,7 +711,9 @@ impl HiveStore {
             .optional()
             .map_err(|e| HiveError::Storage(e.to_string()))?;
         let Some(raw) = existing else {
-            return Ok(());
+            return Err(HiveError::Storage(format!(
+                "egress audit record '{id}' not found for outcome update to '{outcome}'"
+            )));
         };
         let mut entry: EgressAuditEntry = serde_json::from_str(&raw)?;
         let newly_confirmed_bytes: i64 =
@@ -633,19 +725,31 @@ impl HiveStore {
         entry.outcome = outcome.to_string();
         entry.http_status = http_status;
         let updated = serde_json::to_string(&entry)?;
-        tx.execute(
-            "UPDATE egress_audit SET payload_json = ?1 WHERE id = ?2",
-            params![updated, id],
-        )
-        .map_err(|e| HiveError::Storage(e.to_string()))?;
-        if newly_confirmed_bytes > 0 {
-            tx.execute(
-                "UPDATE egress_lifetime_stats
-                 SET confirmed_bytes_sent = confirmed_bytes_sent + ?1
-                 WHERE id = 1",
-                params![newly_confirmed_bytes],
+        let audit_rows = tx
+            .execute(
+                "UPDATE egress_audit SET payload_json = ?1, outcome = ?2 WHERE id = ?3",
+                params![updated, outcome, id],
             )
             .map_err(|e| HiveError::Storage(e.to_string()))?;
+        if audit_rows != 1 {
+            return Err(HiveError::Storage(format!(
+                "egress audit outcome update affected {audit_rows} rows for id '{id}' (expected 1)"
+            )));
+        }
+        if newly_confirmed_bytes > 0 {
+            let stats_rows = tx
+                .execute(
+                    "UPDATE egress_lifetime_stats
+                     SET confirmed_bytes_sent = confirmed_bytes_sent + ?1
+                     WHERE id = 1",
+                    params![newly_confirmed_bytes],
+                )
+                .map_err(|e| HiveError::Storage(e.to_string()))?;
+            if stats_rows != 1 {
+                return Err(HiveError::Storage(format!(
+                    "egress_lifetime_stats singleton row missing during confirmed_bytes_sent update (updated {stats_rows} rows)"
+                )));
+            }
         }
         tx.commit().map_err(|e| HiveError::Storage(e.to_string()))?;
         Ok(())
@@ -975,6 +1079,95 @@ mod tests {
         assert_eq!(after.total_events, 13);
         assert_eq!(after.total_bytes_sent, 1280);
         assert_eq!(after.confirmed_bytes_sent, 256);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pending_egress_audit_survives_retention_pressure_and_missing_rows_fail_loudly() {
+        let dir = std::env::temp_dir().join(format!("hive_audit_retention_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("retention.db");
+        let store = HiveStore::open(&db_path).unwrap();
+
+        // 1. Insert 1 unfinished 'pending' entry at an old timestamp
+        let pending_entry = EgressAuditEntry {
+            id: "inflight-pending-1".to_string(),
+            timestamp: 1_600_000_000,
+            direction: "outbound".to_string(),
+            kind: "peer_recall".to_string(),
+            target_peer: "peer-slow".to_string(),
+            endpoint: "http://peer:7701/v1/federation/auction".to_string(),
+            bytes_sent: 333,
+            fields_sent: vec!["query_text(scrubbed)".to_string()],
+            payload_preview: "slow inflight".to_string(),
+            metadata_stripped: true,
+            allowed: true,
+            outcome: "pending".to_string(),
+            http_status: None,
+            reason: None,
+        };
+        store.append_egress_audit(&pending_entry).unwrap();
+
+        // 2. Bulk-seed 5,010 completed rows directly + append 1 more via append_egress_audit to trigger retention pruning
+        {
+            let conn = store.conn.lock().unwrap();
+            let tx = conn.unchecked_transaction().unwrap();
+            for i in 0..5010i64 {
+                let id = format!("done-{i}");
+                let json = format!(
+                    "{{\"id\":\"{id}\",\"timestamp\":{},\"direction\":\"outbound\",\"kind\":\"peer_recall\",\"target_peer\":\"p\",\"endpoint\":\"http://p\",\"bytes_sent\":10,\"fields_sent\":[],\"payload_preview\":\"x\",\"metadata_stripped\":true,\"allowed\":true,\"outcome\":\"sent\",\"http_status\":200}}",
+                    1_700_000_000 + i
+                );
+                tx.execute(
+                    "INSERT INTO egress_audit (id, timestamp, payload_json, outcome) VALUES (?1, ?2, ?3, 'sent')",
+                    params![id, 1_700_000_000 + i, json],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        store
+            .append_egress_audit(&EgressAuditEntry {
+                id: "done-trigger".to_string(),
+                timestamp: 1_700_099_999,
+                direction: "outbound".to_string(),
+                kind: "peer_recall".to_string(),
+                target_peer: "p".to_string(),
+                endpoint: "http://p".to_string(),
+                bytes_sent: 10,
+                fields_sent: vec![],
+                payload_preview: "trigger".to_string(),
+                metadata_stripped: true,
+                allowed: true,
+                outcome: "sent".to_string(),
+                http_status: Some(200),
+                reason: None,
+            })
+            .unwrap();
+
+        // 3. The unfinished 'pending' entry MUST have survived pruning and finalize confirmed_bytes_sent cleanly!
+        store
+            .update_egress_audit_outcome("inflight-pending-1", "sent", Some(200))
+            .expect("pending entry must survive retention pressure and accept outcome finalization");
+        let stats = store.load_egress_lifetime_stats().unwrap();
+        assert_eq!(stats.confirmed_bytes_sent, 333);
+
+        // 4. Updating a nonexistent audit record MUST return Err (zero silent Ok(()))!
+        let missing_err = store
+            .update_egress_audit_outcome("does-not-exist-id", "sent", Some(200))
+            .unwrap_err();
+        assert!(missing_err.to_string().contains("not found"));
+
+        // 5. Deleting the egress_lifetime_stats singleton row MUST cause both append and confirmed update to fail loudly!
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute("DELETE FROM egress_lifetime_stats", []).unwrap();
+        }
+        assert!(
+            store.append_egress_audit(&pending_entry).is_err(),
+            "zero-affected-row stats update during append MUST return Err"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
