@@ -1,0 +1,829 @@
+{
+  "environment": {
+    "os": "macos",
+    "arch": "aarch64",
+    "logical_cpus": 18,
+    "crate_version": "1.1.5",
+    "build_profile": "release",
+    "scale_max": 100000,
+    "e2e_n": 100000,
+    "measured_queries_per_scale": 200,
+    "warmup_queries": 25,
+    "exact_probe_count": 25,
+    "semantic_probe_count": 50
+  },
+  "scale": [
+    {
+      "n": 1000,
+      "index_strategy": "exact_f32",
+      "measured_queries": 200,
+      "p50_ms": 1.394083,
+      "p95_ms": 1.632167,
+      "p99_ms": 1.783958,
+      "max_ms": 1.8287920000000002,
+      "qps": 704.9247963669642,
+      "ingest_rate_per_sec": 8382.598274303093,
+      "exact_probe_count": 25,
+      "semantic_probe_count": 50,
+      "exact_id_needle_recall_at_5": 1.0,
+      "semantic_paraphrase_recall_at_5": 1.0,
+      "reconfigs": 4
+    },
+    {
+      "n": 10000,
+      "index_strategy": "quantized_int8",
+      "measured_queries": 200,
+      "p50_ms": 1.939167,
+      "p95_ms": 2.148708,
+      "p99_ms": 2.3062500000000004,
+      "max_ms": 2.321375,
+      "qps": 509.78321787274473,
+      "ingest_rate_per_sec": 7275.840450520041,
+      "exact_probe_count": 25,
+      "semantic_probe_count": 50,
+      "exact_id_needle_recall_at_5": 1.0,
+      "semantic_paraphrase_recall_at_5": 1.0,
+      "reconfigs": 5
+    },
+    {
+      "n": 50000,
+      "index_strategy": "hnsw_ann",
+      "measured_queries": 200,
+      "p50_ms": 2.758292,
+      "p95_ms": 3.261,
+      "p99_ms": 3.971042,
+      "max_ms": 4.1419999999999995,
+      "qps": 355.99218614239044,
+      "ingest_rate_per_sec": 5898.479644752267,
+      "exact_probe_count": 25,
+      "semantic_probe_count": 50,
+      "exact_id_needle_recall_at_5": 1.0,
+      "semantic_paraphrase_recall_at_5": 0.92,
+      "reconfigs": 6
+    },
+    {
+      "n": 100000,
+      "index_strategy": "hnsw_ann",
+      "measured_queries": 200,
+      "p50_ms": 2.885416,
+      "p95_ms": 3.169584,
+      "p99_ms": 3.383041,
+      "max_ms": 4.1114999999999995,
+      "qps": 345.09260364178675,
+      "ingest_rate_per_sec": 5784.6326879361795,
+      "exact_probe_count": 25,
+      "semantic_probe_count": 50,
+      "exact_id_needle_recall_at_5": 1.0,
+      "semantic_paraphrase_recall_at_5": 0.88,
+      "reconfigs": 6
+    }
+  ],
+  "e2e_http": {
+    "hived_binary": "./target/release/hived",
+    "hived_version": "1.1.5",
+    "persisted_engrams": 100000,
+    "startup_ms": 11798.363459,
+    "measured_queries": 200,
+    "e2e_http_p50_ms": 2.951417,
+    "e2e_http_p95_ms": 3.273583,
+    "e2e_http_p99_ms": 3.485583,
+    "e2e_http_max_ms": 3.576292,
+    "e2e_http_qps": 336.4027986189824,
+    "server_internal_p50_ms": 2.766875,
+    "server_internal_p95_ms": 3.0375419999999997,
+    "exact_probe_count": 25,
+    "semantic_probe_count": 50,
+    "e2e_exact_needle_recall_at_5": 1.0,
+    "e2e_semantic_paraphrase_recall_at_5": 0.86,
+    "local_only_egress_bytes": 0
+  },
+  "blind": {
+    "suite_name": "hive-mind-frozen-blind-120-v1.1.1",
+    "schema_version": "1.1.1",
+    "corpus_path": "benchmarks/corpus/blind_v1.1.1.json",
+    "corpus_sha256": "9f610b3a5eaba5b890f6988a0a596df5202d454b16fb823226f139d52e20b300",
+    "corpus_manifest_verified": true,
+    "total_scenarios": 120,
+    "background_distractors": 360,
+    "total_active_documents": 560,
+    "categories": [
+      {
+        "category": "project_histories",
+        "scenarios": 20,
+        "flat_text_only": {
+          "recall_at_1": 0.4,
+          "recall_at_5": 0.75,
+          "mrr_at_5": 0.5541666666666666,
+          "ndcg_at_5": 0.6042662662965341
+        },
+        "hive_text_only": {
+          "recall_at_1": 0.7,
+          "recall_at_5": 0.9,
+          "mrr_at_5": 0.8,
+          "ndcg_at_5": 0.8261859507142916
+        },
+        "flat_structured": {
+          "recall_at_1": 0.9,
+          "recall_at_5": 0.9,
+          "mrr_at_5": 0.9,
+          "ndcg_at_5": 0.9
+        },
+        "flat_equal_doc_signals": {
+          "recall_at_1": 0.9,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 0.9225,
+          "ndcg_at_5": 0.9408764682653967
+        },
+        "hive_structured": {
+          "recall_at_1": 0.9,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 0.9349999999999999,
+          "ndcg_at_5": 0.9508891280402999
+        }
+      },
+      {
+        "category": "contradictions_and_outdated",
+        "scenarios": 20,
+        "flat_text_only": {
+          "recall_at_1": 0.4,
+          "recall_at_5": 0.9,
+          "mrr_at_5": 0.6125,
+          "ndcg_at_5": 0.685812753975107
+        },
+        "hive_text_only": {
+          "recall_at_1": 1.0,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 1.0,
+          "ndcg_at_5": 1.0
+        },
+        "flat_structured": {
+          "recall_at_1": 0.8,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 0.9,
+          "ndcg_at_5": 0.9261859507142916
+        },
+        "flat_equal_doc_signals": {
+          "recall_at_1": 1.0,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 1.0,
+          "ndcg_at_5": 1.0
+        },
+        "hive_structured": {
+          "recall_at_1": 1.0,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 1.0,
+          "ndcg_at_5": 1.0
+        }
+      },
+      {
+        "category": "long_documents",
+        "scenarios": 20,
+        "flat_text_only": {
+          "recall_at_1": 0.5,
+          "recall_at_5": 0.65,
+          "mrr_at_5": 0.5516666666666666,
+          "ndcg_at_5": 0.5758891280403
+        },
+        "hive_text_only": {
+          "recall_at_1": 0.85,
+          "recall_at_5": 0.95,
+          "mrr_at_5": 0.8875,
+          "ndcg_at_5": 0.9030803155822426
+        },
+        "flat_structured": {
+          "recall_at_1": 1.0,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 1.0,
+          "ndcg_at_5": 1.0
+        },
+        "flat_equal_doc_signals": {
+          "recall_at_1": 0.95,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 0.975,
+          "ndcg_at_5": 0.9815464876785729
+        },
+        "hive_structured": {
+          "recall_at_1": 0.95,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 0.975,
+          "ndcg_at_5": 0.9815464876785729
+        }
+      },
+      {
+        "category": "multihop_causal",
+        "scenarios": 20,
+        "flat_text_only": {
+          "recall_at_1": 0.0,
+          "recall_at_5": 0.0,
+          "mrr_at_5": 0.0,
+          "ndcg_at_5": 0.0
+        },
+        "hive_text_only": {
+          "recall_at_1": 0.0,
+          "recall_at_5": 0.7,
+          "mrr_at_5": 0.17916666666666667,
+          "ndcg_at_5": 0.3043823413269836
+        },
+        "flat_structured": {
+          "recall_at_1": 0.0,
+          "recall_at_5": 0.05,
+          "mrr_at_5": 0.025,
+          "ndcg_at_5": 0.031546487678572877
+        },
+        "flat_equal_doc_signals": {
+          "recall_at_1": 0.0,
+          "recall_at_5": 0.05,
+          "mrr_at_5": 0.016666666666666666,
+          "ndcg_at_5": 0.025
+        },
+        "hive_structured": {
+          "recall_at_1": 0.0,
+          "recall_at_5": 0.9,
+          "mrr_at_5": 0.2708333333333333,
+          "ndcg_at_5": 0.42440766087679016
+        }
+      },
+      {
+        "category": "failure_learning",
+        "scenarios": 20,
+        "flat_text_only": {
+          "recall_at_1": 0.25,
+          "recall_at_5": 0.75,
+          "mrr_at_5": 0.475,
+          "ndcg_at_5": 0.5454395572359223
+        },
+        "hive_text_only": {
+          "recall_at_1": 0.95,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 0.975,
+          "ndcg_at_5": 0.9815464876785729
+        },
+        "flat_structured": {
+          "recall_at_1": 0.65,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 0.825,
+          "ndcg_at_5": 0.8708254137500102
+        },
+        "flat_equal_doc_signals": {
+          "recall_at_1": 1.0,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 1.0,
+          "ndcg_at_5": 1.0
+        },
+        "hive_structured": {
+          "recall_at_1": 1.0,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 1.0,
+          "ndcg_at_5": 1.0
+        }
+      },
+      {
+        "category": "cross_agent_handoff",
+        "scenarios": 20,
+        "flat_text_only": {
+          "recall_at_1": 0.3,
+          "recall_at_5": 0.45,
+          "mrr_at_5": 0.375,
+          "ndcg_at_5": 0.3946394630357187
+        },
+        "hive_text_only": {
+          "recall_at_1": 0.55,
+          "recall_at_5": 0.95,
+          "mrr_at_5": 0.7000000000000001,
+          "ndcg_at_5": 0.762707118843058
+        },
+        "flat_structured": {
+          "recall_at_1": 0.95,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 0.975,
+          "ndcg_at_5": 0.9815464876785729
+        },
+        "flat_equal_doc_signals": {
+          "recall_at_1": 1.0,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 1.0,
+          "ndcg_at_5": 1.0
+        },
+        "hive_structured": {
+          "recall_at_1": 0.95,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 0.975,
+          "ndcg_at_5": 0.9815464876785729
+        }
+      }
+    ],
+    "overall_flat_text_only": {
+      "recall_at_1": 0.30833333333333335,
+      "recall_at_5": 0.5833333333333334,
+      "mrr_at_5": 0.4280555555555555,
+      "ndcg_at_5": 0.4676745280972637
+    },
+    "overall_hive_text_only": {
+      "recall_at_1": 0.675,
+      "recall_at_5": 0.9166666666666666,
+      "mrr_at_5": 0.7569444444444445,
+      "ndcg_at_5": 0.7963170356908578
+    },
+    "overall_flat_structured": {
+      "recall_at_1": 0.7166666666666667,
+      "recall_at_5": 0.825,
+      "mrr_at_5": 0.7708333333333334,
+      "ndcg_at_5": 0.785017389970241
+    },
+    "overall_flat_equal_doc_signals": {
+      "recall_at_1": 0.8083333333333333,
+      "recall_at_5": 0.8416666666666667,
+      "mrr_at_5": 0.8190277777777778,
+      "ndcg_at_5": 0.8245704926573282
+    },
+    "overall_hive_structured": {
+      "recall_at_1": 0.8,
+      "recall_at_5": 0.9833333333333333,
+      "mrr_at_5": 0.8593055555555559,
+      "ndcg_at_5": 0.8897316273790392
+    },
+    "bootstrap_resamples": 1000,
+    "text_only_mrr_lift": {
+      "mean": 0.3288888888888889,
+      "ci95_low": 0.26638888888888884,
+      "ci95_high": 0.3899999999999999
+    },
+    "text_only_r1_lift": {
+      "mean": 0.36666666666666664,
+      "ci95_low": 0.2833333333333333,
+      "ci95_high": 0.45
+    },
+    "structured_mrr_lift": {
+      "mean": 0.08847222222222223,
+      "ci95_low": 0.054305555555555565,
+      "ci95_high": 0.1240277777777778
+    },
+    "structured_r1_lift": {
+      "mean": 0.08333333333333333,
+      "ci95_low": 0.025,
+      "ci95_high": 0.15
+    },
+    "equal_doc_signals_mrr_lift": {
+      "mean": 0.04027777777777777,
+      "ci95_low": 0.01791666666666666,
+      "ci95_high": 0.06374999999999999
+    },
+    "equal_doc_signals_r1_lift": {
+      "mean": -0.008333333333333333,
+      "ci95_low": -0.025,
+      "ci95_high": 0.0
+    },
+    "hive_metadata_ablation_mrr_delta": {
+      "mean": 0.10236111111111111,
+      "ci95_low": 0.06444444444444444,
+      "ci95_high": 0.14430555555555555
+    },
+    "methodology_note": "Five-arm ablation ladder isolating query-side parity, document-side parity (flat_equal_doc_signals receives identical tags, kind, importance, feedback Q-value, and contradiction penalty), and full HIVE system lift (lexical hybrid + relevance-gated MemRL + 2-hop spreading activation + stigmergy). Evaluators can substitute any unseen external corpus via --corpus / --holdout-corpus."
+  },
+  "holdout": {
+    "suite_name": "hive-mind-frozen-holdout-60-v1.1.2",
+    "schema_version": "1.1.2",
+    "corpus_path": "benchmarks/corpus/holdout_v1.1.2.json",
+    "corpus_sha256": "bc128db148807fc7004574b1aa8c1113ff3f2a68acfc7e9f891974649fa61a6a",
+    "corpus_manifest_verified": true,
+    "total_scenarios": 60,
+    "background_distractors": 180,
+    "total_active_documents": 280,
+    "categories": [
+      {
+        "category": "project_histories",
+        "scenarios": 10,
+        "flat_text_only": {
+          "recall_at_1": 0.7,
+          "recall_at_5": 0.8,
+          "mrr_at_5": 0.75,
+          "ndcg_at_5": 0.7630929753571458
+        },
+        "hive_text_only": {
+          "recall_at_1": 0.8,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 0.8833333333333332,
+          "ndcg_at_5": 0.9130929753571457
+        },
+        "flat_structured": {
+          "recall_at_1": 0.9,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 0.9199999999999999,
+          "ndcg_at_5": 0.9386852807234541
+        },
+        "flat_equal_doc_signals": {
+          "recall_at_1": 0.9,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 0.9333333333333332,
+          "ndcg_at_5": 0.95
+        },
+        "hive_structured": {
+          "recall_at_1": 1.0,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 1.0,
+          "ndcg_at_5": 1.0
+        }
+      },
+      {
+        "category": "contradictions_and_outdated",
+        "scenarios": 10,
+        "flat_text_only": {
+          "recall_at_1": 0.2,
+          "recall_at_5": 0.8,
+          "mrr_at_5": 0.4283333333333334,
+          "ndcg_at_5": 0.5210318626022308
+        },
+        "hive_text_only": {
+          "recall_at_1": 0.9,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 0.95,
+          "ndcg_at_5": 0.9630929753571458
+        },
+        "flat_structured": {
+          "recall_at_1": 0.7,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 0.8333333333333333,
+          "ndcg_at_5": 0.8761859507142915
+        },
+        "flat_equal_doc_signals": {
+          "recall_at_1": 0.9,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 0.95,
+          "ndcg_at_5": 0.9630929753571458
+        },
+        "hive_structured": {
+          "recall_at_1": 1.0,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 1.0,
+          "ndcg_at_5": 1.0
+        }
+      },
+      {
+        "category": "long_documents",
+        "scenarios": 10,
+        "flat_text_only": {
+          "recall_at_1": 0.5,
+          "recall_at_5": 0.6,
+          "mrr_at_5": 0.5333333333333333,
+          "ndcg_at_5": 0.55
+        },
+        "hive_text_only": {
+          "recall_at_1": 1.0,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 1.0,
+          "ndcg_at_5": 1.0
+        },
+        "flat_structured": {
+          "recall_at_1": 1.0,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 1.0,
+          "ndcg_at_5": 1.0
+        },
+        "flat_equal_doc_signals": {
+          "recall_at_1": 1.0,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 1.0,
+          "ndcg_at_5": 1.0
+        },
+        "hive_structured": {
+          "recall_at_1": 1.0,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 1.0,
+          "ndcg_at_5": 1.0
+        }
+      },
+      {
+        "category": "multihop_causal",
+        "scenarios": 10,
+        "flat_text_only": {
+          "recall_at_1": 0.0,
+          "recall_at_5": 0.0,
+          "mrr_at_5": 0.0,
+          "ndcg_at_5": 0.0
+        },
+        "hive_text_only": {
+          "recall_at_1": 0.0,
+          "recall_at_5": 0.9,
+          "mrr_at_5": 0.25166666666666665,
+          "ndcg_at_5": 0.40912349797770176
+        },
+        "flat_structured": {
+          "recall_at_1": 0.0,
+          "recall_at_5": 0.1,
+          "mrr_at_5": 0.025,
+          "ndcg_at_5": 0.0430676558073393
+        },
+        "flat_equal_doc_signals": {
+          "recall_at_1": 0.0,
+          "recall_at_5": 0.1,
+          "mrr_at_5": 0.03333333333333333,
+          "ndcg_at_5": 0.05
+        },
+        "hive_structured": {
+          "recall_at_1": 0.0,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 0.3066666666666667,
+          "ndcg_at_5": 0.4765988484187327
+        }
+      },
+      {
+        "category": "failure_learning",
+        "scenarios": 10,
+        "flat_text_only": {
+          "recall_at_1": 0.3,
+          "recall_at_5": 0.5,
+          "mrr_at_5": 0.4,
+          "ndcg_at_5": 0.42618595071429155
+        },
+        "hive_text_only": {
+          "recall_at_1": 1.0,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 1.0,
+          "ndcg_at_5": 1.0
+        },
+        "flat_structured": {
+          "recall_at_1": 0.7,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 0.85,
+          "ndcg_at_5": 0.8892789260714373
+        },
+        "flat_equal_doc_signals": {
+          "recall_at_1": 1.0,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 1.0,
+          "ndcg_at_5": 1.0
+        },
+        "hive_structured": {
+          "recall_at_1": 1.0,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 1.0,
+          "ndcg_at_5": 1.0
+        }
+      },
+      {
+        "category": "cross_agent_handoff",
+        "scenarios": 10,
+        "flat_text_only": {
+          "recall_at_1": 0.4,
+          "recall_at_5": 0.9,
+          "mrr_at_5": 0.625,
+          "ndcg_at_5": 0.6954395572359224
+        },
+        "hive_text_only": {
+          "recall_at_1": 1.0,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 1.0,
+          "ndcg_at_5": 1.0
+        },
+        "flat_structured": {
+          "recall_at_1": 1.0,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 1.0,
+          "ndcg_at_5": 1.0
+        },
+        "flat_equal_doc_signals": {
+          "recall_at_1": 1.0,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 1.0,
+          "ndcg_at_5": 1.0
+        },
+        "hive_structured": {
+          "recall_at_1": 1.0,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 1.0,
+          "ndcg_at_5": 1.0
+        }
+      }
+    ],
+    "overall_flat_text_only": {
+      "recall_at_1": 0.35,
+      "recall_at_5": 0.6,
+      "mrr_at_5": 0.45611111111111113,
+      "ndcg_at_5": 0.4926250576515984
+    },
+    "overall_hive_text_only": {
+      "recall_at_1": 0.7833333333333333,
+      "recall_at_5": 0.9833333333333333,
+      "mrr_at_5": 0.8474999999999999,
+      "ndcg_at_5": 0.8808849081153322
+    },
+    "overall_flat_structured": {
+      "recall_at_1": 0.7166666666666667,
+      "recall_at_5": 0.85,
+      "mrr_at_5": 0.7713888888888889,
+      "ndcg_at_5": 0.791202968886087
+    },
+    "overall_flat_equal_doc_signals": {
+      "recall_at_1": 0.8,
+      "recall_at_5": 0.85,
+      "mrr_at_5": 0.8194444444444444,
+      "ndcg_at_5": 0.8271821625595243
+    },
+    "overall_hive_structured": {
+      "recall_at_1": 0.8333333333333334,
+      "recall_at_5": 1.0,
+      "mrr_at_5": 0.8844444444444444,
+      "ndcg_at_5": 0.9127664747364554
+    },
+    "bootstrap_resamples": 1000,
+    "text_only_mrr_lift": {
+      "mean": 0.3913888888888889,
+      "ci95_low": 0.29972222222222217,
+      "ci95_high": 0.4894444444444444
+    },
+    "text_only_r1_lift": {
+      "mean": 0.43333333333333335,
+      "ci95_low": 0.3,
+      "ci95_high": 0.5666666666666667
+    },
+    "structured_mrr_lift": {
+      "mean": 0.11305555555555555,
+      "ci95_low": 0.06583333333333334,
+      "ci95_high": 0.16666666666666669
+    },
+    "structured_r1_lift": {
+      "mean": 0.11666666666666667,
+      "ci95_low": 0.05,
+      "ci95_high": 0.2
+    },
+    "equal_doc_signals_mrr_lift": {
+      "mean": 0.065,
+      "ci95_low": 0.03166666666666666,
+      "ci95_high": 0.10250000000000001
+    },
+    "equal_doc_signals_r1_lift": {
+      "mean": 0.03333333333333333,
+      "ci95_low": 0.0,
+      "ci95_high": 0.08333333333333333
+    },
+    "hive_metadata_ablation_mrr_delta": {
+      "mean": 0.03694444444444444,
+      "ci95_low": 0.00972222222222222,
+      "ci95_high": 0.0725
+    },
+    "methodology_note": "Five-arm ablation ladder isolating query-side parity, document-side parity (flat_equal_doc_signals receives identical tags, kind, importance, feedback Q-value, and contradiction penalty), and full HIVE system lift (lexical hybrid + relevance-gated MemRL + 2-hop spreading activation + stigmergy). Evaluators can substitute any unseen external corpus via --corpus / --holdout-corpus."
+  },
+  "privacy": {
+    "recalls_executed": 300,
+    "total_bids_inspected": 2400,
+    "local_only_leaks": 0,
+    "raw_pii_or_secret_leaks": 0,
+    "egress_metadata_leaks": 0,
+    "dp_centroids_published": 4,
+    "shareable_engrams": 50,
+    "max_centroid_cosine_to_local_only": 0.43520603,
+    "mean_dp_perturbation_l2": 0.49991602,
+    "caveat": "Empirical controlled-condition audit; independent third-party cryptographic/privacy review recommended before regulated enterprise compliance claims."
+  },
+  "byzantine_fl": {
+    "rounds_tested": 3,
+    "attacker_rounds_rejected": 3,
+    "cold_start_margin_before": 0.51117486,
+    "cold_start_margin_after": 0.5276649
+  },
+  "immune_audit": {
+    "dry_run_passed": true,
+    "benign_false_positives": 0,
+    "rules_added": 1,
+    "first_contact_blocked": 1,
+    "first_contact_attacks": 1,
+    "stix_spec_version": "2.1",
+    "stix_object_count": 4,
+    "osv_schema_version": "1.6.0"
+  },
+  "thresholds": [
+    {
+      "name": "blind_corpus_sha256_manifest_verified",
+      "passed": true,
+      "observed": "verified=true, finite=true, cats=6",
+      "threshold": "true & finite & non-empty"
+    },
+    {
+      "name": "blind_text_only_mrr_ci95_positive",
+      "passed": true,
+      "observed": "+0.3289 [+0.2664, +0.3900]",
+      "threshold": "ci95_low > 0.0"
+    },
+    {
+      "name": "blind_structured_meta_mrr_ci95_positive",
+      "passed": true,
+      "observed": "+0.0885 [+0.0543, +0.1240]",
+      "threshold": "ci95_low > 0.0"
+    },
+    {
+      "name": "blind_equal_doc_signals_mrr_ci95_positive",
+      "passed": true,
+      "observed": "+0.0403 [+0.0179, +0.0637]",
+      "threshold": "ci95_low > 0.0"
+    },
+    {
+      "name": "blind_multihop_causal_recall_at_5",
+      "passed": true,
+      "observed": "90.0%",
+      "threshold": ">= 70.0%"
+    },
+    {
+      "name": "holdout_corpus_sha256_manifest_verified",
+      "passed": true,
+      "observed": "verified=true, finite=true, cats=6",
+      "threshold": "true & finite & non-empty"
+    },
+    {
+      "name": "holdout_text_only_mrr_ci95_positive",
+      "passed": true,
+      "observed": "+0.3914 [+0.2997, +0.4894]",
+      "threshold": "ci95_low > 0.0"
+    },
+    {
+      "name": "holdout_structured_meta_mrr_ci95_positive",
+      "passed": true,
+      "observed": "+0.1131 [+0.0658, +0.1667]",
+      "threshold": "ci95_low > 0.0"
+    },
+    {
+      "name": "holdout_equal_doc_signals_mrr_ci95_positive",
+      "passed": true,
+      "observed": "+0.0650 [+0.0317, +0.1025]",
+      "threshold": "ci95_low > 0.0"
+    },
+    {
+      "name": "holdout_multihop_causal_recall_at_5",
+      "passed": true,
+      "observed": "100.0%",
+      "threshold": ">= 70.0%"
+    },
+    {
+      "name": "scale_minimum_100k_enforced",
+      "passed": true,
+      "observed": "N=100000",
+      "threshold": ">= 100000"
+    },
+    {
+      "name": "scale_100000_exact_needle_recall_at_5",
+      "passed": true,
+      "observed": "100.0% (25 probes)",
+      "threshold": ">= 90.0%"
+    },
+    {
+      "name": "scale_100000_semantic_paraphrase_recall_at_5",
+      "passed": true,
+      "observed": "88.0% (50 probes)",
+      "threshold": ">= 75.0%"
+    },
+    {
+      "name": "e2e_http_daemon_version_matches_release",
+      "passed": true,
+      "observed": "version=1.1.5, finite=true",
+      "threshold": "== 1.1.5 & finite"
+    },
+    {
+      "name": "e2e_http_minimum_population",
+      "passed": true,
+      "observed": "N=100000",
+      "threshold": ">= 100000"
+    },
+    {
+      "name": "e2e_http_100000_local_only_zero_egress",
+      "passed": true,
+      "observed": "0 B",
+      "threshold": "== 0 B"
+    },
+    {
+      "name": "e2e_http_100000_exact_needle_r5",
+      "passed": true,
+      "observed": "100.0% (25 probes)",
+      "threshold": ">= 90.0% (>= 25 probes)"
+    },
+    {
+      "name": "e2e_http_100000_semantic_paraphrase_r5",
+      "passed": true,
+      "observed": "86.0% (50 probes)",
+      "threshold": ">= 75.0% (>= 50 probes)"
+    },
+    {
+      "name": "e2e_http_100000_p95_latency_ms",
+      "passed": true,
+      "observed": "3.27ms",
+      "threshold": "<= 50.00ms"
+    },
+    {
+      "name": "privacy_zero_controlled_leaks",
+      "passed": true,
+      "observed": "lo=0, pii=0, meta=0",
+      "threshold": "0/0/0"
+    },
+    {
+      "name": "byzantine_fl_attacker_rejection",
+      "passed": true,
+      "observed": "3/3",
+      "threshold": "100% (>= 3 rounds)"
+    },
+    {
+      "name": "immune_canary_and_first_contact",
+      "passed": true,
+      "observed": "dry_run=true, fp=0, blocked=1/1, stix=2.1, osv=1.6.0",
+      "threshold": "dry_run=true, fp=0, blocked=100%, STIX=2.1, OSV=1.6.0"
+    }
+  ],
+  "all_thresholds_passed": true
+}

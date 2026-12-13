@@ -185,14 +185,106 @@ jobs:
           sha256sum "evidence-${TAG}.json" > "evidence-${TAG}.json.sha256"
           cat *.sha256 | sort > SHA256SUMS.txt
           cat SHA256SUMS.txt
-          # Create as DRAFT first so public release NEVER appears before all 6 assets are uploaded!
-          if ! gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
-            gh release create "$TAG" --repo "${{ github.repository }}" --target "$IMMUTABLE_SHA" --title "HIVE MIND ${TAG}" --generate-notes --draft
+          # Refuse to mutate any already-published release!
+          if gh release view "$TAG" --repo "${{ github.repository }}" --json isDraft >/tmp/rel_state.json 2>/dev/null; then
+            IS_DRAFT=$(python3 -c 'import json; print("true" if json.load(open("/tmp/rel_state.json")).get("isDraft") else "false")')
+            if [ "$IS_DRAFT" != "true" ]; then
+              echo "ERROR: Refusing to mutate already-published release ${TAG}!" >&2
+              exit 1
+            fi
+            echo "Existing draft release found for ${TAG}; updating draft assets before atomic publication."
+          else
+            CI_RUN_ID="${{ needs.verify-ci-green.outputs.ci_run_id }}"
+            cat > /tmp/release_notes.md <<EOF
+          # HIVE MIND ${TAG}
+
+          - **Verified Immutable Commit (\`main\`):** \`${IMMUTABLE_SHA}\`
+          - **Exact-Commit \`main\` CI (\`.github/workflows/ci.yml\`):** [Run \`${CI_RUN_ID}\`](https://github.com/${{ github.repository }}/actions/runs/${CI_RUN_ID}) — passed strictly before release publication
+          - **Pre-Publication Verification:** All 3 platform archives built from \`${IMMUTABLE_SHA}\`, full mathematical + canonical-threshold evidence contract validated (\`test-evidence-validator.py\`, \`validate-evidence.py\`, \`verify-checkpoint.py\`), draft assets re-downloaded and SHA-256-verified byte-for-byte, and published Linux x86_64 binary smoke-executed prior to publishing.
+
+          ## Failure-Propagating Version-Pinned Install
+          \`\`\`bash
+          curl -fsSL https://github.com/${{ github.repository }}/releases/download/${TAG}/install.sh -o install.sh \\
+            && curl -fsSL https://github.com/${{ github.repository }}/releases/download/${TAG}/SHA256SUMS.txt -o SHA256SUMS.txt \\
+            && grep " install.sh\$" SHA256SUMS.txt | (command -v sha256sum >/dev/null && sha256sum -c - || shasum -a 256 -c -) \\
+            && bash install.sh --version ${TAG}
+          \`\`\`
+          EOF
+            sed -i 's/^          //' /tmp/release_notes.md
+            gh release create "$TAG" --repo "${{ github.repository }}" --target "$IMMUTABLE_SHA" --title "HIVE MIND ${TAG}" --notes-file /tmp/release_notes.md --draft
           fi
+
           gh release upload "$TAG" --repo "${{ github.repository }}" --clobber *.tar.gz install.sh "evidence-${TAG}.json" SHA256SUMS.txt
-          ASSET_COUNT=$(gh release view "$TAG" --repo "${{ github.repository }}" --json assets --jq '.assets | length')
-          if [ "$ASSET_COUNT" -lt 6 ]; then
-            echo "ERROR: Expected >= 6 uploaded release assets before publishing, got ${ASSET_COUNT}" >&2
-            exit 1
-          fi
+
+          # Re-download EVERY draft asset from GitHub, verify exact 6-file set, byte-for-byte SHA-256 digests,
+          # 3-platform binary headers, AND smoke-execute the downloaded Linux x86_64 binary BEFORE publishing!
+          VERIFY_DIR="/tmp/verify-draft-${TAG}"
+          rm -rf "$VERIFY_DIR"
+          mkdir -p "$VERIFY_DIR"
+          gh release download "$TAG" --repo "${{ github.repository }}" --dir "$VERIFY_DIR"
+          python3 - "$TAG" "$EXPECTED_VER" "$VERIFY_DIR" "$(pwd)/SHA256SUMS.txt" <<'PY'
+          import json, os, socket, subprocess, sys, tarfile, time, urllib.request
+          tag, ver, vdir, local_sums = sys.argv[1:5]
+          expected = {
+              f"hived-{tag}-darwin-arm64.tar.gz",
+              f"hived-{tag}-darwin-x86_64.tar.gz",
+              f"hived-{tag}-linux-x86_64.tar.gz",
+              "install.sh",
+              f"evidence-{tag}.json",
+              "SHA256SUMS.txt",
+          }
+          actual = set(os.listdir(vdir))
+          assert actual == expected, f"Exact asset set mismatch: expected {sorted(expected)}, got {sorted(actual)}"
+          assert open(os.path.join(vdir, "SHA256SUMS.txt"), "rb").read() == open(local_sums, "rb").read(), "Remote SHA256SUMS.txt differs from local!"
+          subprocess.check_call(["sha256sum", "-c", "SHA256SUMS.txt"], cwd=vdir)
+          magic = {
+              "darwin-arm64": ("Mach-O", "arm64"),
+              "darwin-x86_64": ("Mach-O", "x86_64"),
+              "linux-x86_64": ("ELF", "x86-64"),
+          }
+          linux_bin = None
+          for plat, (fmt, arch) in magic.items():
+              out_d = os.path.join(vdir, f"ext-{plat}")
+              os.makedirs(out_d)
+              with tarfile.open(os.path.join(vdir, f"hived-{tag}-{plat}.tar.gz"), "r:gz") as tf:
+                  with tf.extractfile(tf.getmember("hived")) as src, open(os.path.join(out_d, "hived"), "wb") as dst:
+                      dst.write(src.read())
+              bp = os.path.join(out_d, "hived")
+              os.chmod(bp, 0o755)
+              fout = subprocess.check_output(["file", bp], text=True).strip()
+              assert fmt in fout and arch in fout, f"Unexpected binary header for {plat}: {fout}"
+              if plat == "linux-x86_64":
+                  linux_bin = bp
+          ver_str = subprocess.check_output([linux_bin, "--version"], text=True).strip()
+          assert ver_str == f"hived {ver}", f"Downloaded Linux binary version mismatch: {ver_str}"
+          with socket.socket() as s:
+              s.bind(("127.0.0.1", 0))
+              port = s.getsockname()[1]
+          proc = subprocess.Popen(
+              [linux_bin, "--node-id", "draft-smoke", "--host", "127.0.0.1", "--port", str(port),
+               "--db", os.path.join(vdir, "smoke.db"), "--federation-mode", "local-only"],
+              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+          )
+          try:
+              ok = False
+              for _ in range(60):
+                  try:
+                      with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=1) as r:
+                          h = json.loads(r.read().decode())
+                          if h.get("ok") is True and h.get("service") == "hived" and h.get("version") == ver:
+                              ok = True
+                              break
+                  except Exception:
+                      time.sleep(0.1)
+              assert ok, "Downloaded Linux hived failed /health smoke check"
+              with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/federation/consent", timeout=2) as r:
+                  c = json.loads(r.read().decode())
+                  assert c["mode"] == "local_only" and c["allow_peer_recall"] is False, c
+          finally:
+              proc.terminate()
+              proc.wait(timeout=10)
+          print(f"Pre-publication draft verification PASSED: exact 6 assets, SHA256SUMS OK, 3 platform headers OK, live Linux hived {ver} healthy!")
+          PY
+
+          # Atomically publish the verified draft release
           gh release edit "$TAG" --repo "${{ github.repository }}" --draft=false --latest

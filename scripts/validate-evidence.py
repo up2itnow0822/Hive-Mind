@@ -1,21 +1,38 @@
 #!/usr/bin/env python3
-"""Fail-closed validator for HIVE MIND release benchmark evidence bundles.
+"""Fail-closed mathematical & schema contract validator for HIVE MIND benchmark evidence bundles.
 
-Independently validates:
-- Full schema & strict finite numeric/probability bounds ([0, 1] for recall/MRR/NDCG,
-  ordered latencies p50 <= p95 <= p99, positive QPS/startup).
-- Exact crate_version & e2e_http.hived_version equality.
-- Distinct corpus roles (blind_v1.1.1.json vs holdout_v1.1.2.json) verified against MANIFEST.sha256.
-- Valid bootstrap confidence interval ordering (ci95_low <= mean <= ci95_high) across all intervals.
-- Every category & 5-arm ablation probability bound and compulsory multihop_causal stratum.
-- Complete threshold entry fields (name, passed, non-empty observed, non-empty threshold) AND
-  independent recomputation of EVERY mandatory threshold verdict from raw observed metrics.
+Enforces the complete underlying evidence contract rather than ad-hoc special cases:
+1. Strict environment & cardinality contract (exact release version, build profile, positive
+   logical CPUs, scale/E2E targets, warmup & measured query counts, probe counts; booleans never
+   accepted as integers).
+2. Complete prescribed scale ladder ([1000, 10000, 50000, 100000] minimum, strictly increasing),
+   ordered latencies (0 < p50 <= p95 <= p99 <= max), Markov median-to-QPS & max-to-QPS physics
+   bounds, exact measured_queries & probe counts, and discrete binary probe quantization
+   (recall * probes must be an exact integer).
+3. Complete E2E HTTP contract (exact hived_version, persisted_engrams >= min_e2e_n matching
+   environment.e2e_n, ordered latencies & QPS physics bounds, discrete binary probe quantization,
+   exact local_only_egress_bytes == 0).
+4. Ground-truth disk corpus reconciliation (SHA-256 verified against MANIFEST.sha256 AND parsed on
+   disk): exact unique category coverage (zero missing, zero extra, zero duplicates), exact
+   per-category and aggregate scenario-count equality, all 5 mandatory comparison arms on every
+   category and overall, exact mathematical retrieval inequalities on every arm
+   (R@1 <= R@5, R@1 + 0.2*(R@5-R@1) <= MRR@5 <= R@1 + 0.5*(R@5-R@1),
+    R@1 + (1/log2(6))*(R@5-R@1) <= NDCG@5 <= R@1 + (1/log2(3))*(R@5-R@1), MRR@5 <= NDCG@5,
+    discrete R@1/R@5 scenario quantization & 60*S*MRR@5 quantization), exact weighted aggregate
+   recomputation from category observations (all 40 metrics <= 1e-6), and all 7 mandatory
+   bootstrap lift/ablation intervals with valid bounds & exact arm-difference mean equality.
+5. Complete required privacy, Byzantine FL, and Digital Immune audit sections (no missing-as-zero).
+6. Exact canonical threshold set AND exact (passed, observed, threshold) triple reconciliation
+   derived from typed raw observations for every one of the 22 mandatory thresholds.
 
 Usage:
-  python3 scripts/validate-evidence.py <evidence.json> <expected_version> [--manifest benchmarks/MANIFEST.sha256] [--min-e2e-n 100000]
+  python3 scripts/validate-evidence.py <evidence.json> <expected_version> \
+      [--manifest benchmarks/MANIFEST.sha256] [--min-e2e-n 100000]
 """
 
 import argparse
+from collections import Counter
+import hashlib
 import json
 import math
 import os
@@ -23,6 +40,41 @@ import sys
 
 EXPECTED_BLIND_KEY = "corpus/blind_v1.1.1.json"
 EXPECTED_HOLDOUT_KEY = "corpus/holdout_v1.1.2.json"
+PRESCRIBED_SCALE_LADDER = (1_000, 10_000, 50_000, 100_000)
+MANDATORY_ARMS = (
+    "flat_text_only",
+    "hive_text_only",
+    "flat_structured",
+    "flat_equal_doc_signals",
+    "hive_structured",
+)
+MANDATORY_OVERALL_ARMS = (
+    "overall_flat_text_only",
+    "overall_hive_text_only",
+    "overall_flat_structured",
+    "overall_flat_equal_doc_signals",
+    "overall_hive_structured",
+)
+MANDATORY_CI_KEYS = (
+    "text_only_mrr_lift",
+    "text_only_r1_lift",
+    "structured_mrr_lift",
+    "structured_r1_lift",
+    "equal_doc_signals_mrr_lift",
+    "equal_doc_signals_r1_lift",
+    "hive_metadata_ablation_mrr_delta",
+)
+LIFT_ARM_PAIRS = (
+    ("text_only_mrr_lift", "overall_hive_text_only", "overall_flat_text_only", "mrr_at_5"),
+    ("text_only_r1_lift", "overall_hive_text_only", "overall_flat_text_only", "recall_at_1"),
+    ("structured_mrr_lift", "overall_hive_structured", "overall_flat_structured", "mrr_at_5"),
+    ("structured_r1_lift", "overall_hive_structured", "overall_flat_structured", "recall_at_1"),
+    ("equal_doc_signals_mrr_lift", "overall_hive_structured", "overall_flat_equal_doc_signals", "mrr_at_5"),
+    ("equal_doc_signals_r1_lift", "overall_hive_structured", "overall_flat_equal_doc_signals", "recall_at_1"),
+    ("hive_metadata_ablation_mrr_delta", "overall_hive_structured", "overall_hive_text_only", "mrr_at_5"),
+)
+INV_LOG2_6 = 1.0 / math.log2(6.0)
+INV_LOG2_3 = 1.0 / math.log2(3.0)
 
 
 def is_exact_int(val) -> bool:
@@ -37,11 +89,30 @@ def is_probability(val) -> bool:
     return is_finite_number(val) and 0.0 <= val <= 1.0
 
 
+def is_nonempty_str(val) -> bool:
+    return isinstance(val, str) and bool(val.strip())
+
+
+def is_quantized_fraction(prob: float, count: int, tol: float = 1e-6) -> bool:
+    if not (is_probability(prob) and is_exact_int(count) and count > 0):
+        return False
+    hits = prob * count
+    return abs(hits - round(hits)) <= tol
+
+
 def normalize_manifest_key(path_str: str) -> str:
     norm = path_str.replace("\\", "/").lstrip("./")
     if norm.startswith("benchmarks/"):
         norm = norm[len("benchmarks/"):]
     return norm
+
+
+def sha256_file(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def load_manifest(manifest_path: str) -> dict:
@@ -57,9 +128,33 @@ def load_manifest(manifest_path: str) -> dict:
     return expected
 
 
+def load_corpus_specs(benchmarks_dir: str, manifest: dict) -> dict:
+    """Load exact scenario counts & per-category counts from SHA-256-verified corpus files on disk."""
+    specs = {}
+    for key in (EXPECTED_BLIND_KEY, EXPECTED_HOLDOUT_KEY):
+        full = os.path.join(benchmarks_dir, key)
+        if not os.path.isfile(full):
+            continue
+        actual_sha = sha256_file(full)
+        if manifest and manifest.get(key) and actual_sha != manifest[key]:
+            raise ValueError(
+                f"On-disk corpus '{key}' SHA-256 mismatch: expected {manifest[key]}, got {actual_sha}"
+            )
+        with open(full, "r", encoding="utf-8") as f:
+            corpus_json = json.load(f)
+        scenarios = corpus_json.get("scenarios", [])
+        cat_counts = dict(Counter(s["category"] for s in scenarios))
+        specs[key] = {
+            "sha256": actual_sha,
+            "total_scenarios": len(scenarios),
+            "category_counts": cat_counts,
+        }
+    return specs
+
+
 def validate_ci(ci, label: str, errors: list):
     if not isinstance(ci, dict):
-        errors.append(f"{label} must be an object")
+        errors.append(f"{label} missing or not an object")
         return
     for k in ("mean", "ci95_low", "ci95_high"):
         if not is_finite_number(ci.get(k)):
@@ -74,17 +169,95 @@ def validate_ci(ci, label: str, errors: list):
         errors.append(f"{label} mean ({mean}) falls outside [ci95_low={lo}, ci95_high={hi}]")
 
 
-def validate_arm(arm, label: str, errors: list):
+def validate_arm(arm, label: str, scenario_count, errors: list):
     if not isinstance(arm, dict):
-        errors.append(f"{label} must be an object")
+        errors.append(f"{label} missing or not an object")
         return
     for k in ("recall_at_1", "recall_at_5", "mrr_at_5", "ndcg_at_5"):
         v = arm.get(k)
         if not is_probability(v):
             errors.append(f"{label}.{k} must be a finite probability in [0, 1], got {v!r}")
-    if is_probability(arm.get("recall_at_1")) and is_probability(arm.get("recall_at_5")):
-        if arm["recall_at_1"] > arm["recall_at_5"] + 1e-9:
-            errors.append(f"{label}.recall_at_1 ({arm['recall_at_1']}) cannot exceed recall_at_5 ({arm['recall_at_5']})")
+    if not all(is_probability(arm.get(k)) for k in ("recall_at_1", "recall_at_5", "mrr_at_5", "ndcg_at_5")):
+        return
+
+    r1, r5, mrr, ndcg = arm["recall_at_1"], arm["recall_at_5"], arm["mrr_at_5"], arm["ndcg_at_5"]
+    if r1 > r5 + 1e-9:
+        errors.append(f"{label}.recall_at_1 ({r1}) cannot exceed recall_at_5 ({r5})")
+
+    # Exact single-target top-5 retrieval inequalities:
+    # Rank-1 hits contribute 1.0; Rank 2..5 hits contribute in [1/5, 1/2] for MRR@5
+    # and in [1/log2(6), 1/log2(3)] for NDCG@5; and 1/r <= 1/log2(r+1) for all r in 1..5.
+    mrr_lo = r1 + 0.2 * max(0.0, r5 - r1)
+    mrr_hi = r1 + 0.5 * max(0.0, r5 - r1)
+    if mrr < mrr_lo - 1e-6 or mrr > mrr_hi + 1e-6:
+        errors.append(
+            f"{label}.mrr_at_5 ({mrr}) mathematically impossible for R@1={r1}, R@5={r5} "
+            f"(valid range [{mrr_lo:.6f}, {mrr_hi:.6f}])"
+        )
+    ndcg_lo = r1 + INV_LOG2_6 * max(0.0, r5 - r1)
+    ndcg_hi = r1 + INV_LOG2_3 * max(0.0, r5 - r1)
+    if ndcg < ndcg_lo - 1e-6 or ndcg > ndcg_hi + 1e-6:
+        errors.append(
+            f"{label}.ndcg_at_5 ({ndcg}) mathematically impossible for R@1={r1}, R@5={r5} "
+            f"(valid range [{ndcg_lo:.6f}, {ndcg_hi:.6f}])"
+        )
+    if mrr > ndcg + 1e-6:
+        errors.append(f"{label}.mrr_at_5 ({mrr}) cannot exceed ndcg_at_5 ({ndcg})")
+    gap_r25 = max(0.0, r5 - r1)
+    # Exact gap theorem: for every rank r in {2,3,4,5}, (1/log2(r+1) - 1/r) lies in [0.130929, 0.186853].
+    min_gap = (INV_LOG2_3 - 0.5) * gap_r25
+    max_gap = (INV_LOG2_6 - 0.2) * gap_r25
+    if (ndcg - mrr) < min_gap - 1e-5 or (ndcg - mrr) > max_gap + 1e-5:
+        errors.append(
+            f"{label} ndcg_at_5 - mrr_at_5 ({ndcg - mrr:.6f}) violates rank-2..5 discount gap "
+            f"[{min_gap:.6f}, {max_gap:.6f}] for (R@5 - R@1)={gap_r25:.6f}"
+        )
+
+    # Discrete scenario-count quantization checks
+    if is_exact_int(scenario_count) and scenario_count > 0:
+        if not is_quantized_fraction(r1, scenario_count):
+            errors.append(
+                f"{label}.recall_at_1 ({r1}) is not an integer multiple of 1/{scenario_count} "
+                f"({r1 * scenario_count:.4f} hits)"
+            )
+        if not is_quantized_fraction(r5, scenario_count):
+            errors.append(
+                f"{label}.recall_at_5 ({r5}) is not an integer multiple of 1/{scenario_count} "
+                f"({r5 * scenario_count:.4f} hits)"
+            )
+        # Since every reciprocal rank in {0, 1, 1/2, 1/3, 1/4, 1/5} is a multiple of 1/60:
+        mrr_scaled = mrr * 60.0 * scenario_count
+        if abs(mrr_scaled - round(mrr_scaled)) > 1e-3:
+            errors.append(
+                f"{label}.mrr_at_5 ({mrr}) is not a valid reciprocal-rank mean over {scenario_count} scenarios"
+            )
+
+
+def validate_latency_and_qps(
+    p50, p95, p99, max_ms, qps, label: str, errors: list
+):
+    for k, v in (("p50_ms", p50), ("p95_ms", p95), ("p99_ms", p99), ("max_ms", max_ms), ("qps", qps)):
+        if not is_finite_number(v) or v <= 0.0:
+            errors.append(f"{label}.{k} must be finite > 0, got {v!r}")
+    if not all(is_finite_number(v) and v > 0.0 for v in (p50, p95, p99, max_ms, qps)):
+        return
+    if p50 > p95 + 1e-9 or p95 > p99 + 1e-9 or p99 > max_ms + 1e-9:
+        errors.append(
+            f"{label} latency percentiles out of order: p50={p50} p95={p95} p99={p99} max={max_ms}"
+        )
+    # Physics bounds for sequential measured queries:
+    # - Median theorem (Markov): at least 50% of samples >= p50 => mean_ms >= 0.5 * p50 => qps <= 2000 / p50.
+    # - Upper bound: every sample <= max_ms => mean_ms <= max_ms (allow 2x wall-clock overhead cushion).
+    max_physical_qps = 2000.0 / p50
+    min_physical_qps = 500.0 / max_ms
+    if qps > max_physical_qps * 1.05:
+        errors.append(
+            f"{label}.qps ({qps}) violates median latency physics bound (max <= {max_physical_qps:.2f} for p50={p50}ms)"
+        )
+    if qps < min_physical_qps * 0.5:
+        errors.append(
+            f"{label}.qps ({qps}) inconsistent with max_ms ({max_ms}ms; expected >= {min_physical_qps * 0.5:.2f})"
+        )
 
 
 def validate_corpus_section(
@@ -93,17 +266,19 @@ def validate_corpus_section(
     expected_role_key: str,
     min_scenarios: int,
     manifest: dict,
+    corpus_specs: dict,
     errors: list,
-    recomputed: dict,
+    expected_thresholds: dict,
 ):
     if not isinstance(sec, dict):
         errors.append(f"Mandatory section '{name}' missing or not an object")
         return None
     if sec.get("corpus_manifest_verified") is not True:
         errors.append(f"{name}.corpus_manifest_verified must be true")
+
     cpath = sec.get("corpus_path")
     csha = sec.get("corpus_sha256")
-    if not isinstance(cpath, str) or not cpath:
+    if not is_nonempty_str(cpath):
         errors.append(f"{name}.corpus_path missing")
         norm_key = ""
     else:
@@ -122,43 +297,31 @@ def validate_corpus_section(
         elif csha != expected_sha:
             errors.append(f"{name}.corpus_sha256 does not match MANIFEST.sha256 for {expected_role_key}")
 
-    if not is_exact_int(sec.get("total_scenarios")) or sec["total_scenarios"] < min_scenarios:
-        errors.append(f"{name}.total_scenarios must be integer >= {min_scenarios}, got {sec.get('total_scenarios')!r}")
+    disk_spec = corpus_specs.get(expected_role_key) if corpus_specs else None
+    total_scen = sec.get("total_scenarios")
+    if not is_exact_int(total_scen) or total_scen < min_scenarios:
+        errors.append(f"{name}.total_scenarios must be integer >= {min_scenarios}, got {total_scen!r}")
+    elif disk_spec and total_scen != disk_spec["total_scenarios"]:
+        errors.append(
+            f"{name}.total_scenarios ({total_scen}) disagrees with ground-truth corpus on disk ({disk_spec['total_scenarios']})"
+        )
+
     if not is_exact_int(sec.get("bootstrap_resamples")) or sec["bootstrap_resamples"] < 1000:
         errors.append(f"{name}.bootstrap_resamples must be integer >= 1000")
 
-    for arm_key in (
-        "overall_flat_text_only",
-        "overall_hive_text_only",
-        "overall_flat_structured",
-        "overall_flat_equal_doc_signals",
-        "overall_hive_structured",
-    ):
-        validate_arm(sec.get(arm_key), f"{name}.{arm_key}", errors)
+    # Validate all 5 mandatory overall arms
+    for arm_key in MANDATORY_OVERALL_ARMS:
+        validate_arm(sec.get(arm_key), f"{name}.{arm_key}", total_scen, errors)
 
-    for ci_key in (
-        "text_only_mrr_lift",
-        "text_only_r1_lift",
-        "structured_mrr_lift",
-        "structured_r1_lift",
-        "equal_doc_signals_mrr_lift",
-        "equal_doc_signals_r1_lift",
-        "hive_metadata_ablation_mrr_delta",
-    ):
-        if ci_key in sec or ci_key in ("text_only_mrr_lift", "structured_mrr_lift", "equal_doc_signals_mrr_lift"):
+    # Validate ALL 7 mandatory bootstrap lift / ablation intervals (none optional!)
+    for ci_key in MANDATORY_CI_KEYS:
+        if ci_key not in sec:
+            errors.append(f"{name}.{ci_key} is mandatory and missing")
+        else:
             validate_ci(sec.get(ci_key), f"{name}.{ci_key}", errors)
 
-    # Cross-check lift means against overall arm metrics (cannot fabricate lift mean independently)
-    lift_pairs = (
-        ("text_only_mrr_lift", "overall_hive_text_only", "overall_flat_text_only", "mrr_at_5"),
-        ("text_only_r1_lift", "overall_hive_text_only", "overall_flat_text_only", "recall_at_1"),
-        ("structured_mrr_lift", "overall_hive_structured", "overall_flat_structured", "mrr_at_5"),
-        ("structured_r1_lift", "overall_hive_structured", "overall_flat_structured", "recall_at_1"),
-        ("equal_doc_signals_mrr_lift", "overall_hive_structured", "overall_flat_equal_doc_signals", "mrr_at_5"),
-        ("equal_doc_signals_r1_lift", "overall_hive_structured", "overall_flat_equal_doc_signals", "recall_at_1"),
-        ("hive_metadata_ablation_mrr_delta", "overall_hive_structured", "overall_hive_text_only", "mrr_at_5"),
-    )
-    for ci_key, a_key, b_key, metric in lift_pairs:
+    # Cross-check every lift mean against overall arm metrics
+    for ci_key, a_key, b_key, metric in LIFT_ARM_PAIRS:
         ci_obj = sec.get(ci_key)
         a_obj = sec.get(a_key)
         b_obj = sec.get(b_key)
@@ -171,25 +334,87 @@ def validate_corpus_section(
             and is_finite_number(b_obj.get(metric))
         ):
             expected_mean = a_obj[metric] - b_obj[metric]
-            if abs(ci_obj["mean"] - expected_mean) > 1e-4:
+            if abs(ci_obj["mean"] - expected_mean) > 1e-6:
                 errors.append(
                     f"{name}.{ci_key}.mean ({ci_obj['mean']}) disagrees with {a_key}.{metric} - {b_key}.{metric} ({expected_mean})"
                 )
 
+    # Validate unique, complete category coverage & per-category arms + counts
     cats = sec.get("categories")
     if not isinstance(cats, list) or len(cats) == 0:
         errors.append(f"{name}.categories must be a non-empty list")
         return (norm_key, csha)
 
+    seen_cats = {}
+    sum_cat_scenarios = 0
     for idx, cat in enumerate(cats):
-        if not isinstance(cat, dict) or not isinstance(cat.get("category"), str) or not cat["category"]:
+        if not isinstance(cat, dict) or not is_nonempty_str(cat.get("category")):
             errors.append(f"{name}.categories[{idx}] missing valid category name")
             continue
-        for ck in ("flat_text_only", "hive_text_only", "flat_structured", "flat_equal_doc_signals", "hive_structured"):
-            if ck in cat or ck == "hive_structured":
-                validate_arm(cat.get(ck), f"{name}.categories[{cat['category']}].{ck}", errors)
+        cname = cat["category"]
+        if cname in seen_cats:
+            errors.append(f"{name}.categories contains duplicate category '{cname}'")
+            continue
+        c_scen = cat.get("scenarios")
+        if not is_exact_int(c_scen) or c_scen <= 0:
+            errors.append(f"{name}.categories[{cname}].scenarios must be positive int, got {c_scen!r}")
+        else:
+            sum_cat_scenarios += c_scen
+            if disk_spec and cname in disk_spec["category_counts"]:
+                exp_c_scen = disk_spec["category_counts"][cname]
+                if c_scen != exp_c_scen:
+                    errors.append(
+                        f"{name}.categories[{cname}].scenarios ({c_scen}) disagrees with corpus on disk ({exp_c_scen})"
+                    )
+        seen_cats[cname] = cat
+        # ALL FIVE comparison arms are mandatory on EVERY category!
+        for ck in MANDATORY_ARMS:
+            if ck not in cat:
+                errors.append(f"{name}.categories[{cname}] missing mandatory comparison arm '{ck}'")
+            else:
+                validate_arm(cat.get(ck), f"{name}.categories[{cname}].{ck}", c_scen, errors)
 
-    mh = next((c for c in cats if isinstance(c, dict) and c.get("category") == "multihop_causal"), None)
+    if disk_spec:
+        exp_cat_set = set(disk_spec["category_counts"].keys())
+        got_cat_set = set(seen_cats.keys())
+        missing_cats = sorted(exp_cat_set - got_cat_set)
+        extra_cats = sorted(got_cat_set - exp_cat_set)
+        if missing_cats:
+            errors.append(f"{name}.categories missing ground-truth categories: {', '.join(missing_cats)}")
+        if extra_cats:
+            errors.append(f"{name}.categories has unexpected extra categories: {', '.join(extra_cats)}")
+
+    if is_exact_int(total_scen) and sum_cat_scenarios != total_scen:
+        errors.append(
+            f"{name}.total_scenarios ({total_scen}) != sum of category scenarios ({sum_cat_scenarios})"
+        )
+
+    # Recompute ALL 20 overall arm metrics as scenario-weighted average of category observations!
+    if sum_cat_scenarios > 0 and len(seen_cats) == len(cats):
+        for arm_short, arm_overall in zip(MANDATORY_ARMS, MANDATORY_OVERALL_ARMS):
+            ov = sec.get(arm_overall)
+            if not isinstance(ov, dict):
+                continue
+            for metric in ("recall_at_1", "recall_at_5", "mrr_at_5", "ndcg_at_5"):
+                if not is_probability(ov.get(metric)):
+                    continue
+                if all(
+                    isinstance(c.get(arm_short), dict)
+                    and is_probability(c[arm_short].get(metric))
+                    and is_exact_int(c.get("scenarios"))
+                    and c["scenarios"] > 0
+                    for c in seen_cats.values()
+                ):
+                    weighted = sum(
+                        c[arm_short][metric] * c["scenarios"] for c in seen_cats.values()
+                    ) / float(sum_cat_scenarios)
+                    if abs(ov[metric] - weighted) > 1e-6:
+                        errors.append(
+                            f"{name}.{arm_overall}.{metric} ({ov[metric]:.8f}) disagrees with "
+                            f"scenario-weighted category mean ({weighted:.8f})"
+                        )
+
+    mh = seen_cats.get("multihop_causal")
     mh_r5 = None
     if mh is None:
         errors.append(f"{name}.categories missing mandatory 'multihop_causal' category")
@@ -198,35 +423,87 @@ def validate_corpus_section(
         if not is_probability(mh_r5) or mh_r5 < 0.70:
             errors.append(f"{name}.multihop_causal.hive_structured.recall_at_5 must be in [0.70, 1.0], got {mh_r5!r}")
 
-    # Independently recompute all 5 mandatory corpus thresholds from raw observations
-    t_mrr = (sec.get("text_only_mrr_lift") or {}).get("ci95_low")
-    s_mrr = (sec.get("structured_mrr_lift") or {}).get("ci95_low")
-    e_mrr = (sec.get("equal_doc_signals_mrr_lift") or {}).get("ci95_low")
-    recomputed[f"{name}_corpus_sha256_manifest_verified"] = (
+    # Canonical threshold triples (exact passed, observed, threshold) derived from typed raw observations
+    t_ci = sec.get("text_only_mrr_lift") or {}
+    s_ci = sec.get("structured_mrr_lift") or {}
+    e_ci = sec.get("equal_doc_signals_mrr_lift") or {}
+    ci_finite = all(
+        is_finite_number(obj.get(k))
+        for obj in (t_ci, s_ci, e_ci)
+        for k in ("mean", "ci95_low", "ci95_high")
+    )
+    verified_flag = (
         sec.get("corpus_manifest_verified") is True
         and norm_key == expected_role_key
         and (not manifest or manifest.get(expected_role_key) == csha)
     )
-    recomputed[f"{name}_text_only_mrr_ci95_positive"] = is_finite_number(t_mrr) and t_mrr > 0.0
-    recomputed[f"{name}_structured_meta_mrr_ci95_positive"] = is_finite_number(s_mrr) and s_mrr > 0.0
-    recomputed[f"{name}_equal_doc_signals_mrr_ci95_positive"] = is_finite_number(e_mrr) and e_mrr > 0.0
-    recomputed[f"{name}_multihop_causal_recall_at_5"] = is_probability(mh_r5) and mh_r5 >= 0.70
+    expected_thresholds[f"{name}_corpus_sha256_manifest_verified"] = (
+        verified_flag and ci_finite and len(seen_cats) > 0,
+        f"verified={'true' if sec.get('corpus_manifest_verified') is True else 'false'}, finite={'true' if ci_finite else 'false'}, cats={len(cats)}",
+        "true & finite & non-empty",
+    )
+    if ci_finite:
+        expected_thresholds[f"{name}_text_only_mrr_ci95_positive"] = (
+            t_ci["ci95_low"] > 0.0,
+            f"{t_ci['mean']:+.4f} [{t_ci['ci95_low']:+.4f}, {t_ci['ci95_high']:+.4f}]",
+            "ci95_low > 0.0",
+        )
+        expected_thresholds[f"{name}_structured_meta_mrr_ci95_positive"] = (
+            s_ci["ci95_low"] > 0.0,
+            f"{s_ci['mean']:+.4f} [{s_ci['ci95_low']:+.4f}, {s_ci['ci95_high']:+.4f}]",
+            "ci95_low > 0.0",
+        )
+        expected_thresholds[f"{name}_equal_doc_signals_mrr_ci95_positive"] = (
+            e_ci["ci95_low"] > 0.0,
+            f"{e_ci['mean']:+.4f} [{e_ci['ci95_low']:+.4f}, {e_ci['ci95_high']:+.4f}]",
+            "ci95_low > 0.0",
+        )
+    else:
+        for k in ("text_only_mrr_ci95_positive", "structured_meta_mrr_ci95_positive", "equal_doc_signals_mrr_ci95_positive"):
+            expected_thresholds[f"{name}_{k}"] = (False, "INVALID_NON_FINITE", "ci95_low > 0.0")
 
-    for k, ok in recomputed.items():
-        if k.startswith(f"{name}_") and not ok:
-            errors.append(f"Recomputed mandatory threshold '{k}' failed from raw observations")
+    if is_probability(mh_r5):
+        expected_thresholds[f"{name}_multihop_causal_recall_at_5"] = (
+            mh_r5 >= 0.70,
+            f"{mh_r5 * 100.0:.1f}%",
+            ">= 70.0%",
+        )
+    else:
+        expected_thresholds[f"{name}_multihop_causal_recall_at_5"] = (
+            False,
+            "MISSING_CATEGORY",
+            ">= 70.0%",
+        )
 
     return (norm_key, csha)
 
 
-def validate_evidence(data: dict, expected_ver: str, manifest: dict, min_e2e_n: int) -> list:
+DEFAULT_BENCHMARKS_DIR = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "benchmarks"
+)
+
+
+def validate_evidence(
+    data: dict,
+    expected_ver: str,
+    manifest: dict,
+    min_e2e_n: int,
+    corpus_specs: dict = None,
+) -> list:
     errors = []
-    recomputed = {}
+    expected_thresholds = {}
     if not isinstance(data, dict):
         return ["Top-level JSON must be an object"]
+    if corpus_specs is None:
+        corpus_specs = load_corpus_specs(DEFAULT_BENCHMARKS_DIR, manifest or {})
 
-    # 1. Environment & version identity
+    # 1. Environment & strict sampling cardinality contract
     env = data.get("environment")
+    env_measured_q = None
+    env_exact_probes = None
+    env_sem_probes = None
+    env_e2e_n = None
+    env_scale_max = None
     if not isinstance(env, dict):
         errors.append("Missing 'environment' object")
     else:
@@ -234,140 +511,390 @@ def validate_evidence(data: dict, expected_ver: str, manifest: dict, min_e2e_n: 
             errors.append(
                 f"environment.crate_version mismatch: expected '{expected_ver}', got {env.get('crate_version')!r}"
             )
-        if not isinstance(env.get("os"), str) or not env["os"]:
+        if not is_nonempty_str(env.get("os")):
             errors.append("environment.os missing")
-        if not isinstance(env.get("arch"), str) or not env["arch"]:
+        if not is_nonempty_str(env.get("arch")):
             errors.append("environment.arch missing")
+        if env.get("build_profile") != "release":
+            errors.append(f"environment.build_profile must be 'release', got {env.get('build_profile')!r}")
         if not is_exact_int(env.get("logical_cpus")) or env["logical_cpus"] < 1:
             errors.append("environment.logical_cpus must be positive int")
+        env_scale_max = env.get("scale_max")
+        if not is_exact_int(env_scale_max) or env_scale_max < 100_000:
+            errors.append(f"environment.scale_max must be integer >= 100000, got {env_scale_max!r}")
+        env_e2e_n = env.get("e2e_n")
+        if not is_exact_int(env_e2e_n) or env_e2e_n < min_e2e_n:
+            errors.append(f"environment.e2e_n must be integer >= {min_e2e_n}, got {env_e2e_n!r}")
+        env_measured_q = env.get("measured_queries_per_scale")
+        if not is_exact_int(env_measured_q) or env_measured_q < 100:
+            errors.append(f"environment.measured_queries_per_scale must be integer >= 100, got {env_measured_q!r}")
+        if not is_exact_int(env.get("warmup_queries")) or env["warmup_queries"] < 10:
+            errors.append(f"environment.warmup_queries must be integer >= 10, got {env.get('warmup_queries')!r}")
+        env_exact_probes = env.get("exact_probe_count")
+        if not is_exact_int(env_exact_probes) or env_exact_probes < 25:
+            errors.append(f"environment.exact_probe_count must be integer >= 25, got {env_exact_probes!r}")
+        env_sem_probes = env.get("semantic_probe_count")
+        if not is_exact_int(env_sem_probes) or env_sem_probes < 50:
+            errors.append(f"environment.semantic_probe_count must be integer >= 50, got {env_sem_probes!r}")
 
-    # 2. Scale section (must include >= 100k, strict [0,1] recall bounds, ordered latencies)
+    # 2. Complete prescribed scale ladder & physical latency/QPS/quantization consistency
     scale = data.get("scale")
-    scale_last_n = None
     if not isinstance(scale, list) or len(scale) == 0:
         errors.append("Mandatory 'scale' array missing or empty")
     else:
+        seen_ns = []
         for idx, pt in enumerate(scale):
             if not isinstance(pt, dict):
                 errors.append(f"scale[{idx}] must be an object")
                 continue
-            for rk in ("exact_id_needle_recall_at_5", "semantic_paraphrase_recall_at_5"):
-                if not is_probability(pt.get(rk)):
-                    errors.append(f"scale[{idx}].{rk} must be finite probability in [0, 1], got {pt.get(rk)!r}")
-            for lk in ("p50_ms", "p95_ms", "p99_ms", "qps"):
-                if not is_finite_number(pt.get(lk)) or pt[lk] <= 0.0:
-                    errors.append(f"scale[{idx}].{lk} must be finite > 0, got {pt.get(lk)!r}")
-            if all(is_finite_number(pt.get(k)) for k in ("p50_ms", "p95_ms", "p99_ms")):
-                if pt["p50_ms"] > pt["p95_ms"] + 1e-9 or pt["p95_ms"] > pt["p99_ms"] + 1e-9:
-                    errors.append(f"scale[{idx}] latency percentiles out of order: p50={pt['p50_ms']} p95={pt['p95_ms']} p99={pt['p99_ms']}")
+            n_val = pt.get("n")
+            if not is_exact_int(n_val) or n_val <= 0:
+                errors.append(f"scale[{idx}].n must be positive int, got {n_val!r}")
+            else:
+                seen_ns.append(n_val)
+            if pt.get("index_strategy") not in ("exact_f32", "quantized_int8", "hnsw_ann"):
+                errors.append(f"scale[{idx}].index_strategy must be exact_f32|quantized_int8|hnsw_ann, got {pt.get('index_strategy')!r}")
+            mq = pt.get("measured_queries")
+            if not is_exact_int(mq) or mq < 100:
+                errors.append(f"scale[{idx}].measured_queries must be integer >= 100, got {mq!r}")
+            elif is_exact_int(env_measured_q) and mq != env_measured_q:
+                errors.append(f"scale[{idx}].measured_queries ({mq}) != environment.measured_queries_per_scale ({env_measured_q})")
+            ep = pt.get("exact_probe_count")
+            sp = pt.get("semantic_probe_count")
+            if not is_exact_int(ep) or ep < 25:
+                errors.append(f"scale[{idx}].exact_probe_count must be integer >= 25, got {ep!r}")
+            elif is_exact_int(env_exact_probes) and ep != env_exact_probes:
+                errors.append(f"scale[{idx}].exact_probe_count ({ep}) != environment.exact_probe_count ({env_exact_probes})")
+            if not is_exact_int(sp) or sp < 50:
+                errors.append(f"scale[{idx}].semantic_probe_count must be integer >= 50, got {sp!r}")
+            elif is_exact_int(env_sem_probes) and sp != env_sem_probes:
+                errors.append(f"scale[{idx}].semantic_probe_count ({sp}) != environment.semantic_probe_count ({env_sem_probes})")
+
+            ex_r5 = pt.get("exact_id_needle_recall_at_5")
+            sem_r5 = pt.get("semantic_paraphrase_recall_at_5")
+            if not is_probability(ex_r5):
+                errors.append(f"scale[{idx}].exact_id_needle_recall_at_5 must be finite probability in [0, 1], got {ex_r5!r}")
+            elif is_exact_int(ep) and ep > 0 and not is_quantized_fraction(ex_r5, ep):
+                errors.append(
+                    f"scale[{idx}].exact_id_needle_recall_at_5 ({ex_r5}) is not an integer hit ratio over {ep} probes"
+                )
+            if not is_probability(sem_r5):
+                errors.append(f"scale[{idx}].semantic_paraphrase_recall_at_5 must be finite probability in [0, 1], got {sem_r5!r}")
+            elif is_exact_int(sp) and sp > 0 and not is_quantized_fraction(sem_r5, sp):
+                errors.append(
+                    f"scale[{idx}].semantic_paraphrase_recall_at_5 ({sem_r5}) is not an integer hit ratio over {sp} probes"
+                )
+
+            if not is_finite_number(pt.get("ingest_rate_per_sec")) or pt["ingest_rate_per_sec"] <= 0.0:
+                errors.append(f"scale[{idx}].ingest_rate_per_sec must be finite > 0, got {pt.get('ingest_rate_per_sec')!r}")
+            if not is_exact_int(pt.get("reconfigs")) or pt["reconfigs"] < 0:
+                errors.append(f"scale[{idx}].reconfigs must be non-negative int, got {pt.get('reconfigs')!r}")
+
+            validate_latency_and_qps(
+                pt.get("p50_ms"),
+                pt.get("p95_ms"),
+                pt.get("p99_ms"),
+                pt.get("max_ms"),
+                pt.get("qps"),
+                f"scale[{idx}]",
+                errors,
+            )
+
+        # Enforce exact strictly increasing prescribed scale ladder [1000, 10000, 50000, 100000, ...]
+        if seen_ns != sorted(set(seen_ns)):
+            errors.append(f"scale populations must be strictly increasing with no duplicates: {seen_ns}")
+        missing_ladder = [req_n for req_n in PRESCRIBED_SCALE_LADDER if req_n not in seen_ns]
+        if missing_ladder:
+            errors.append(
+                f"scale ladder missing prescribed population point(s) {missing_ladder} (got {seen_ns})"
+            )
+        if is_exact_int(env_scale_max) and env_scale_max == 100_000 and tuple(seen_ns) != PRESCRIBED_SCALE_LADDER:
+            errors.append(
+                f"scale ladder for scale_max=100000 must equal {list(PRESCRIBED_SCALE_LADDER)}, got {seen_ns}"
+            )
+        if seen_ns and is_exact_int(env_scale_max) and seen_ns[-1] != env_scale_max:
+            errors.append(f"scale[-1].n ({seen_ns[-1]}) != environment.scale_max ({env_scale_max})")
+
         last = scale[-1]
-        if isinstance(last, dict):
-            scale_last_n = last.get("n")
-            if not is_exact_int(scale_last_n) or scale_last_n < 100_000:
-                errors.append(f"scale[-1].n must be >= 100000, got {scale_last_n!r}")
-            if not is_exact_int(last.get("exact_probe_count")) or last["exact_probe_count"] < 25:
-                errors.append(f"scale[-1].exact_probe_count must be >= 25, got {last.get('exact_probe_count')!r}")
-            if not is_exact_int(last.get("semantic_probe_count")) or last["semantic_probe_count"] < 50:
-                errors.append(f"scale[-1].semantic_probe_count must be >= 50, got {last.get('semantic_probe_count')!r}")
+        if isinstance(last, dict) and is_exact_int(last.get("n")):
+            scale_last_n = last["n"]
             ex_r5 = last.get("exact_id_needle_recall_at_5")
             sem_r5 = last.get("semantic_paraphrase_recall_at_5")
-            recomputed["scale_minimum_100k_enforced"] = is_exact_int(scale_last_n) and scale_last_n >= 100_000
-            if is_exact_int(scale_last_n):
-                recomputed[f"scale_{scale_last_n}_exact_needle_recall_at_5"] = (
-                    is_probability(ex_r5) and ex_r5 >= 0.90 and is_exact_int(last.get("exact_probe_count")) and last["exact_probe_count"] >= 25
+            ep = last.get("exact_probe_count")
+            sp = last.get("semantic_probe_count")
+            expected_thresholds["scale_minimum_100k_enforced"] = (
+                scale_last_n >= 100_000,
+                f"N={scale_last_n}",
+                ">= 100000",
+            )
+            if is_probability(ex_r5) and is_exact_int(ep):
+                expected_thresholds[f"scale_{scale_last_n}_exact_needle_recall_at_5"] = (
+                    ex_r5 >= 0.90 and ep >= 25,
+                    f"{ex_r5 * 100.0:.1f}% ({ep} probes)",
+                    ">= 90.0%",
                 )
-                recomputed[f"scale_{scale_last_n}_semantic_paraphrase_recall_at_5"] = (
-                    is_probability(sem_r5) and sem_r5 >= 0.75 and is_exact_int(last.get("semantic_probe_count")) and last["semantic_probe_count"] >= 50
+            if is_probability(sem_r5) and is_exact_int(sp):
+                expected_thresholds[f"scale_{scale_last_n}_semantic_paraphrase_recall_at_5"] = (
+                    sem_r5 >= 0.75 and sp >= 50,
+                    f"{sem_r5 * 100.0:.1f}% ({sp} probes)",
+                    ">= 75.0%",
                 )
-            if is_probability(ex_r5) and ex_r5 < 0.90:
-                errors.append("scale[-1].exact_id_needle_recall_at_5 < 0.90")
-            if is_probability(sem_r5) and sem_r5 < 0.75:
-                errors.append("scale[-1].semantic_paraphrase_recall_at_5 < 0.75")
 
-    # 3. E2E HTTP daemon section
+    # 3. Complete E2E HTTP daemon contract
     e2e = data.get("e2e_http")
-    e2e_n = None
     if not isinstance(e2e, dict):
         errors.append("Mandatory 'e2e_http' object missing")
     else:
+        if not is_nonempty_str(e2e.get("hived_binary")):
+            errors.append("e2e_http.hived_binary missing or empty")
         hv = e2e.get("hived_version")
         if hv != expected_ver:
             errors.append(f"e2e_http.hived_version mismatch: expected '{expected_ver}', got {hv!r}")
         e2e_n = e2e.get("persisted_engrams")
         if not is_exact_int(e2e_n) or e2e_n < min_e2e_n:
             errors.append(f"e2e_http.persisted_engrams must be >= {min_e2e_n}, got {e2e_n!r}")
-        for k in ("startup_ms", "e2e_http_p50_ms", "e2e_http_p95_ms", "e2e_http_p99_ms", "e2e_http_qps"):
-            if not is_finite_number(e2e.get(k)) or e2e[k] <= 0.0:
-                errors.append(f"e2e_http.{k} must be finite > 0, got {e2e.get(k)!r}")
-        if all(is_finite_number(e2e.get(k)) for k in ("e2e_http_p50_ms", "e2e_http_p95_ms", "e2e_http_p99_ms")):
-            if e2e["e2e_http_p50_ms"] > e2e["e2e_http_p95_ms"] + 1e-9 or e2e["e2e_http_p95_ms"] > e2e["e2e_http_p99_ms"] + 1e-9:
-                errors.append("e2e_http latency percentiles out of order (p50 > p95 or p95 > p99)")
-        for rk in ("e2e_exact_needle_recall_at_5", "e2e_semantic_paraphrase_recall_at_5"):
-            if not is_probability(e2e.get(rk)):
-                errors.append(f"e2e_http.{rk} must be finite probability in [0, 1], got {e2e.get(rk)!r}")
-        if not is_exact_int(e2e.get("exact_probe_count")) or e2e["exact_probe_count"] < 25:
-            errors.append(f"e2e_http.exact_probe_count must be >= 25, got {e2e.get('exact_probe_count')!r}")
-        if not is_exact_int(e2e.get("semantic_probe_count")) or e2e["semantic_probe_count"] < 50:
-            errors.append(f"e2e_http.semantic_probe_count must be >= 50, got {e2e.get('semantic_probe_count')!r}")
-        if not is_exact_int(e2e.get("local_only_egress_bytes")) or e2e.get("local_only_egress_bytes") != 0:
-            errors.append(f"e2e_http.local_only_egress_bytes must be integer 0, got {e2e.get('local_only_egress_bytes')!r}")
-        if is_finite_number(e2e.get("e2e_http_p95_ms")) and e2e["e2e_http_p95_ms"] > 50.0:
-            errors.append(f"e2e_http.e2e_http_p95_ms must be <= 50.0, got {e2e['e2e_http_p95_ms']}")
-        if is_probability(e2e.get("e2e_exact_needle_recall_at_5")) and e2e["e2e_exact_needle_recall_at_5"] < 0.90:
-            errors.append("e2e_http.e2e_exact_needle_recall_at_5 < 0.90")
-        if is_probability(e2e.get("e2e_semantic_paraphrase_recall_at_5")) and e2e["e2e_semantic_paraphrase_recall_at_5"] < 0.75:
-            errors.append("e2e_http.e2e_semantic_paraphrase_recall_at_5 < 0.75")
+        elif is_exact_int(env_e2e_n) and e2e_n != env_e2e_n:
+            errors.append(f"e2e_http.persisted_engrams ({e2e_n}) != environment.e2e_n ({env_e2e_n})")
 
-        recomputed["e2e_http_daemon_version_matches_release"] = hv == expected_ver
-        recomputed["e2e_http_minimum_population"] = is_exact_int(e2e_n) and e2e_n >= min_e2e_n
+        if not is_finite_number(e2e.get("startup_ms")) or e2e["startup_ms"] <= 0.0:
+            errors.append(f"e2e_http.startup_ms must be finite > 0, got {e2e.get('startup_ms')!r}")
+        e2e_mq = e2e.get("measured_queries")
+        if not is_exact_int(e2e_mq) or e2e_mq < 100:
+            errors.append(f"e2e_http.measured_queries must be integer >= 100, got {e2e_mq!r}")
+        elif is_exact_int(env_measured_q) and e2e_mq != env_measured_q:
+            errors.append(f"e2e_http.measured_queries ({e2e_mq}) != environment.measured_queries_per_scale ({env_measured_q})")
+
+        validate_latency_and_qps(
+            e2e.get("e2e_http_p50_ms"),
+            e2e.get("e2e_http_p95_ms"),
+            e2e.get("e2e_http_p99_ms"),
+            e2e.get("e2e_http_max_ms"),
+            e2e.get("e2e_http_qps"),
+            "e2e_http",
+            errors,
+        )
+        sip50 = e2e.get("server_internal_p50_ms")
+        sip95 = e2e.get("server_internal_p95_ms")
+        if not is_finite_number(sip50) or sip50 <= 0.0 or not is_finite_number(sip95) or sip95 <= 0.0:
+            errors.append("e2e_http.server_internal_p50_ms and server_internal_p95_ms must be finite > 0")
+        elif sip50 > sip95 + 1e-9:
+            errors.append(f"e2e_http.server_internal_p50_ms ({sip50}) > server_internal_p95_ms ({sip95})")
+        elif is_finite_number(e2e.get("e2e_http_p50_ms")) and sip50 > e2e["e2e_http_p50_ms"] + 0.25:
+            errors.append(
+                f"e2e_http.server_internal_p50_ms ({sip50}) exceeds outer client e2e_http_p50_ms ({e2e['e2e_http_p50_ms']})"
+            )
+        elif is_finite_number(e2e.get("e2e_http_p95_ms")) and sip95 > e2e["e2e_http_p95_ms"] + 0.5:
+            errors.append(
+                f"e2e_http.server_internal_p95_ms ({sip95}) exceeds outer client e2e_http_p95_ms ({e2e['e2e_http_p95_ms']})"
+            )
+
+        ep = e2e.get("exact_probe_count")
+        sp = e2e.get("semantic_probe_count")
+        if not is_exact_int(ep) or ep < 25:
+            errors.append(f"e2e_http.exact_probe_count must be integer >= 25, got {ep!r}")
+        elif is_exact_int(env_exact_probes) and ep != env_exact_probes:
+            errors.append(f"e2e_http.exact_probe_count ({ep}) != environment.exact_probe_count ({env_exact_probes})")
+        if not is_exact_int(sp) or sp < 50:
+            errors.append(f"e2e_http.semantic_probe_count must be integer >= 50, got {sp!r}")
+        elif is_exact_int(env_sem_probes) and sp != env_sem_probes:
+            errors.append(f"e2e_http.semantic_probe_count ({sp}) != environment.semantic_probe_count ({env_sem_probes})")
+
+        ex_r5 = e2e.get("e2e_exact_needle_recall_at_5")
+        sem_r5 = e2e.get("e2e_semantic_paraphrase_recall_at_5")
+        if not is_probability(ex_r5):
+            errors.append(f"e2e_http.e2e_exact_needle_recall_at_5 must be finite probability in [0, 1], got {ex_r5!r}")
+        elif is_exact_int(ep) and ep > 0 and not is_quantized_fraction(ex_r5, ep):
+            errors.append(
+                f"e2e_http.e2e_exact_needle_recall_at_5 ({ex_r5}) is not an integer hit ratio over {ep} probes"
+            )
+        if not is_probability(sem_r5):
+            errors.append(f"e2e_http.e2e_semantic_paraphrase_recall_at_5 must be finite probability in [0, 1], got {sem_r5!r}")
+        elif is_exact_int(sp) and sp > 0 and not is_quantized_fraction(sem_r5, sp):
+            errors.append(
+                f"e2e_http.e2e_semantic_paraphrase_recall_at_5 ({sem_r5}) is not an integer hit ratio over {sp} probes"
+            )
+
+        eg_bytes = e2e.get("local_only_egress_bytes")
+        if not is_exact_int(eg_bytes) or eg_bytes != 0:
+            errors.append(f"e2e_http.local_only_egress_bytes must be integer 0, got {eg_bytes!r}")
+
+        e2e_finite = all(
+            is_finite_number(e2e.get(k))
+            for k in (
+                "startup_ms",
+                "e2e_http_p50_ms",
+                "e2e_http_p95_ms",
+                "e2e_http_p99_ms",
+                "e2e_http_qps",
+                "e2e_exact_needle_recall_at_5",
+                "e2e_semantic_paraphrase_recall_at_5",
+            )
+        )
+        expected_thresholds["e2e_http_daemon_version_matches_release"] = (
+            hv == expected_ver and e2e_finite,
+            f"version={hv}, finite={'true' if e2e_finite else 'false'}",
+            f"== {expected_ver} & finite",
+        )
         if is_exact_int(e2e_n):
-            recomputed[f"e2e_http_{e2e_n}_local_only_zero_egress"] = is_exact_int(e2e.get("local_only_egress_bytes")) and e2e.get("local_only_egress_bytes") == 0
-            recomputed[f"e2e_http_{e2e_n}_exact_needle_r5"] = (
-                is_probability(e2e.get("e2e_exact_needle_recall_at_5"))
-                and e2e["e2e_exact_needle_recall_at_5"] >= 0.90
-                and is_exact_int(e2e.get("exact_probe_count"))
-                and e2e["exact_probe_count"] >= 25
+            expected_thresholds["e2e_http_minimum_population"] = (
+                e2e_n >= min_e2e_n,
+                f"N={e2e_n}",
+                f">= {min_e2e_n}",
             )
-            recomputed[f"e2e_http_{e2e_n}_semantic_paraphrase_r5"] = (
-                is_probability(e2e.get("e2e_semantic_paraphrase_recall_at_5"))
-                and e2e["e2e_semantic_paraphrase_recall_at_5"] >= 0.75
-                and is_exact_int(e2e.get("semantic_probe_count"))
-                and e2e["semantic_probe_count"] >= 50
-            )
-            recomputed[f"e2e_http_{e2e_n}_p95_latency_ms"] = (
-                is_finite_number(e2e.get("e2e_http_p95_ms")) and 0.0 < e2e["e2e_http_p95_ms"] <= 50.0
-            )
+            if is_exact_int(eg_bytes):
+                expected_thresholds[f"e2e_http_{e2e_n}_local_only_zero_egress"] = (
+                    eg_bytes == 0,
+                    f"{eg_bytes} B",
+                    "== 0 B",
+                )
+            if is_probability(ex_r5) and is_exact_int(ep):
+                expected_thresholds[f"e2e_http_{e2e_n}_exact_needle_r5"] = (
+                    ep >= 25 and ex_r5 >= 0.90,
+                    f"{ex_r5 * 100.0:.1f}% ({ep} probes)",
+                    ">= 90.0% (>= 25 probes)",
+                )
+            if is_probability(sem_r5) and is_exact_int(sp):
+                expected_thresholds[f"e2e_http_{e2e_n}_semantic_paraphrase_r5"] = (
+                    sp >= 50 and sem_r5 >= 0.75,
+                    f"{sem_r5 * 100.0:.1f}% ({sp} probes)",
+                    ">= 75.0% (>= 50 probes)",
+                )
+            if is_finite_number(e2e.get("e2e_http_p95_ms")):
+                p95v = e2e["e2e_http_p95_ms"]
+                expected_thresholds[f"e2e_http_{e2e_n}_p95_latency_ms"] = (
+                    0.0 < p95v <= 50.0,
+                    f"{p95v:.2f}ms",
+                    "<= 50.00ms",
+                )
 
-    # 4. Frozen blind & holdout 5-arm ablation corpora (with strict role & distinctness checks!)
+    # 4. Frozen blind & holdout 5-arm ablation corpora (ground-truth disk reconciled!)
     blind_id = validate_corpus_section(
-        data.get("blind"), "blind", EXPECTED_BLIND_KEY, 120, manifest, errors, recomputed
+        data.get("blind"), "blind", EXPECTED_BLIND_KEY, 120, manifest, corpus_specs, errors, expected_thresholds
     )
     holdout_id = validate_corpus_section(
-        data.get("holdout"), "holdout", EXPECTED_HOLDOUT_KEY, 60, manifest, errors, recomputed
+        data.get("holdout"), "holdout", EXPECTED_HOLDOUT_KEY, 60, manifest, corpus_specs, errors, expected_thresholds
     )
     if blind_id and holdout_id:
         if blind_id[0] == holdout_id[0] or blind_id[1] == holdout_id[1]:
             errors.append("blind and holdout corpora MUST be distinct (duplicate corpus_path or corpus_sha256)")
 
-    # 5. Controlled privacy audit
+    # 5. Mandatory complete controlled privacy section (ZERO missing-as-zero!)
     priv = data.get("privacy")
     if not isinstance(priv, dict):
         errors.append("Mandatory 'privacy' object missing")
     else:
-        if "recalls_executed" in priv and (not is_exact_int(priv.get("recalls_executed")) or priv["recalls_executed"] < 100):
-            errors.append(f"privacy.recalls_executed must be integer >= 100, got {priv.get('recalls_executed')!r}")
-        if "total_bids_inspected" in priv and (not is_exact_int(priv.get("total_bids_inspected")) or priv["total_bids_inspected"] < 100):
-            errors.append(f"privacy.total_bids_inspected must be integer >= 100, got {priv.get('total_bids_inspected')!r}")
-        for k in ("local_only_leaks", "raw_pii_or_secret_leaks", "egress_metadata_leaks"):
-            if not is_exact_int(priv.get(k)) or priv.get(k) != 0:
-                errors.append(f"privacy.{k} must be integer 0, got {priv.get(k)!r}")
-        recomputed["privacy_zero_controlled_leaks"] = (
-            is_exact_int(priv.get("local_only_leaks")) and priv.get("local_only_leaks") == 0
-            and is_exact_int(priv.get("raw_pii_or_secret_leaks")) and priv.get("raw_pii_or_secret_leaks") == 0
-            and is_exact_int(priv.get("egress_metadata_leaks")) and priv.get("egress_metadata_leaks") == 0
+        req_priv_ints = (
+            ("recalls_executed", 100),
+            ("total_bids_inspected", 100),
+            ("dp_centroids_published", 1),
+            ("shareable_engrams", 1),
         )
+        for k, minimum in req_priv_ints:
+            if k not in priv:
+                errors.append(f"privacy.{k} is mandatory and missing")
+            elif not is_exact_int(priv.get(k)) or priv[k] < minimum:
+                errors.append(f"privacy.{k} must be integer >= {minimum}, got {priv.get(k)!r}")
+        if (
+            is_exact_int(priv.get("recalls_executed"))
+            and is_exact_int(priv.get("total_bids_inspected"))
+            and priv["total_bids_inspected"] < priv["recalls_executed"]
+        ):
+            errors.append("privacy.total_bids_inspected cannot be less than recalls_executed")
+        if (
+            is_exact_int(priv.get("dp_centroids_published"))
+            and is_exact_int(priv.get("shareable_engrams"))
+            and priv["dp_centroids_published"] > priv["shareable_engrams"]
+        ):
+            errors.append("privacy.dp_centroids_published cannot exceed shareable_engrams")
 
-    # 6. Complete threshold structure + EXACT set match + independent recomputation parity
+        for k in ("local_only_leaks", "raw_pii_or_secret_leaks", "egress_metadata_leaks"):
+            if k not in priv:
+                errors.append(f"privacy.{k} is mandatory and missing")
+            elif not is_exact_int(priv.get(k)) or priv[k] != 0:
+                errors.append(f"privacy.{k} must be integer 0, got {priv.get(k)!r}")
+
+        max_cos = priv.get("max_centroid_cosine_to_local_only")
+        mean_l2 = priv.get("mean_dp_perturbation_l2")
+        if not is_finite_number(max_cos) or not (-1.0 <= max_cos <= 1.0):
+            errors.append(f"privacy.max_centroid_cosine_to_local_only must be in [-1, 1], got {max_cos!r}")
+        if not is_finite_number(mean_l2) or mean_l2 <= 0.0:
+            errors.append(f"privacy.mean_dp_perturbation_l2 must be finite > 0, got {mean_l2!r}")
+        if not is_nonempty_str(priv.get("caveat")):
+            errors.append("privacy.caveat is mandatory and must be non-empty")
+
+        if all(is_exact_int(priv.get(k)) for k in ("local_only_leaks", "raw_pii_or_secret_leaks", "egress_metadata_leaks")):
+            lo_l, pii_l, meta_l = priv["local_only_leaks"], priv["raw_pii_or_secret_leaks"], priv["egress_metadata_leaks"]
+            expected_thresholds["privacy_zero_controlled_leaks"] = (
+                lo_l == 0 and pii_l == 0 and meta_l == 0,
+                f"lo={lo_l}, pii={pii_l}, meta={meta_l}",
+                "0/0/0",
+            )
+
+    # 6. Mandatory Byzantine FL audit section
+    fl = data.get("byzantine_fl")
+    if not isinstance(fl, dict):
+        errors.append("Mandatory 'byzantine_fl' object missing")
+    else:
+        rt = fl.get("rounds_tested")
+        rej = fl.get("attacker_rounds_rejected")
+        if not is_exact_int(rt) or rt < 3:
+            errors.append(f"byzantine_fl.rounds_tested must be integer >= 3, got {rt!r}")
+        if not is_exact_int(rej) or rej < 0 or (is_exact_int(rt) and rej > rt):
+            errors.append(f"byzantine_fl.attacker_rounds_rejected invalid: {rej!r} (rounds={rt!r})")
+        for fk in ("cold_start_margin_before", "cold_start_margin_after"):
+            if not is_finite_number(fl.get(fk)):
+                errors.append(f"byzantine_fl.{fk} must be finite number, got {fl.get(fk)!r}")
+        if is_exact_int(rt) and is_exact_int(rej):
+            expected_thresholds["byzantine_fl_attacker_rejection"] = (
+                rt >= 3 and rej == rt,
+                f"{rej}/{rt}",
+                "100% (>= 3 rounds)",
+            )
+
+    # 7. Mandatory Digital Immune audit section
+    im = data.get("immune_audit")
+    if not isinstance(im, dict):
+        errors.append("Mandatory 'immune_audit' object missing")
+    else:
+        drp = im.get("dry_run_passed")
+        fp = im.get("benign_false_positives")
+        ra = im.get("rules_added")
+        fcb = im.get("first_contact_blocked")
+        fca = im.get("first_contact_attacks")
+        stix_v = im.get("stix_spec_version")
+        stix_n = im.get("stix_object_count")
+        osv_v = im.get("osv_schema_version")
+        if not isinstance(drp, bool):
+            errors.append("immune_audit.dry_run_passed must be bool")
+        if not is_exact_int(fp) or fp < 0:
+            errors.append(f"immune_audit.benign_false_positives must be non-negative int, got {fp!r}")
+        if not is_exact_int(ra) or ra < 1:
+            errors.append(f"immune_audit.rules_added must be integer >= 1, got {ra!r}")
+        if not is_exact_int(fca) or fca < 1:
+            errors.append(f"immune_audit.first_contact_attacks must be integer >= 1, got {fca!r}")
+        if not is_exact_int(fcb) or fcb < 0 or (is_exact_int(fca) and fcb > fca):
+            errors.append(f"immune_audit.first_contact_blocked invalid: {fcb!r} (attacks={fca!r})")
+        if stix_v != "2.1":
+            errors.append(f"immune_audit.stix_spec_version must be '2.1', got {stix_v!r}")
+        if not is_exact_int(stix_n) or stix_n < 1:
+            errors.append(f"immune_audit.stix_object_count must be integer >= 1, got {stix_n!r}")
+        if osv_v != "1.6.0":
+            errors.append(f"immune_audit.osv_schema_version must be '1.6.0', got {osv_v!r}")
+        if (
+            isinstance(drp, bool)
+            and is_exact_int(fp)
+            and is_exact_int(fcb)
+            and is_exact_int(fca)
+            and isinstance(stix_v, str)
+            and isinstance(osv_v, str)
+        ):
+            expected_thresholds["immune_canary_and_first_contact"] = (
+                drp is True and fp == 0 and fca >= 1 and fcb == fca and stix_v == "2.1" and osv_v == "1.6.0",
+                f"dry_run={'true' if drp else 'false'}, fp={fp}, blocked={fcb}/{fca}, stix={stix_v}, osv={osv_v}",
+                "dry_run=true, fp=0, blocked=100%, STIX=2.1, OSV=1.6.0",
+            )
+
+    # 8. Exact canonical threshold set + EXACT (passed, observed, threshold) triple reconciliation!
     thresholds = data.get("thresholds")
     if not isinstance(thresholds, list) or len(thresholds) == 0:
         errors.append("thresholds must be a non-empty list")
@@ -378,7 +905,7 @@ def validate_evidence(data: dict, expected_ver: str, manifest: dict, min_e2e_n: 
                 errors.append(f"thresholds[{idx}] must be an object")
                 continue
             tname = t.get("name")
-            if not isinstance(tname, str) or not tname.strip():
+            if not is_nonempty_str(tname):
                 errors.append(f"thresholds[{idx}].name missing or empty")
                 continue
             if tname in seen:
@@ -386,15 +913,15 @@ def validate_evidence(data: dict, expected_ver: str, manifest: dict, min_e2e_n: 
                 continue
             obs = t.get("observed")
             thr = t.get("threshold")
-            if not isinstance(obs, str) or not obs.strip():
+            if not is_nonempty_str(obs):
                 errors.append(f"thresholds[{idx}] ('{tname}') missing non-empty 'observed' string")
-            if not isinstance(thr, str) or not thr.strip():
+            if not is_nonempty_str(thr):
                 errors.append(f"thresholds[{idx}] ('{tname}') missing non-empty 'threshold' string")
             if t.get("passed") is not True:
                 errors.append(f"threshold '{tname}' failed (passed={t.get('passed')!r}, observed={obs!r})")
             seen[tname] = t
 
-        expected_keys = set(recomputed.keys())
+        expected_keys = set(expected_thresholds.keys())
         seen_keys = set(seen.keys())
         missing = sorted(expected_keys - seen_keys)
         extra = sorted(seen_keys - expected_keys)
@@ -402,11 +929,22 @@ def validate_evidence(data: dict, expected_ver: str, manifest: dict, min_e2e_n: 
             errors.append(f"Missing mandatory threshold checks: {', '.join(missing)}")
         if extra:
             errors.append(f"Unexpected/unverified threshold checks present: {', '.join(extra)}")
-        for k, exp_pass in sorted(recomputed.items()):
+
+        for k, (exp_pass, exp_obs, exp_thr) in sorted(expected_thresholds.items()):
             if not exp_pass:
-                errors.append(f"Independently recomputed verdict for '{k}' is False")
-            elif k in seen and seen[k].get("passed") is not exp_pass:
-                errors.append(f"Recorded passed={seen[k].get('passed')!r} disagrees with recomputed {exp_pass!r} for '{k}'")
+                errors.append(f"Independently recomputed verdict for '{k}' is False (observed={exp_obs!r}, gate={exp_thr!r})")
+            if k in seen:
+                rec = seen[k]
+                if rec.get("passed") is not exp_pass:
+                    errors.append(f"threshold '{k}' passed={rec.get('passed')!r} disagrees with recomputed {exp_pass!r}")
+                if rec.get("observed") != exp_obs:
+                    errors.append(
+                        f"threshold '{k}' observed string {rec.get('observed')!r} disagrees with canonical observation {exp_obs!r}"
+                    )
+                if rec.get("threshold") != exp_thr:
+                    errors.append(
+                        f"threshold '{k}' threshold spec {rec.get('threshold')!r} disagrees with canonical gate {exp_thr!r}"
+                    )
 
     if data.get("all_thresholds_passed") is not True:
         errors.append(f"all_thresholds_passed must be true, got {data.get('all_thresholds_passed')!r}")
@@ -415,9 +953,9 @@ def validate_evidence(data: dict, expected_ver: str, manifest: dict, min_e2e_n: 
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Fail-closed validator for HIVE MIND benchmark evidence JSON")
+    parser = argparse.ArgumentParser(description="Fail-closed mathematical & schema validator for HIVE MIND benchmark evidence JSON")
     parser.add_argument("evidence_path", help="Path to benchmarks/evidence-<TAG>.json")
-    parser.add_argument("expected_version", help="Expected semver (e.g. 1.1.4 or v1.1.4)")
+    parser.add_argument("expected_version", help="Expected semver (e.g. 1.1.5 or v1.1.5)")
     parser.add_argument("--manifest", default="benchmarks/MANIFEST.sha256", help="Path to MANIFEST.sha256")
     parser.add_argument("--min-e2e-n", type=int, default=100_000, help="Minimum persisted E2E HTTP population")
     args = parser.parse_args()
@@ -426,8 +964,10 @@ def main():
     try:
         with open(args.evidence_path, "r", encoding="utf-8") as f:
             raw = f.read()
+
         def reject_constant(c):
             raise ValueError(f"Non-finite JSON constant not allowed: {c}")
+
         data = json.loads(raw, parse_constant=reject_constant)
     except Exception as e:
         print(f"ERROR: failed to parse evidence JSON '{args.evidence_path}': {e}", file=sys.stderr)
@@ -438,7 +978,17 @@ def main():
         print(f"ERROR: MANIFEST.sha256 missing or empty at '{args.manifest}'", file=sys.stderr)
         sys.exit(1)
 
-    errors = validate_evidence(data, expected_ver, manifest, args.min_e2e_n)
+    benchmarks_dir = os.path.dirname(os.path.abspath(args.manifest)) if args.manifest else os.path.dirname(os.path.abspath(args.evidence_path))
+    try:
+        corpus_specs = load_corpus_specs(benchmarks_dir, manifest)
+    except Exception as e:
+        print(f"ERROR: failed to load/verify ground-truth corpus files: {e}", file=sys.stderr)
+        sys.exit(1)
+    if len(corpus_specs) < 2:
+        print(f"ERROR: expected both blind and holdout corpus files on disk in '{benchmarks_dir}'", file=sys.stderr)
+        sys.exit(1)
+
+    errors = validate_evidence(data, expected_ver, manifest, args.min_e2e_n, corpus_specs=corpus_specs)
     if errors:
         print(f"EVIDENCE VALIDATION FAILED ({len(errors)} error(s)):", file=sys.stderr)
         for err in errors:
@@ -448,7 +998,7 @@ def main():
     print(
         f"EVIDENCE VALIDATION PASSED: {args.evidence_path} "
         f"(version={expected_ver}, e2e_n={data['e2e_http']['persisted_engrams']}, "
-        f"thresholds={len(data['thresholds'])}/{len(data['thresholds'])}, independently recomputed)"
+        f"thresholds={len(data['thresholds'])}/{len(data['thresholds'])}, full contract + canonical observations reconciled)"
     )
 
 

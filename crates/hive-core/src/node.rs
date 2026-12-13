@@ -1186,6 +1186,7 @@ impl HiveNode {
 
         let mut remote_bids = Vec::new();
         let mut queried = 0usize;
+        let mut audit_warnings: Vec<String> = Vec::new();
         for peer in peers.iter_mut() {
             if !target_ids.is_empty() && !target_ids.contains(&peer.node_id) {
                 continue;
@@ -1195,7 +1196,7 @@ impl HiveNode {
             }
             let expected_peer_id = peer.node_id.clone();
             // Fail closed: durably record pre-send audit intent BEFORE touching peer
-            let Ok(audit_id) = self.record_egress(EgressAuditEntry {
+            let audit_id = match self.record_egress(EgressAuditEntry {
                 id: uuid::Uuid::new_v4().to_string(),
                 timestamp: now_unix_secs(),
                 direction: "outbound".into(),
@@ -1210,17 +1211,22 @@ impl HiveNode {
                 outcome: "pending".into(),
                 http_status: None,
                 reason: None,
-            }) else {
-                local_res.federation_blocked_reason =
-                    Some("Outbound peer recall aborted: durable egress audit write failed".into());
-                return local_res;
+            }) {
+                Ok(id) => id,
+                Err(audit_err) => {
+                    self.mark_audit_degraded("in_process_peer_recall_presend", &audit_err);
+                    audit_warnings.push(format!(
+                        "Outbound peer recall to '{expected_peer_id}' aborted: durable egress audit write failed: {audit_err}"
+                    ));
+                    break;
+                }
             };
             queried += 1;
             let res = peer.local_auction(&remote_query);
             if let Err(audit_err) = self.update_egress_outcome(&audit_id, "sent", Some(200)) {
                 self.mark_audit_degraded("in_process_peer_recall_outcome", &audit_err);
-                local_res.federation_blocked_reason = Some(format!(
-                    "In-process peer recall completed, but egress audit outcome persistence failed: {audit_err}"
+                audit_warnings.push(format!(
+                    "In-process peer recall to '{expected_peer_id}' completed, but egress audit outcome persistence failed: {audit_err}"
                 ));
             }
             for mut bid in res.winners {
@@ -1248,6 +1254,12 @@ impl HiveNode {
             query.top_k,
         );
 
+        let federation_blocked_reason = if !audit_warnings.is_empty() {
+            Some(audit_warnings.join("; "))
+        } else {
+            local_res.federation_blocked_reason
+        };
+
         RecallCoalition {
             query_id: query.query_id.clone(),
             winners,
@@ -1256,7 +1268,7 @@ impl HiveNode {
             peers_queried: queried,
             latency_ms: start.elapsed().as_secs_f64() * 1000.0,
             index_strategy: local_res.index_strategy,
-            federation_blocked_reason: None,
+            federation_blocked_reason,
         }
     }
 
@@ -2866,6 +2878,90 @@ mod tests {
         assert!(reloaded.engrams.len() >= 4);
         assert!(reloaded.immune.is_vaccine_revoked(&vac_id));
         assert!(!reloaded.injection_guard.scan("REVOCABLE_TOKEN_5").is_malicious);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn in_process_federated_recall_preserves_audit_failure_warning_and_degraded_state() {
+        let dir = std::env::temp_dir().join(format!("hive-inproc-audit-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("caller.db");
+
+        let mut caller = HiveNode::open_persistent("caller-a", &db_path).unwrap();
+        caller
+            .set_federation_policy(FederationPolicy::explicit_opt_in())
+            .unwrap();
+
+        let mut peer = HiveNode::new_in_memory("peer-b");
+        peer.ingest(IngestRequest {
+            content: "PgBouncer transaction pooling resolved checkout connection starvation".into(),
+            abstract_form: None,
+            kind: MemoryKind::Procedural,
+            tier: MemoryTier::Long,
+            privacy_tier: PrivacyTier::AbstractOnly,
+            tags: vec!["postgres".into()],
+            importance: 8,
+            source_peer: None,
+        })
+        .unwrap();
+        let manifest = peer.publish_routing_manifest(None, 0.05, 7);
+        caller.register_peer_manifest(manifest).unwrap();
+
+        // Inject a SQLite failure specifically on UPDATE of egress_audit (so pre-send INSERT succeeds,
+        // peer query runs, and post-send update_egress_outcome fails!).
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TRIGGER fail_outcome_update BEFORE UPDATE ON egress_audit
+                 BEGIN SELECT RAISE(ABORT, 'injected outcome persistence failure'); END;",
+            )
+            .unwrap();
+        }
+
+        let mut q = QueryPacket::local("PgBouncer connection starvation", "sess-1");
+        q.include_peers = true;
+        let coalition = caller.federated_recall_in_process(&q, &mut [&mut peer]);
+
+        assert_eq!(coalition.peers_queried, 1);
+        let warning = coalition
+            .federation_blocked_reason
+            .as_deref()
+            .expect("audit outcome persistence failure MUST be preserved in final RecallCoalition");
+        assert!(
+            warning.contains("egress audit outcome persistence failed")
+                && warning.contains("injected outcome persistence failure"),
+            "unexpected warning: {warning}"
+        );
+        assert!(caller.audit_degraded, "node must expose audit_degraded=true");
+        assert!(caller.audit_write_failures >= 1);
+        assert!(caller
+            .last_audit_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("injected outcome persistence failure"));
+
+        // Also test pre-send audit failure: drop trigger and fail INSERT -> 0 peers queried + warning preserved!
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "DROP TRIGGER fail_outcome_update;
+                 CREATE TRIGGER fail_presend_insert BEFORE INSERT ON egress_audit
+                 BEGIN SELECT RAISE(ABORT, 'injected presend insert failure'); END;",
+            )
+            .unwrap();
+        }
+        let coalition2 = caller.federated_recall_in_process(&q, &mut [&mut peer]);
+        assert_eq!(coalition2.peers_queried, 0);
+        let warning2 = coalition2
+            .federation_blocked_reason
+            .as_deref()
+            .expect("pre-send audit failure MUST be surfaced in final RecallCoalition");
+        assert!(
+            warning2.contains("durable egress audit write failed")
+                && warning2.contains("injected presend insert failure"),
+            "unexpected pre-send warning: {warning2}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
