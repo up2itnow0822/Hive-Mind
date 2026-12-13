@@ -3,10 +3,14 @@
 
 Independently executes:
 1. Full SHA-256 verification of all corpora in benchmarks/MANIFEST.sha256 + on-disk corpus parsing.
-2. Full mathematical + schema + canonical-threshold validation of benchmarks/evidence-v<VER>.json.
-3. All 30 independent malformed evidence mutations (4 CP2C + 14 CP2D + 12 contract/schema mutations)
-   executed IN-MEMORY directly against the REAL release evidence bundle.
-4. Optional GitHub release verification (`--check-github-release`):
+2. Defined schema, retrieval-invariant, serial-timing polytope, and canonical-threshold validation of
+   benchmarks/evidence-v<VER>.json.
+3. All shared malformed evidence mutations (CP2C, CP2D, CP2E, CP2F paired overflow & short-duration
+   timing mutations) plus 52 generated boundary/invariant property checks executed IN-MEMORY directly
+   against the REAL release evidence bundle.
+4. Machine-verified verbatim reconciliation of README.md headline metrics against
+   benchmarks/evidence-v<VER>.json.
+5. Optional GitHub release verification (`--check-github-release`):
    - Exact tag -> commit equality & exact .github/workflows/ci.yml main-push CI chronology
      (CI completed strictly BEFORE release publishedAt).
    - Exact 6 required release asset filenames (no missing, no extra).
@@ -43,6 +47,7 @@ def load_module(name: str, rel_path: str):
 
 ve = load_module("validate_evidence", "scripts/validate-evidence.py")
 tv = load_module("test_evidence_validator", "scripts/test-evidence-validator.py")
+rr = load_module("check_readme_reconciliation", "scripts/check-readme-reconciliation.py")
 
 
 def sha256_file(path: str) -> str:
@@ -205,14 +210,14 @@ def verify_downloaded_release(tag: str, ver: str):
             proc.wait(timeout=10)
 
     print(
-        f"[4/4 PASS] Published GitHub release {tag} verified end-to-end: CI done {ci_done} < published {pub_at}, "
+        f"[5/5 PASS] Published GitHub release {tag} verified end-to-end: CI done {ci_done} < published {pub_at}, "
         f"exact 6 assets downloaded & SHA-256 verified, 3 platform binaries verified, host binary ({ht}) executed live!"
     )
 
 
 def main():
     parser = argparse.ArgumentParser(description="Read-only checkpoint verifier for HIVE MIND releases")
-    parser.add_argument("version", help="Release version (e.g. 1.1.5 or v1.1.5)")
+    parser.add_argument("version", help="Release version (e.g. 1.1.7 or v1.1.7)")
     parser.add_argument("--check-github-release", action="store_true", help="Also verify & download published GitHub release assets")
     args = parser.parse_args()
 
@@ -225,27 +230,37 @@ def main():
     assert len(manifest) >= 2, "MANIFEST.sha256 must list both blind and holdout corpora"
     corpus_specs = ve.load_corpus_specs(benchmarks_dir, manifest)
     assert len(corpus_specs) >= 2, "Both blind and holdout corpus files must exist and verify on disk"
-    print(f"[1/4 PASS] Frozen corpus MANIFEST.sha256 & ground-truth schemas verified on disk ({len(corpus_specs)} corpora)")
+    print(f"[1/5 PASS] Frozen corpus MANIFEST.sha256 & ground-truth schemas verified on disk ({len(corpus_specs)} corpora)")
 
     ev_path = os.path.join(benchmarks_dir, f"evidence-{tag}.json")
     data = json.loads(open(ev_path, "r", encoding="utf-8").read())
     errs = ve.validate_evidence(data, ver, manifest, 100_000, corpus_specs=corpus_specs)
     assert errs == [], f"Release evidence failed validation: {errs}"
-    print(f"[2/4 PASS] Release evidence {ev_path} passed defined schema, retrieval-invariant, serial-timing & canonical-threshold validation ({len(data['thresholds'])}/{len(data['thresholds'])})")
+    print(f"[2/5 PASS] Release evidence {ev_path} passed defined schema, retrieval-invariant, serial-timing & canonical-threshold validation ({len(data['thresholds'])}/{len(data['thresholds'])})")
 
     mut_results = tv.run_all_adversarial_mutations(data, ver, manifest, corpus_specs)
     for name, m_errs in mut_results:
         assert len(m_errs) > 0, f"Adversarial mutation '{name}' on REAL release evidence WAS NOT REJECTED!"
     prop_count = tv.run_invariant_property_tests(data, ver, manifest, corpus_specs)
     print(
-        f"[3/4 PASS] Real release evidence rejected {len(mut_results)}/{len(mut_results)} regression mutations "
+        f"[3/5 PASS] Real release evidence rejected {len(mut_results)}/{len(mut_results)} regression mutations "
         f"and passed {prop_count}/{prop_count} generated boundary & invariant property checks"
     )
+
+    readme_path = os.path.join(REPO_ROOT, "README.md")
+    readme_text = open(readme_path, "r", encoding="utf-8").read()
+    readme_checks = rr.build_expected_snippets(data)
+    readme_mismatches = [(lbl, snip) for (lbl, snip) in readme_checks if snip not in readme_text]
+    assert not readme_mismatches, (
+        f"README.md reconciliation failed ({len(readme_mismatches)}/{len(readme_checks)} mismatches): "
+        + "; ".join(f"[{lbl}] expected {snip!r}" for lbl, snip in readme_mismatches)
+    )
+    print(f"[4/5 PASS] README.md reconciled verbatim against {os.path.basename(ev_path)} ({len(readme_checks)}/{len(readme_checks)} metrics matched)")
 
     if args.check_github_release:
         verify_downloaded_release(tag, ver)
     else:
-        print("[4/4 SKIP] GitHub release download/chronology check skipped (pass --check-github-release after publishing)")
+        print("[5/5 SKIP] GitHub release download/chronology check skipped (pass --check-github-release after publishing)")
 
     print("CHECKPOINT VERIFICATION PASSED!")
 
