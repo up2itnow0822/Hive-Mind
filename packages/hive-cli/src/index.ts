@@ -903,7 +903,7 @@ async function main(): Promise<void> {
     default: {
       console.log(
         [
-          "HIVE MIND CLI (v1.1.4)",
+          "HIVE MIND CLI (v1.1.5)",
           "Commands:",
           "  init [--port 7701] [--no-mcp]                  Start local-only hived & auto-wire AI clients (Claude/Grok/Cursor)",
           "  tour [--auto]                                  Run 60-second interactive first-run walkthrough",

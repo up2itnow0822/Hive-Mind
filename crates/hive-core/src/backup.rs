@@ -144,6 +144,7 @@ pub struct BackupRestoreReport {
 /// Exclusive lockfile guard preventing concurrent restores onto the same target database.
 struct RestoreLockGuard {
     lock_path: PathBuf,
+    released: bool,
 }
 
 impl RestoreLockGuard {
@@ -164,14 +165,78 @@ impl RestoreLockGuard {
                     lock_path.display()
                 ))
             })?;
-        Ok(Self { lock_path })
+        Ok(Self {
+            lock_path,
+            released: false,
+        })
+    }
+
+    fn path(&self) -> &Path {
+        &self.lock_path
+    }
+
+    /// Explicitly releases the lockfile and propagates any removal error (never silently discarded).
+    fn release_with(
+        mut self,
+        remover: Option<&dyn Fn(&Path) -> std::io::Result<()>>,
+    ) -> HiveResult<()> {
+        self.released = true;
+        let res = match remover {
+            Some(f) => f(&self.lock_path),
+            None => fs::remove_file(&self.lock_path),
+        };
+        match res {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(HiveError::Storage(format!(
+                "failed to remove exclusive restore lock '{}': {e}",
+                self.lock_path.display()
+            ))),
+        }
     }
 }
 
 impl Drop for RestoreLockGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.lock_path);
+        if !self.released {
+            let _ = fs::remove_file(&self.lock_path);
+        }
     }
+}
+
+/// Copies `src` into a brand-new file at `dst` created exclusively with `O_CREAT | O_EXCL`
+/// (`create_new(true)`), guaranteeing a preexisting file at `dst` can NEVER be overwritten.
+fn copy_to_new_exclusive_file(src: &Path, dst: &Path) -> HiveResult<u64> {
+    let mut reader = fs::File::open(src).map_err(|e| {
+        HiveError::Storage(format!(
+            "failed to open source '{}' for exclusive copy: {e}",
+            src.display()
+        ))
+    })?;
+    let mut writer = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dst)
+        .map_err(|e| {
+            HiveError::Storage(format!(
+                "failed to create exclusive destination '{}': {e}",
+                dst.display()
+            ))
+        })?;
+    let bytes = std::io::copy(&mut reader, &mut writer).map_err(|e| {
+        HiveError::Storage(format!(
+            "failed while copying '{}' to '{}': {e}",
+            src.display(),
+            dst.display()
+        ))
+    })?;
+    writer.sync_all().map_err(|e| {
+        HiveError::Storage(format!(
+            "failed to flush exclusive staged file '{}': {e}",
+            dst.display()
+        ))
+    })?;
+    Ok(bytes)
 }
 
 fn sha256_bytes(data: &[u8]) -> String {
@@ -384,7 +449,7 @@ fn verify_backup_anchored_internal(
 fn verify_backup_anchored_with_hook(
     snapshot_dir: impl AsRef<Path>,
     expected_pubkey_hex: Option<&str>,
-    before_temp_cleanup_hook: Option<&dyn Fn(&Path)>,
+    temp_remover: Option<&dyn Fn(&Path) -> std::io::Result<()>>,
 ) -> HiveResult<(BackupVerificationReport, BackupManifest)> {
     let snap = snapshot_dir.as_ref();
     let manifest_path = snap.join("manifest.json");
@@ -550,12 +615,12 @@ fn verify_backup_anchored_with_hook(
     match regular_file_exists_strict(&db_path) {
         Ok(true) => {
             let mut created_temp = false;
-            match fs::create_dir_all(&temp_dir) {
+            let temp_db = temp_dir.join("verify.db");
+            let temp_key = temp_dir.join("verify.ed25519.key");
+            match fs::create_dir(&temp_dir) {
                 Ok(()) => {
                     created_temp = true;
-                    let temp_db = temp_dir.join("verify.db");
-                    let temp_key = temp_dir.join("verify.ed25519.key");
-                    match fs::copy(&db_path, &temp_db) {
+                    match copy_to_new_exclusive_file(&db_path, &temp_db) {
                         Ok(_) => {
                             {
                                 match Connection::open(&temp_db).and_then(|c| {
@@ -706,14 +771,26 @@ fn verify_backup_anchored_with_hook(
                 }
             }
             if created_temp {
-                if let Some(hook) = before_temp_cleanup_hook {
-                    hook(&temp_dir);
-                }
-                if let Err(e) = fs::remove_dir_all(&temp_dir) {
+                let rm_res = match temp_remover {
+                    Some(f) => f(&temp_dir),
+                    None => fs::remove_dir_all(&temp_dir),
+                };
+                if let Err(e) = rm_res {
                     temp_cleanup_ok = false;
+                    let mut residue_paths = Vec::new();
+                    if let Ok(entries) = fs::read_dir(&temp_dir) {
+                        for entry in entries.flatten() {
+                            residue_paths.push(entry.path().display().to_string());
+                        }
+                    }
+                    residue_paths.sort();
+                    let residue_detail = if residue_paths.is_empty() {
+                        temp_dir.display().to_string()
+                    } else {
+                        format!("{} (files: {})", temp_dir.display(), residue_paths.join(", "))
+                    };
                     errors.push(format!(
-                        "isolated verification temp cleanup failed (sensitive copy residue may remain at '{}'): {e}",
-                        temp_dir.display()
+                        "isolated verification temp cleanup failed (sensitive copy residue remains at {residue_detail}): {e}"
                     ));
                 } else {
                     checks.push("isolated_verification_temp_cleanup: OK".into());
@@ -799,6 +876,8 @@ struct RestoreFaultHooks<'a> {
     after_db_swap: Option<&'a dyn Fn(&Path, Option<&Path>)>,
     after_swap_before_verify: Option<&'a dyn Fn(&Path)>,
     before_rollback: Option<&'a dyn Fn(&Path, &Path)>,
+    stage_dir_remover: Option<&'a dyn Fn(&Path) -> std::io::Result<()>>,
+    lock_remover: Option<&'a dyn Fn(&Path) -> std::io::Result<()>>,
 }
 
 /// Strictly distinguishes `NotFound` from permission/I/O errors and rejects non-regular entries.
@@ -957,349 +1036,446 @@ fn restore_backup_anchored_with_hooks(
         None
     };
 
-    // Acquire exclusive target lock BEFORE checking or modifying targets
-    let _lock = RestoreLockGuard::acquire(target_db)?;
+    // Acquire exclusive target lock BEFORE checking or modifying targets, and release explicitly
+    // before returning so lockfile removal errors are NEVER silently discarded.
+    let lock = RestoreLockGuard::acquire(target_db)?;
+    let lock_path_display = lock.path().display().to_string();
+    let restore_res = (|| -> HiveResult<BackupRestoreReport> {
+        // Strict metadata lookups distinguish NotFound from permission/I/O errors and reject non-regular targets
+        let had_db = regular_file_exists_strict(target_db)?;
+        let had_key = match &dest_key_opt {
+            Some(dk) => regular_file_exists_strict(dk)?,
+            None => false,
+        };
 
-    // Strict metadata lookups distinguish NotFound from permission/I/O errors and reject non-regular targets
-    let had_db = regular_file_exists_strict(target_db)?;
-    let had_key = match &dest_key_opt {
-        Some(dk) => regular_file_exists_strict(dk)?,
-        None => false,
-    };
-
-    if had_db && !force {
-        return Err(HiveError::InvalidTransition(format!(
-            "target database '{}' already exists (pass --force to overwrite)",
-            target_db.display()
-        )));
-    }
-    if had_key && !force {
-        return Err(HiveError::InvalidTransition(format!(
-            "target identity key '{}' already exists (pass --force to overwrite)",
-            dest_key_opt.as_ref().unwrap().display()
-        )));
-    }
-
-    if let Some(parent) = target_db.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
+        if had_db && !force {
+            return Err(HiveError::InvalidTransition(format!(
+                "target database '{}' already exists (pass --force to overwrite)",
+                target_db.display()
+            )));
         }
-    }
-    if let Some(ref dk) = dest_key_opt {
-        if let Some(parent) = dk.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
+        if had_key && !force {
+            return Err(HiveError::InvalidTransition(format!(
+                "target identity key '{}' already exists (pass --force to overwrite)",
+                dest_key_opt.as_ref().unwrap().display()
+            )));
+        }
+
+        let target_parent = target_db
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(target_parent)?;
+
+        let mut key_parent_distinct: Option<PathBuf> = None;
+        if let Some(ref dk) = dest_key_opt {
+            let kp = dk
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            fs::create_dir_all(kp)?;
+            if kp != target_parent {
+                key_parent_distinct = Some(kp.to_path_buf());
             }
         }
-    }
 
-    // 1. Stage files, re-verify staged SHA-256 digests, and capture complete WAL-inclusive rollback
-    // snapshot BEFORE modifying any live target. Any early error strictly cleans up every staged file
-    // and temporary rollback directory (reporting explicitly if cleanup itself fails so sensitive
-    // residue is NEVER left unreported).
-    let tmp_db = PathBuf::from(format!("{}.restore.tmp", target_db.display()));
-    let tmp_key_path_opt = dest_key_opt
-        .as_ref()
-        .map(|dk| PathBuf::from(format!("{}.restore.tmp", dk.display())));
-    let rollback_dir = target_db
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join(format!(".hive-restore-rollback-{}", uuid::Uuid::new_v4()));
-    let wal_path = PathBuf::from(format!("{}-wal", target_db.display()));
-    let shm_path = PathBuf::from(format!("{}-shm", target_db.display()));
+        // 1. Establish EXCLUSIVE ownership of unique per-invocation staging and rollback directories
+        // via atomic `fs::create_dir` (O_EXCL semantics). Preexisting sibling scratch files (such as
+        // `<db>.restore.tmp`) are NEVER overwritten and NEVER deleted!
+        let run_nonce = uuid::Uuid::new_v4();
+        let stage_dir = target_parent.join(format!(".hive-restore-stage-{run_nonce}"));
+        let key_stage_dir_opt = key_parent_distinct
+            .as_ref()
+            .map(|kp| kp.join(format!(".hive-restore-keystage-{run_nonce}")));
+        let rollback_dir = target_parent.join(format!(".hive-restore-rollback-{run_nonce}"));
+        let tmp_db = stage_dir.join("state.db");
+        let tmp_key_path_opt = dest_key_opt.as_ref().map(|_| {
+            key_stage_dir_opt
+                .as_ref()
+                .unwrap_or(&stage_dir)
+                .join("identity.ed25519.key")
+        });
+        let wal_path = PathBuf::from(format!("{}-wal", target_db.display()));
+        let shm_path = PathBuf::from(format!("{}-shm", target_db.display()));
 
-    let cleanup_pre_swap = || -> Result<(), String> {
-        let mut errs = Vec::new();
-        if let Err(e) = remove_file_if_exists_strict(&tmp_db) {
-            errs.push(e.to_string());
-        }
-        if let Some(ref tk) = tmp_key_path_opt {
-            if let Err(e) = remove_file_if_exists_strict(tk) {
-                errs.push(e.to_string());
-            }
-        }
-        match fs::symlink_metadata(&rollback_dir) {
-            Ok(_) => {
-                if let Err(e) = fs::remove_dir_all(&rollback_dir) {
-                    errs.push(format!(
-                        "failed to remove pre-swap rollback dir '{}': {e}",
-                        rollback_dir.display()
-                    ));
+        let mut created_stage_dir = false;
+        let mut created_key_stage_dir = false;
+        let mut created_rollback_dir = false;
+
+        let remove_owned_dir = |dir: &Path, label: &str| -> Result<(), String> {
+            let rm_res = match hooks.stage_dir_remover {
+                Some(f) => f(dir),
+                None => fs::remove_dir_all(dir),
+            };
+            rm_res.map_err(|e| {
+                format!(
+                    "failed to remove {label} '{}' (residue may remain): {e}",
+                    dir.display()
+                )
+            })
+        };
+
+        let cleanup_owned_pre_swap =
+            |stage_created: bool, key_stage_created: bool, rb_created: bool| -> Result<(), String> {
+                let mut errs = Vec::new();
+                if stage_created {
+                    if let Err(e) = remove_owned_dir(&stage_dir, "exclusive staging dir") {
+                        errs.push(e);
+                    }
                 }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => errs.push(format!(
-                "metadata check failed for rollback dir '{}': {e}",
-                rollback_dir.display()
-            )),
-        }
-        if errs.is_empty() {
-            Ok(())
-        } else {
-            Err(errs.join("; "))
-        }
-    };
-
-    let stage_result: HiveResult<(Option<PathBuf>, Option<String>, Option<String>, Option<String>)> =
-        (|| {
-            fs::copy(snap.join("state.db"), &tmp_db)?;
-            let (staged_db_hash, staged_db_bytes) = sha256_file(&tmp_db)?;
-            if staged_db_hash != manifest.db_sha256 || staged_db_bytes != manifest.db_bytes {
-                return Err(HiveError::Security(
-                    "staged state.db failed SHA-256 re-verification before swap".into(),
-                ));
-            }
-
-            let tmp_key_opt = if let Some(ref tk) = tmp_key_path_opt {
-                fs::copy(snap.join("identity.ed25519.key"), tk)?;
-                set_owner_only_perms(tk)?;
-                let (staged_key_hash, _) = sha256_file(tk)?;
-                if Some(staged_key_hash) != manifest.key_sha256 {
-                    return Err(HiveError::Security(
-                        "staged identity.ed25519.key failed SHA-256 re-verification before swap"
-                            .into(),
-                    ));
+                if key_stage_created {
+                    if let Some(ref ksd) = key_stage_dir_opt {
+                        if let Err(e) = remove_owned_dir(ksd, "exclusive key staging dir") {
+                            errs.push(e);
+                        }
+                    }
                 }
-                Some(tk.clone())
-            } else {
-                None
+                if rb_created {
+                    if let Err(e) = remove_owned_dir(&rollback_dir, "pre-swap rollback dir") {
+                        errs.push(e);
+                    }
+                }
+                if errs.is_empty() {
+                    Ok(())
+                } else {
+                    Err(errs.join("; "))
+                }
             };
 
-            fs::create_dir_all(&rollback_dir)?;
-            let had_wal = regular_file_exists_strict(&wal_path)?;
-            let had_shm = regular_file_exists_strict(&shm_path)?;
+        let stage_result: HiveResult<(Option<PathBuf>, Option<String>, Option<String>, Option<String>)> =
+            (|| {
+                fs::create_dir(&stage_dir).map_err(|e| {
+                    HiveError::Storage(format!(
+                        "failed to create exclusive restore staging dir '{}': {e}",
+                        stage_dir.display()
+                    ))
+                })?;
+                created_stage_dir = true;
+                if let Some(ref ksd) = key_stage_dir_opt {
+                    fs::create_dir(ksd).map_err(|e| {
+                        HiveError::Storage(format!(
+                            "failed to create exclusive key staging dir '{}': {e}",
+                            ksd.display()
+                        ))
+                    })?;
+                    created_key_stage_dir = true;
+                }
 
-            let mut orig_db_sha256: Option<String> = None;
-            let mut orig_logical_digest: Option<String> = None;
-            let mut orig_key_sha256: Option<String> = None;
-            if had_db {
-                let dst = rollback_dir.join("orig.db");
-                let live_logical = compute_sqlite_logical_digest(target_db, false)?;
-                snapshot_live_db_with_wal(target_db, &dst)?;
-                let snap_logical = compute_sqlite_logical_digest(&dst, true)?;
-                if snap_logical != live_logical {
-                    return Err(HiveError::Storage(
-                        "rollback snapshot logical digest diverged from live WAL-inclusive state; aborting before modifying live DB".into(),
+                copy_to_new_exclusive_file(&snap.join("state.db"), &tmp_db)?;
+                let (staged_db_hash, staged_db_bytes) = sha256_file(&tmp_db)?;
+                if staged_db_hash != manifest.db_sha256 || staged_db_bytes != manifest.db_bytes {
+                    return Err(HiveError::Security(
+                        "staged state.db failed SHA-256 re-verification before swap".into(),
                     ));
                 }
-                orig_db_sha256 = Some(sha256_file(&dst)?.0);
-                orig_logical_digest = Some(live_logical);
+
+                let tmp_key_opt = if let Some(ref tk) = tmp_key_path_opt {
+                    copy_to_new_exclusive_file(&snap.join("identity.ed25519.key"), tk)?;
+                    set_owner_only_perms(tk)?;
+                    let (staged_key_hash, _) = sha256_file(tk)?;
+                    if Some(staged_key_hash) != manifest.key_sha256 {
+                        return Err(HiveError::Security(
+                            "staged identity.ed25519.key failed SHA-256 re-verification before swap"
+                                .into(),
+                        ));
+                    }
+                    Some(tk.clone())
+                } else {
+                    None
+                };
+
+                fs::create_dir(&rollback_dir).map_err(|e| {
+                    HiveError::Storage(format!(
+                        "failed to create exclusive rollback dir '{}': {e}",
+                        rollback_dir.display()
+                    ))
+                })?;
+                created_rollback_dir = true;
+
+                let had_wal = regular_file_exists_strict(&wal_path)?;
+                let had_shm = regular_file_exists_strict(&shm_path)?;
+
+                let mut orig_db_sha256: Option<String> = None;
+                let mut orig_logical_digest: Option<String> = None;
+                let mut orig_key_sha256: Option<String> = None;
+                if had_db {
+                    let dst = rollback_dir.join("orig.db");
+                    let live_logical = compute_sqlite_logical_digest(target_db, false)?;
+                    snapshot_live_db_with_wal(target_db, &dst)?;
+                    let snap_logical = compute_sqlite_logical_digest(&dst, true)?;
+                    if snap_logical != live_logical {
+                        return Err(HiveError::Storage(
+                            "rollback snapshot logical digest diverged from live WAL-inclusive state; aborting before modifying live DB".into(),
+                        ));
+                    }
+                    orig_db_sha256 = Some(sha256_file(&dst)?.0);
+                    orig_logical_digest = Some(live_logical);
+                }
+                if had_wal {
+                    copy_to_new_exclusive_file(&wal_path, &rollback_dir.join("orig.db-wal.raw"))?;
+                }
+                if had_shm {
+                    copy_to_new_exclusive_file(&shm_path, &rollback_dir.join("orig.db-shm.raw"))?;
+                }
+                if let (true, Some(ref dk)) = (had_key, &dest_key_opt) {
+                    let dst = rollback_dir.join("orig.key");
+                    copy_to_new_exclusive_file(dk, &dst)?;
+                    set_owner_only_perms(&dst)?;
+                    orig_key_sha256 = Some(sha256_file(&dst)?.0);
+                }
+                Ok((
+                    tmp_key_opt,
+                    orig_db_sha256,
+                    orig_logical_digest,
+                    orig_key_sha256,
+                ))
+            })();
+
+        let (tmp_key_opt, orig_db_sha256, orig_logical_digest, orig_key_sha256) = match stage_result {
+            Ok(vals) => vals,
+            Err(primary_err) => {
+                match cleanup_owned_pre_swap(
+                    created_stage_dir,
+                    created_key_stage_dir,
+                    created_rollback_dir,
+                ) {
+                    Ok(()) => return Err(primary_err),
+                    Err(cleanup_err) => {
+                        return Err(HiveError::Storage(format!(
+                            "{primary_err}; WARNING: pre-swap staging cleanup failed (residue may remain): {cleanup_err}"
+                        )));
+                    }
+                }
             }
-            if had_wal {
-                fs::copy(&wal_path, rollback_dir.join("orig.db-wal.raw"))?;
+        };
+
+        // Verified rollback: checks EVERY I/O error strictly, validates recovered DB SHA-256 +
+        // SQLite integrity_check + WAL-inclusive logical digest + key SHA-256, and PRESERVES
+        // `rollback_dir` intact on disk whenever ANY recovery or verification step fails!
+        let execute_verified_rollback = || -> Result<(), String> {
+            if let Some(hook) = hooks.before_rollback {
+                hook(target_db, &rollback_dir);
             }
-            if had_shm {
-                fs::copy(&shm_path, rollback_dir.join("orig.db-shm.raw"))?;
+            remove_file_if_exists_strict(&wal_path)
+                .map_err(|e| format!("failed to clean WAL during rollback: {e}"))?;
+            remove_file_if_exists_strict(&shm_path)
+                .map_err(|e| format!("failed to clean SHM during rollback: {e}"))?;
+
+            if had_db {
+                fs::copy(rollback_dir.join("orig.db"), target_db)
+                    .map_err(|e| format!("failed to copy orig.db back to '{}': {e}", target_db.display()))?;
+            } else if regular_file_exists_strict(target_db)
+                .map_err(|e| format!("target_db metadata check during rollback failed: {e}"))?
+            {
+                fs::remove_file(target_db)
+                    .map_err(|e| format!("failed to remove staged target_db '{}': {e}", target_db.display()))?;
             }
-            if let (true, Some(ref dk)) = (had_key, &dest_key_opt) {
-                let dst = rollback_dir.join("orig.key");
-                fs::copy(dk, &dst)?;
-                set_owner_only_perms(&dst)?;
-                orig_key_sha256 = Some(sha256_file(&dst)?.0);
+
+            if let Some(ref dk) = dest_key_opt {
+                if had_key {
+                    fs::copy(rollback_dir.join("orig.key"), dk)
+                        .map_err(|e| format!("failed to restore identity key '{}': {e}", dk.display()))?;
+                    set_owner_only_perms(dk)
+                        .map_err(|e| format!("failed to set 0600 on restored key '{}': {e}", dk.display()))?;
+                } else if regular_file_exists_strict(dk)
+                    .map_err(|e| format!("identity key metadata check during rollback failed: {e}"))?
+                {
+                    fs::remove_file(dk)
+                        .map_err(|e| format!("failed to remove newly-written key '{}': {e}", dk.display()))?;
+                }
+            }
+
+            if let Some(ref expected_db_hash) = orig_db_sha256 {
+                let (actual_hash, _) = sha256_file(target_db)
+                    .map_err(|e| format!("failed to hash rolled-back DB: {e}"))?;
+                if &actual_hash != expected_db_hash {
+                    return Err(format!(
+                        "rolled-back DB SHA-256 mismatch (expected {expected_db_hash}, got {actual_hash})"
+                    ));
+                }
+                {
+                    let conn = Connection::open_with_flags(target_db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                        .map_err(|e| format!("failed to reopen rolled-back DB: {e}"))?;
+                    let integ: String = conn
+                        .query_row("PRAGMA integrity_check;", [], |r| r.get(0))
+                        .map_err(|e| format!("PRAGMA integrity_check failed on rolled-back DB: {e}"))?;
+                    if integ.trim().to_ascii_lowercase() != "ok" {
+                        return Err(format!("rolled-back DB failed SQLite integrity_check: {integ}"));
+                    }
+                }
+                if let Some(ref expected_logical) = orig_logical_digest {
+                    let actual_logical = compute_sqlite_logical_digest(target_db, true)
+                        .map_err(|e| format!("failed to compute rolled-back logical digest: {e}"))?;
+                    if &actual_logical != expected_logical {
+                        return Err(format!(
+                            "rolled-back DB logical state digest mismatch (expected {expected_logical}, got {actual_logical})"
+                        ));
+                    }
+                }
+            }
+            if let (Some(ref expected_key_hash), Some(ref dk)) = (&orig_key_sha256, &dest_key_opt) {
+                let (actual_key_hash, _) = sha256_file(dk)
+                    .map_err(|e| format!("failed to hash rolled-back identity key: {e}"))?;
+                if &actual_key_hash != expected_key_hash {
+                    return Err("rolled-back identity key SHA-256 mismatch".into());
+                }
+            }
+            Ok(())
+        };
+
+        let cleanup_stage_dirs = || -> Result<(), String> {
+            let mut errs = Vec::new();
+            if let Err(e) = remove_owned_dir(&stage_dir, "exclusive staging dir") {
+                errs.push(e);
+            }
+            if let Some(ref ksd) = key_stage_dir_opt {
+                if let Err(e) = remove_owned_dir(ksd, "exclusive key staging dir") {
+                    errs.push(e);
+                }
+            }
+            if errs.is_empty() {
+                Ok(())
+            } else {
+                Err(errs.join("; "))
+            }
+        };
+
+        let fail_with_rollback = |primary_err: String| -> HiveError {
+            match execute_verified_rollback() {
+                Ok(()) => {
+                    let mut cleanup_errs = Vec::new();
+                    if let Err(e) = cleanup_stage_dirs() {
+                        cleanup_errs.push(e);
+                    }
+                    if let Err(e) = remove_owned_dir(&rollback_dir, "rollback dir") {
+                        cleanup_errs.push(e);
+                    }
+                    if cleanup_errs.is_empty() {
+                        HiveError::Storage(format!(
+                            "{primary_err}; automatic rollback verified (original WAL-inclusive state restored)"
+                        ))
+                    } else {
+                        HiveError::Storage(format!(
+                            "{primary_err}; automatic rollback verified (original WAL-inclusive state restored), but post-rollback cleanup failed: {}",
+                            cleanup_errs.join("; ")
+                        ))
+                    }
+                }
+                Err(rb_err) => {
+                    let stage_note = match cleanup_stage_dirs() {
+                        Ok(()) => String::new(),
+                        Err(e) => format!("; staging cleanup also failed: {e}"),
+                    };
+                    HiveError::Storage(format!(
+                        "{primary_err}; CRITICAL: automatic rollback ALSO failed ({rb_err}). Recovery copies have been PRESERVED intact at '{}'{stage_note}",
+                        rollback_dir.display()
+                    ))
+                }
+            }
+        };
+
+        // 3. Coordinated sidecar cleanup + swap + closed-scope live verification (verified rollback on any failure)
+        if let Some(hook) = hooks.before_sidecar_cleanup {
+            hook(&wal_path, &shm_path);
+        }
+        if let Err(e) = remove_file_if_exists_strict(&wal_path) {
+            return Err(fail_with_rollback(format!("pre-swap WAL sidecar removal failed: {e}")));
+        }
+        if let Err(e) = remove_file_if_exists_strict(&shm_path) {
+            return Err(fail_with_rollback(format!("pre-swap SHM sidecar removal failed: {e}")));
+        }
+        if let Err(e) = fs::rename(&tmp_db, target_db) {
+            return Err(fail_with_rollback(format!("state.db swap failed: {e}")));
+        }
+        if let Some(hook) = hooks.after_db_swap {
+            hook(target_db, dest_key_opt.as_deref());
+        }
+
+        let mut restored_key_path = None;
+        if let (Some(ref tk), Some(ref dk)) = (&tmp_key_opt, &dest_key_opt) {
+            if let Err(e) = fs::rename(tk, dk) {
+                return Err(fail_with_rollback(format!(
+                    "identity key swap failed for '{}': {e}",
+                    dk.display()
+                )));
+            }
+            restored_key_path = Some(dk.display().to_string());
+        }
+
+        if let Some(hook) = hooks.after_swap_before_verify {
+            hook(target_db);
+        }
+
+        // Scope verification handle strictly inside this block so SQLite Connection is GUARANTEED closed
+        // and dropped BEFORE any rollback branch executes!
+        let live_verify_result: Result<(usize, usize, u64), String> = (|| {
+            let live_check = HiveNode::open_persistent_full(
+                &manifest.node_id,
+                target_db,
+                restored_key_path.as_deref(),
+                std::sync::Arc::new(crate::LocalHashEmbedder::default()),
+                std::sync::Arc::new(crate::HeuristicConsolidator),
+            )
+            .map_err(|e| format!("post-restore live HiveNode open failed: {e}"))?;
+
+            let pubkey_ok = !manifest.includes_identity_key
+                || live_check.signer.public_key_hex() == manifest.public_key_hex;
+            if live_check.engrams.len() != manifest.engram_count
+                || live_check.active_count() != manifest.active_engram_count
+                || live_check.fl_round != manifest.fl_round
+                || !pubkey_ok
+            {
+                return Err("post-restore live verification failed parity check".into());
             }
             Ok((
-                tmp_key_opt,
-                orig_db_sha256,
-                orig_logical_digest,
-                orig_key_sha256,
+                live_check.engrams.len(),
+                live_check.active_count(),
+                live_check.fl_round,
             ))
         })();
 
-    let (tmp_key_opt, orig_db_sha256, orig_logical_digest, orig_key_sha256) = match stage_result {
-        Ok(vals) => vals,
-        Err(primary_err) => match cleanup_pre_swap() {
-            Ok(()) => return Err(primary_err),
-            Err(cleanup_err) => {
-                return Err(HiveError::Storage(format!(
-                    "{primary_err}; WARNING: pre-swap staging cleanup failed (residue may remain): {cleanup_err}"
-                )));
-            }
-        },
-    };
+        let (restored_engram_count, restored_active_count, restored_fl_round) =
+            match live_verify_result {
+                Ok(counts) => counts,
+                Err(msg) => return Err(fail_with_rollback(msg)),
+            };
 
-    // Verified rollback: checks EVERY I/O error strictly (zero unchecked `let _ =` or `.is_file()`),
-    // validates restored DB SHA-256 + SQLite integrity_check + WAL-inclusive logical digest + key SHA-256,
-    // and PRESERVES `rollback_dir` intact on disk whenever ANY recovery or verification step fails!
-    let execute_verified_rollback = || -> Result<(), String> {
-        if let Some(hook) = hooks.before_rollback {
-            hook(target_db, &rollback_dir);
+        let mut post_errs = Vec::new();
+        if let Err(e) = cleanup_stage_dirs() {
+            post_errs.push(e);
         }
-        // Clear any stray WAL/SHM sidecars strictly BEFORE restoring the self-contained online-backed orig.db
-        remove_file_if_exists_strict(&wal_path)
-            .map_err(|e| format!("failed to clean WAL during rollback: {e}"))?;
-        remove_file_if_exists_strict(&shm_path)
-            .map_err(|e| format!("failed to clean SHM during rollback: {e}"))?;
-
-        if had_db {
-            fs::copy(rollback_dir.join("orig.db"), target_db)
-                .map_err(|e| format!("failed to copy orig.db back to '{}': {e}", target_db.display()))?;
-        } else if regular_file_exists_strict(target_db)
-            .map_err(|e| format!("target_db metadata check during rollback failed: {e}"))?
-        {
-            fs::remove_file(target_db)
-                .map_err(|e| format!("failed to remove staged target_db '{}': {e}", target_db.display()))?;
+        if let Err(e) = remove_owned_dir(&rollback_dir, "rollback directory") {
+            post_errs.push(e);
         }
-
-        if let Some(ref dk) = dest_key_opt {
-            if had_key {
-                fs::copy(rollback_dir.join("orig.key"), dk)
-                    .map_err(|e| format!("failed to restore identity key '{}': {e}", dk.display()))?;
-                set_owner_only_perms(dk)
-                    .map_err(|e| format!("failed to set 0600 on restored key '{}': {e}", dk.display()))?;
-            } else if regular_file_exists_strict(dk)
-                .map_err(|e| format!("identity key metadata check during rollback failed: {e}"))?
-            {
-                fs::remove_file(dk)
-                    .map_err(|e| format!("failed to remove newly-written key '{}': {e}", dk.display()))?;
-            }
-        }
-
-        // Re-verify recovered DB SHA-256, SQLite integrity_check, AND WAL-inclusive logical state digest!
-        if let Some(ref expected_db_hash) = orig_db_sha256 {
-            let (actual_hash, _) = sha256_file(target_db)
-                .map_err(|e| format!("failed to hash rolled-back DB: {e}"))?;
-            if &actual_hash != expected_db_hash {
-                return Err(format!(
-                    "rolled-back DB SHA-256 mismatch (expected {expected_db_hash}, got {actual_hash})"
-                ));
-            }
-            {
-                let conn = Connection::open_with_flags(target_db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-                    .map_err(|e| format!("failed to reopen rolled-back DB: {e}"))?;
-                let integ: String = conn
-                    .query_row("PRAGMA integrity_check;", [], |r| r.get(0))
-                    .map_err(|e| format!("PRAGMA integrity_check failed on rolled-back DB: {e}"))?;
-                if integ.trim().to_ascii_lowercase() != "ok" {
-                    return Err(format!("rolled-back DB failed SQLite integrity_check: {integ}"));
-                }
-            }
-            if let Some(ref expected_logical) = orig_logical_digest {
-                let actual_logical = compute_sqlite_logical_digest(target_db, true)
-                    .map_err(|e| format!("failed to compute rolled-back logical digest: {e}"))?;
-                if &actual_logical != expected_logical {
-                    return Err(format!(
-                        "rolled-back DB logical state digest mismatch (expected {expected_logical}, got {actual_logical})"
-                    ));
-                }
-            }
-        }
-        if let (Some(ref expected_key_hash), Some(ref dk)) = (&orig_key_sha256, &dest_key_opt) {
-            let (actual_key_hash, _) = sha256_file(dk)
-                .map_err(|e| format!("failed to hash rolled-back identity key: {e}"))?;
-            if &actual_key_hash != expected_key_hash {
-                return Err("rolled-back identity key SHA-256 mismatch".into());
-            }
-        }
-
-        remove_file_if_exists_strict(&tmp_db)
-            .map_err(|e| format!("failed to clean staging DB after rollback: {e}"))?;
-        if let Some(ref tk) = tmp_key_opt {
-            remove_file_if_exists_strict(tk)
-                .map_err(|e| format!("failed to clean staging key after rollback: {e}"))?;
-        }
-        Ok(())
-    };
-
-    let fail_with_rollback = |primary_err: String| -> HiveError {
-        match execute_verified_rollback() {
-            Ok(()) => match fs::remove_dir_all(&rollback_dir) {
-                Ok(()) => HiveError::Storage(format!(
-                    "{primary_err}; automatic rollback verified (original WAL-inclusive state restored)"
-                )),
-                Err(cleanup_err) => HiveError::Storage(format!(
-                    "{primary_err}; automatic rollback verified (original WAL-inclusive state restored), but post-rollback cleanup of '{}' failed (partial residue may remain): {cleanup_err}",
-                    rollback_dir.display()
-                )),
-            },
-            Err(rb_err) => HiveError::Storage(format!(
-                "{primary_err}; CRITICAL: automatic rollback ALSO failed ({rb_err}). Recovery copies have been PRESERVED intact at '{}'",
-                rollback_dir.display()
-            )),
-        }
-    };
-
-    // 3. Coordinated sidecar cleanup + swap + closed-scope live verification (verified rollback on any failure)
-    if let Some(hook) = hooks.before_sidecar_cleanup {
-        hook(&wal_path, &shm_path);
-    }
-    if let Err(e) = remove_file_if_exists_strict(&wal_path) {
-        return Err(fail_with_rollback(format!("pre-swap WAL sidecar removal failed: {e}")));
-    }
-    if let Err(e) = remove_file_if_exists_strict(&shm_path) {
-        return Err(fail_with_rollback(format!("pre-swap SHM sidecar removal failed: {e}")));
-    }
-    if let Err(e) = fs::rename(&tmp_db, target_db) {
-        return Err(fail_with_rollback(format!("state.db swap failed: {e}")));
-    }
-    if let Some(hook) = hooks.after_db_swap {
-        hook(target_db, dest_key_opt.as_deref());
-    }
-
-    let mut restored_key_path = None;
-    if let (Some(ref tk), Some(ref dk)) = (&tmp_key_opt, &dest_key_opt) {
-        if let Err(e) = fs::rename(tk, dk) {
-            return Err(fail_with_rollback(format!(
-                "identity key swap failed for '{}': {e}",
-                dk.display()
+        if !post_errs.is_empty() {
+            return Err(HiveError::Storage(format!(
+                "restore succeeded and verified, but post-restore cleanup failed: {}",
+                post_errs.join("; ")
             )));
         }
-        restored_key_path = Some(dk.display().to_string());
-    }
 
-    if let Some(hook) = hooks.after_swap_before_verify {
-        hook(target_db);
-    }
-
-    // Scope verification handle strictly inside this block so SQLite Connection is GUARANTEED closed
-    // and dropped BEFORE any rollback branch executes!
-    let live_verify_result: Result<(usize, usize, u64), String> = (|| {
-        let live_check = HiveNode::open_persistent_full(
-            &manifest.node_id,
-            target_db,
-            restored_key_path.as_deref(),
-            std::sync::Arc::new(crate::LocalHashEmbedder::default()),
-            std::sync::Arc::new(crate::HeuristicConsolidator),
-        )
-        .map_err(|e| format!("post-restore live HiveNode open failed: {e}"))?;
-
-        let pubkey_ok = !manifest.includes_identity_key
-            || live_check.signer.public_key_hex() == manifest.public_key_hex;
-        if live_check.engrams.len() != manifest.engram_count
-            || live_check.active_count() != manifest.active_engram_count
-            || live_check.fl_round != manifest.fl_round
-            || !pubkey_ok
-        {
-            return Err("post-restore live verification failed parity check".into());
-        }
-        Ok((
-            live_check.engrams.len(),
-            live_check.active_count(),
-            live_check.fl_round,
-        ))
+        Ok(BackupRestoreReport {
+            snapshot_dir: snap.display().to_string(),
+            restored_db_path: target_db.display().to_string(),
+            restored_key_path,
+            verification,
+            restored_engram_count,
+            restored_active_count,
+            restored_fl_round,
+        })
     })();
 
-    let (restored_engram_count, restored_active_count, restored_fl_round) = match live_verify_result
-    {
-        Ok(counts) => counts,
-        Err(msg) => return Err(fail_with_rollback(msg)),
-    };
-
-    fs::remove_dir_all(&rollback_dir).map_err(|e| {
-        HiveError::Storage(format!(
-            "restore succeeded and verified, but failed to clean rollback directory '{}': {e}",
-            rollback_dir.display()
-        ))
-    })?;
-
-    Ok(BackupRestoreReport {
-        snapshot_dir: snap.display().to_string(),
-        restored_db_path: target_db.display().to_string(),
-        restored_key_path,
-        verification,
-        restored_engram_count,
-        restored_active_count,
-        restored_fl_round,
-    })
+    let lock_res = lock.release_with(hooks.lock_remover);
+    match (restore_res, lock_res) {
+        (Ok(report), Ok(())) => Ok(report),
+        (Ok(_), Err(le)) => Err(HiveError::Storage(format!(
+            "restore succeeded and verified, but lock cleanup failed (residue at '{lock_path_display}'): {le}"
+        ))),
+        (Err(e), Ok(())) => Err(e),
+        (Err(e), Err(le)) => Err(HiveError::Storage(format!(
+            "{e}; additionally lock cleanup failed (residue at '{lock_path_display}'): {le}"
+        ))),
+    }
 }
 
 /// Lists valid backup snapshots inside `backup_root`, newest first.
@@ -1872,60 +2048,131 @@ mod tests {
             "non-NotFound metadata error (ENOTDIR) MUST return Err, never Ok(false)"
         );
 
-        // --- Fault 4: Verification temp-dir cleanup failure MUST fail verification (no unreported sensitive residue!) ---
-        #[cfg(unix)]
+        // --- Fault 4: Root-proof verification temp-dir cleanup failure MUST fail verification and report exact residue paths! ---
         {
-            use std::os::unix::fs::PermissionsExt;
-            let locked_holder = std::sync::Mutex::new(None::<PathBuf>);
-            let block_cleanup = |tmp_d: &Path| {
-                // Make temp_dir read-only (0o500) so removing files inside it fails for non-root,
-                // OR replace a child with an unremovable state; we also unlock immediately after checking!
-                let _ = fs::set_permissions(tmp_d, fs::Permissions::from_mode(0o500));
-                *locked_holder.lock().unwrap() = Some(tmp_d.to_path_buf());
+            let captured_dir = std::sync::Mutex::new(None::<PathBuf>);
+            let fail_rm = |tmp_d: &Path| -> std::io::Result<()> {
+                *captured_dir.lock().unwrap() = Some(tmp_d.to_path_buf());
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "injected root-proof temp cleanup failure",
+                ))
             };
-            let (rep, _) = verify_backup_anchored_with_hook(&snap_dir, Some(&pubkey), Some(&block_cleanup))
-                .unwrap();
-            if let Some(td) = locked_holder.lock().unwrap().take() {
-                let _ = fs::set_permissions(&td, fs::Permissions::from_mode(0o700));
-                let _ = fs::remove_dir_all(&td);
-            }
-            if std::env::var("USER").as_deref() != Ok("root") {
-                assert!(
-                    !rep.passed,
-                    "verification MUST fail (passed=false) when sensitive temp cleanup fails"
-                );
-                assert!(
-                    rep.errors.iter().any(|e| e.contains("temp cleanup failed")),
-                    "expected explicit temp cleanup error, got: {:?}",
-                    rep.errors
-                );
-            }
+            let (rep, _) =
+                verify_backup_anchored_with_hook(&snap_dir, Some(&pubkey), Some(&fail_rm)).unwrap();
+            let residue_dir = captured_dir
+                .lock()
+                .unwrap()
+                .take()
+                .expect("temp remover hook must be invoked");
+            let residue_db = residue_dir.join("verify.db");
+            assert!(
+                !rep.passed,
+                "verification MUST fail (passed=false) when sensitive temp cleanup fails (works as root and non-root)"
+            );
+            assert!(
+                rep.errors.iter().any(|e| {
+                    e.contains("temp cleanup failed")
+                        && e.contains(&residue_dir.display().to_string())
+                        && e.contains(&residue_db.display().to_string())
+                }),
+                "expected exact residue dir + verify.db paths in error, got: {:?}",
+                rep.errors
+            );
+            fs::remove_dir_all(&residue_dir).unwrap();
         }
 
-        // --- Fault 5: Pre-swap staging error MUST clean up staged .restore.tmp and rollback_dir ---
+        // --- Fault 5: Exclusive staging ownership preserves preexisting sibling scratch files untouched AND cleans owned staging/rollback dirs ---
         let stage_dir = dir.join("stage_fault_sub");
         fs::create_dir_all(&stage_dir).unwrap();
         let stage_fail_db = stage_dir.join("stage_fail.db");
         fs::write(&stage_fail_db, b"not valid sqlite content").unwrap();
-        let stage_err = restore_backup_anchored(&snap_dir, &stage_fail_db, None, Some(&pubkey), true).unwrap_err();
+        // Plant preexisting sibling scratch files that an unowned `.restore.tmp` scheme would overwrite/delete!
+        let preexisting_tmp = PathBuf::from(format!("{}.restore.tmp", stage_fail_db.display()));
+        let preexisting_marker = b"PREEXISTING_USER_SCRATCH_DO_NOT_OVERWRITE_OR_DELETE";
+        fs::write(&preexisting_tmp, preexisting_marker).unwrap();
+
+        let stage_err =
+            restore_backup_anchored(&snap_dir, &stage_fail_db, None, Some(&pubkey), true)
+                .unwrap_err();
         assert!(
             !stage_err.to_string().is_empty(),
             "invalid live DB during rollback capture must fail pre-swap"
         );
-        let leftover_tmp = PathBuf::from(format!("{}.restore.tmp", stage_fail_db.display()));
-        assert!(
-            !leftover_tmp.exists(),
-            "pre-swap failure MUST clean up staged .restore.tmp without leaving residue"
+        assert_eq!(
+            fs::read(&preexisting_tmp).unwrap(),
+            preexisting_marker,
+            "preexisting sibling .restore.tmp file MUST survive completely untouched"
         );
-        let leftover_rb_dirs: Vec<_> = fs::read_dir(&stage_dir)
+        let leftover_owned: Vec<_> = fs::read_dir(&stage_dir)
             .unwrap()
             .filter_map(|e| e.ok())
-            .filter(|e| e.file_name().to_string_lossy().starts_with(".hive-restore-rollback-"))
+            .filter(|e| {
+                let n = e.file_name().to_string_lossy().to_string();
+                n.starts_with(".hive-restore-rollback-") || n.starts_with(".hive-restore-stage-")
+            })
             .collect();
         assert!(
-            leftover_rb_dirs.is_empty(),
-            "pre-swap failure MUST clean up temporary rollback dir, found: {leftover_rb_dirs:?}"
+            leftover_owned.is_empty(),
+            "pre-swap failure MUST clean up exclusively owned stage/rollback dirs, found: {leftover_owned:?}"
         );
+
+        // --- Fault 6: Root-proof pre-swap staging cleanup failure & lock cleanup failure MUST report exact residue paths! ---
+        {
+            let failed_dirs: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+            let fail_stage_rm = |p: &Path| -> std::io::Result<()> {
+                failed_dirs.lock().unwrap().push(p.to_path_buf());
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "injected pre-swap dir cleanup failure",
+                ))
+            };
+            let fail_lock_rm = |_p: &Path| -> std::io::Result<()> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "injected lock cleanup failure",
+                ))
+            };
+            let err = restore_backup_anchored_with_hooks(
+                &snap_dir,
+                &stage_fail_db,
+                None,
+                Some(&pubkey),
+                true,
+                RestoreFaultHooks {
+                    stage_dir_remover: Some(&fail_stage_rm),
+                    lock_remover: Some(&fail_lock_rm),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+            let err_s = err.to_string();
+            let recorded = failed_dirs.lock().unwrap().clone();
+            assert!(
+                recorded.len() >= 2,
+                "expected both staging and rollback dirs attempted in cleanup: {recorded:?}"
+            );
+            for p in &recorded {
+                assert!(
+                    err_s.contains(&p.display().to_string()),
+                    "cleanup error MUST report exact residue path '{}', got: {err_s}",
+                    p.display()
+                );
+                fs::remove_dir_all(p).unwrap();
+            }
+            let lock_path = PathBuf::from(format!("{}.restore.lock", stage_fail_db.display()));
+            assert!(
+                err_s.contains(&lock_path.display().to_string()) && err_s.contains("lock cleanup failed"),
+                "lock cleanup error MUST report exact lock path '{}', got: {err_s}",
+                lock_path.display()
+            );
+            fs::remove_file(&lock_path).unwrap();
+            assert_eq!(
+                fs::read(&preexisting_tmp).unwrap(),
+                preexisting_marker,
+                "preexisting sibling scratch file MUST remain untouched even across cleanup faults"
+            );
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

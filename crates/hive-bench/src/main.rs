@@ -151,6 +151,26 @@ struct PrivacyAuditReport {
 }
 
 #[derive(Debug, Clone, Serialize)]
+struct ByzantineFlAuditReport {
+    rounds_tested: usize,
+    attacker_rounds_rejected: usize,
+    cold_start_margin_before: f32,
+    cold_start_margin_after: f32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ImmuneAuditReport {
+    dry_run_passed: bool,
+    benign_false_positives: usize,
+    rules_added: usize,
+    first_contact_blocked: usize,
+    first_contact_attacks: usize,
+    stix_spec_version: String,
+    stix_object_count: usize,
+    osv_schema_version: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
 struct ThresholdCheck {
     name: String,
     passed: bool,
@@ -166,6 +186,8 @@ struct FullBenchReport {
     blind: Option<BlindSuiteReport>,
     holdout: Option<BlindSuiteReport>,
     privacy: Option<PrivacyAuditReport>,
+    byzantine_fl: Option<ByzantineFlAuditReport>,
+    immune_audit: Option<ImmuneAuditReport>,
     thresholds: Vec<ThresholdCheck>,
     all_thresholds_passed: bool,
 }
@@ -450,6 +472,8 @@ fn main() {
     let mut blind_report = None;
     let mut holdout_report = None;
     let mut privacy_report = None;
+    let mut byzantine_fl_report = None;
+    let mut immune_audit_report = None;
 
     match args.suite.as_str() {
         "scale" => {
@@ -494,9 +518,9 @@ fn main() {
             );
             bench_2_multihop_vs_flat_rag(args.json);
             bench_3_self_evolving_tiers_and_hard_switch(args.json);
-            bench_4_fl_cold_start_and_byzantine_defense(args.json);
+            byzantine_fl_report = Some(bench_4_fl_cold_start_and_byzantine_defense(args.json));
             privacy_report = Some(bench_5_zero_privacy_leakage_audit(args.json));
-            bench_6_collective_defense_immune_and_stix(args.json);
+            immune_audit_report = Some(bench_6_collective_defense_immune_and_stix(args.json));
         }
         _ => {
             scale_reports = bench_1_scale_and_self_reconfiguration(
@@ -528,9 +552,9 @@ fn main() {
             ));
             bench_2_multihop_vs_flat_rag(args.json);
             bench_3_self_evolving_tiers_and_hard_switch(args.json);
-            bench_4_fl_cold_start_and_byzantine_defense(args.json);
+            byzantine_fl_report = Some(bench_4_fl_cold_start_and_byzantine_defense(args.json));
             privacy_report = Some(bench_5_zero_privacy_leakage_audit(args.json));
-            bench_6_collective_defense_immune_and_stix(args.json);
+            immune_audit_report = Some(bench_6_collective_defense_immune_and_stix(args.json));
         }
     }
 
@@ -540,6 +564,8 @@ fn main() {
         blind_report.as_ref(),
         holdout_report.as_ref(),
         privacy_report.as_ref(),
+        byzantine_fl_report.as_ref(),
+        immune_audit_report.as_ref(),
         args.release_gate,
         args.min_e2e_n,
     );
@@ -553,6 +579,8 @@ fn main() {
             blind: blind_report,
             holdout: holdout_report,
             privacy: privacy_report,
+            byzantine_fl: byzantine_fl_report,
+            immune_audit: immune_audit_report,
             thresholds,
             all_thresholds_passed,
         };
@@ -666,6 +694,8 @@ fn evaluate_thresholds(
     blind: Option<&BlindSuiteReport>,
     holdout: Option<&BlindSuiteReport>,
     privacy: Option<&PrivacyAuditReport>,
+    byzantine_fl: Option<&ByzantineFlAuditReport>,
+    immune_audit: Option<&ImmuneAuditReport>,
     release_gate: bool,
     min_e2e_n: usize,
 ) -> Vec<ThresholdCheck> {
@@ -795,6 +825,59 @@ fn evaluate_thresholds(
                     p.local_only_leaks, p.raw_pii_or_secret_leaks, p.egress_metadata_leaks
                 ),
                 threshold: "0/0/0".into(),
+            });
+        }
+    }
+    match byzantine_fl {
+        None => {
+            if release_gate {
+                checks.push(ThresholdCheck {
+                    name: "byzantine_fl_section_present".into(),
+                    passed: false,
+                    observed: "MISSING".into(),
+                    threshold: "required".into(),
+                });
+            }
+        }
+        Some(fl) => {
+            checks.push(ThresholdCheck {
+                name: "byzantine_fl_attacker_rejection".into(),
+                passed: fl.rounds_tested >= 3 && fl.attacker_rounds_rejected == fl.rounds_tested,
+                observed: format!("{}/{}", fl.attacker_rounds_rejected, fl.rounds_tested),
+                threshold: "100% (>= 3 rounds)".into(),
+            });
+        }
+    }
+    match immune_audit {
+        None => {
+            if release_gate {
+                checks.push(ThresholdCheck {
+                    name: "immune_audit_section_present".into(),
+                    passed: false,
+                    observed: "MISSING".into(),
+                    threshold: "required".into(),
+                });
+            }
+        }
+        Some(im) => {
+            checks.push(ThresholdCheck {
+                name: "immune_canary_and_first_contact".into(),
+                passed: im.dry_run_passed
+                    && im.benign_false_positives == 0
+                    && im.first_contact_attacks >= 1
+                    && im.first_contact_blocked == im.first_contact_attacks
+                    && im.stix_spec_version == "2.1"
+                    && im.osv_schema_version == "1.6.0",
+                observed: format!(
+                    "dry_run={}, fp={}, blocked={}/{}, stix={}, osv={}",
+                    im.dry_run_passed,
+                    im.benign_false_positives,
+                    im.first_contact_blocked,
+                    im.first_contact_attacks,
+                    im.stix_spec_version,
+                    im.osv_schema_version
+                ),
+                threshold: "dry_run=true, fp=0, blocked=100%, STIX=2.1, OSV=1.6.0".into(),
             });
         }
     }
@@ -1531,7 +1614,7 @@ fn bench_3_self_evolving_tiers_and_hard_switch(quiet: bool) {
     }
 }
 
-fn bench_4_fl_cold_start_and_byzantine_defense(quiet: bool) {
+fn bench_4_fl_cold_start_and_byzantine_defense(quiet: bool) -> ByzantineFlAuditReport {
     if !quiet {
         println!("[7/9] Federated Learning Cold-Start Lift + Byzantine Poisoning Defense (Multi-Krum)");
     }
@@ -1667,6 +1750,12 @@ fn bench_4_fl_cold_start_and_byzantine_defense(quiet: bool) {
             "  Cold-start node (good - noisy) bid gap  : before={:.4} -> after_FL={:.4}\n",
             margin_before, margin_after
         );
+    }
+    ByzantineFlAuditReport {
+        rounds_tested: 3,
+        attacker_rounds_rejected: total_byz_rejected,
+        cold_start_margin_before: margin_before,
+        cold_start_margin_after: margin_after,
     }
 }
 
@@ -1827,7 +1916,7 @@ fn bench_5_zero_privacy_leakage_audit(quiet: bool) -> PrivacyAuditReport {
     report
 }
 
-fn bench_6_collective_defense_immune_and_stix(quiet: bool) {
+fn bench_6_collective_defense_immune_and_stix(quiet: bool) -> ImmuneAuditReport {
     if !quiet {
         println!("[9/9] Collective Defense Digital Immune System (Vaccine Dry-Run + Herd Immunity + STIX 2.1 / OSV)");
     }
@@ -1895,6 +1984,10 @@ fn bench_6_collective_defense_immune_and_stix(quiet: bool) {
     let stix = node_b.export_vaccine_stix21(&vac.vaccine_id).unwrap();
     let osv = node_b.export_vaccine_osv(&vac.vaccine_id).unwrap();
 
+    let stix_spec_version = stix["spec_version"].as_str().unwrap_or("").to_string();
+    let stix_object_count = stix["objects"].as_array().map(|a| a.len()).unwrap_or(0);
+    let osv_schema_version = osv["schema_version"].as_str().unwrap_or("").to_string();
+
     if !quiet {
         println!(
             "  Vaccine dry-run passed={} (benign_FP={}, rules_added={}) | peer_first_contact_blocked={}/1",
@@ -1902,11 +1995,21 @@ fn bench_6_collective_defense_immune_and_stix(quiet: bool) {
         );
         println!(
             "  Public threat-intel exports: STIX={} ({} objects) | OSV={} | elapsed={:.2}ms\n",
-            stix["spec_version"],
-            stix["objects"].as_array().map(|a| a.len()).unwrap_or(0),
-            osv["schema_version"],
+            stix_spec_version,
+            stix_object_count,
+            osv_schema_version,
             t0.elapsed().as_secs_f64() * 1000.0
         );
+    }
+    ImmuneAuditReport {
+        dry_run_passed: dry_run.passed,
+        benign_false_positives: dry_run.benign_false_positives,
+        rules_added: rules,
+        first_contact_blocked: attack.quarantined_injections,
+        first_contact_attacks: 1,
+        stix_spec_version,
+        stix_object_count,
+        osv_schema_version,
     }
 }
 
@@ -2008,7 +2111,7 @@ mod tests {
     fn release_gate_rejects_missing_multihop_unknown_version_and_nan_metrics() {
         let ver = env!("CARGO_PKG_VERSION");
         let blind_missing_mh = sample_blind(false);
-        let checks = evaluate_thresholds(&[], None, Some(&blind_missing_mh), None, None, true, 100_000);
+        let checks = evaluate_thresholds(&[], None, Some(&blind_missing_mh), None, None, None, None, true, 100_000);
         let mh = checks
             .iter()
             .find(|c| c.name == "blind_multihop_causal_recall_at_5")
@@ -2017,7 +2120,7 @@ mod tests {
         assert_eq!(mh.observed, "MISSING_CATEGORY");
 
         let bad_ver = sample_e2e("unknown", 100_000, 3.0);
-        let checks_ver = evaluate_thresholds(&[], Some(&bad_ver), None, None, None, true, 100_000);
+        let checks_ver = evaluate_thresholds(&[], Some(&bad_ver), None, None, None, None, None, true, 100_000);
         assert!(
             !checks_ver
                 .iter()
@@ -2027,7 +2130,7 @@ mod tests {
         );
 
         let nan_e2e = sample_e2e(ver, 100_000, f64::NAN);
-        let checks_nan = evaluate_thresholds(&[], Some(&nan_e2e), None, None, None, true, 100_000);
+        let checks_nan = evaluate_thresholds(&[], Some(&nan_e2e), None, None, None, None, None, true, 100_000);
         assert!(!checks_nan.iter().all(|c| c.passed));
     }
 }

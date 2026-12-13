@@ -1,30 +1,48 @@
 #!/usr/bin/env python3
-"""Reusable read-only checkpoint verifier for HIVE MIND release candidates.
+"""Reusable read-only checkpoint verifier for HIVE MIND release candidates & published releases.
 
 Independently executes:
-1. Clean git working tree & exact crate_version consistency across Cargo.toml & package.json files.
-2. Full SHA-256 verification of all corpora in benchmarks/MANIFEST.sha256.
-3. Full schema + observation-recomputed validation of benchmarks/evidence-v<VER>.json.
-4. All 4 independent Checkpoint #2C malformed evidence mutations executed IN-MEMORY against the
-   actual release evidence bundle (missing `observed`, recall 2.0, holdout=blind, reversed CI).
-5. Optional GitHub tag/CI/release chronology verification (`--check-github-release vX.Y.Z`).
+1. Full SHA-256 verification of all corpora in benchmarks/MANIFEST.sha256 + on-disk corpus parsing.
+2. Full mathematical + schema + canonical-threshold validation of benchmarks/evidence-v<VER>.json.
+3. All 30 independent malformed evidence mutations (4 CP2C + 14 CP2D + 12 contract/schema mutations)
+   executed IN-MEMORY directly against the REAL release evidence bundle.
+4. Optional GitHub release verification (`--check-github-release`):
+   - Exact tag -> commit equality & exact .github/workflows/ci.yml main-push CI chronology
+     (CI completed strictly BEFORE release publishedAt).
+   - Exact 6 required release asset filenames (no missing, no extra).
+   - Downloads ALL 6 published release assets via `gh release download` into a temp directory,
+     verifies `SHA256SUMS.txt` byte-for-byte on EVERY downloaded asset, verifies Mach-O/ELF
+     platform binary headers across all 3 platforms, and executes the downloaded host-native
+     `hived` binary (`--version`, live `/health`, live `local_only` `/v1/federation/consent`).
 """
 
 import argparse
-import copy
 import hashlib
 import importlib.util
 import json
 import os
+import platform
+import signal
+import socket
 import subprocess
 import sys
+import tarfile
+import tempfile
+import time
+import urllib.request
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-spec = importlib.util.spec_from_file_location(
-    "validate_evidence", os.path.join(REPO_ROOT, "scripts", "validate-evidence.py")
-)
-ve = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(ve)
+
+
+def load_module(name: str, rel_path: str):
+    spec = importlib.util.spec_from_file_location(name, os.path.join(REPO_ROOT, rel_path))
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+ve = load_module("validate_evidence", "scripts/validate-evidence.py")
+tv = load_module("test_evidence_validator", "scripts/test-evidence-validator.py")
 
 
 def sha256_file(path: str) -> str:
@@ -35,79 +53,195 @@ def sha256_file(path: str) -> str:
     return h.hexdigest()
 
 
+def host_target() -> str:
+    os_name = platform.system().lower()
+    mach = platform.machine().lower()
+    if os_name == "darwin" and mach in ("arm64", "aarch64"):
+        return "darwin-arm64"
+    if os_name == "darwin" and mach == "x86_64":
+        return "darwin-x86_64"
+    if os_name == "linux" and mach in ("x86_64", "amd64"):
+        return "linux-x86_64"
+    raise RuntimeError(f"Unsupported host platform: {os_name}-{mach}")
+
+
+def verify_downloaded_release(tag: str, ver: str):
+    expected_assets = {
+        f"hived-{tag}-darwin-arm64.tar.gz",
+        f"hived-{tag}-darwin-x86_64.tar.gz",
+        f"hived-{tag}-linux-x86_64.tar.gz",
+        "install.sh",
+        f"evidence-{tag}.json",
+        "SHA256SUMS.txt",
+    }
+    rel = json.loads(
+        subprocess.check_output(
+            ["gh", "release", "view", tag, "--json", "publishedAt,isDraft,isPrerelease,assets"],
+            cwd=REPO_ROOT,
+            text=True,
+        )
+    )
+    assert rel["isDraft"] is False, "Release must not remain draft"
+    assert rel["isPrerelease"] is False, "Release must not be prerelease"
+    actual_assets = {a["name"] for a in rel["assets"]}
+    assert actual_assets == expected_assets, (
+        f"Release asset set mismatch: expected {sorted(expected_assets)}, got {sorted(actual_assets)}"
+    )
+
+    head = subprocess.check_output(["git", "-C", REPO_ROOT, "rev-parse", "HEAD"], text=True).strip()
+    tag_sha = subprocess.check_output(["git", "-C", REPO_ROOT, "rev-parse", f"{tag}^{{commit}}"], text=True).strip()
+    assert head == tag_sha, f"HEAD ({head}) != {tag}^{{commit}} ({tag_sha})"
+
+    ci_runs = json.loads(
+        subprocess.check_output(
+            [
+                "gh",
+                "api",
+                f"repos/up2itnow0822/Hive-Mind/actions/workflows/ci.yml/runs?head_sha={tag_sha}&branch=main&event=push&per_page=5",
+            ],
+            cwd=REPO_ROOT,
+            text=True,
+        )
+    )["workflow_runs"]
+    good_ci = [r for r in ci_runs if r["conclusion"] == "success" and r["status"] == "completed"]
+    assert good_ci, f"No passing main-push CI run found for exact commit {tag_sha}"
+    ci_done = good_ci[0]["updated_at"]
+    pub_at = rel["publishedAt"]
+    assert ci_done < pub_at, f"CI completed ({ci_done}) is NOT strictly before release published ({pub_at})!"
+
+    # Download all 6 published assets, verify byte-for-byte SHA256SUMS.txt, check binary headers,
+    # and smoke-execute the downloaded host-native hived binary!
+    with tempfile.TemporaryDirectory(prefix=f"hive-verify-rel-{tag}-") as td:
+        subprocess.check_call(
+            ["gh", "release", "download", tag, "--dir", td, "--repo", "up2itnow0822/Hive-Mind"],
+            cwd=REPO_ROOT,
+            stdout=subprocess.DEVNULL,
+        )
+        sums_path = os.path.join(td, "SHA256SUMS.txt")
+        parsed_sums = {}
+        with open(sums_path, "r", encoding="utf-8") as f:
+            for line in f:
+                parts = line.strip().split()
+                if len(parts) >= 2:
+                    parsed_sums[parts[1].lstrip("*")] = parts[0]
+        expected_hashed = expected_assets - {"SHA256SUMS.txt"}
+        assert set(parsed_sums.keys()) == expected_hashed, (
+            f"SHA256SUMS.txt file list mismatch: {sorted(parsed_sums.keys())} != {sorted(expected_hashed)}"
+        )
+        for fname, exp_sha in sorted(parsed_sums.items()):
+            got_sha = sha256_file(os.path.join(td, fname))
+            assert got_sha == exp_sha, f"Downloaded asset '{fname}' SHA-256 mismatch: {got_sha} != {exp_sha}"
+
+        # Verify local repo install.sh & evidence JSON match downloaded bytes identically
+        assert sha256_file(os.path.join(td, "install.sh")) == sha256_file(os.path.join(REPO_ROOT, "scripts", "install.sh"))
+        assert sha256_file(os.path.join(td, f"evidence-{tag}.json")) == sha256_file(
+            os.path.join(REPO_ROOT, "benchmarks", f"evidence-{tag}.json")
+        )
+
+        # Verify platform executable formats (Mach-O arm64, Mach-O x86_64, ELF x86_64)
+        expected_magic = {
+            "darwin-arm64": ("Mach-O", "arm64"),
+            "darwin-x86_64": ("Mach-O", "x86_64"),
+            "linux-x86_64": ("ELF", "x86-64"),
+        }
+        host_bin_path = None
+        ht = host_target()
+        for plat, (fmt_tok, arch_tok) in expected_magic.items():
+            ext_dir = os.path.join(td, f"extract-{plat}")
+            os.makedirs(ext_dir)
+            with tarfile.open(os.path.join(td, f"hived-{tag}-{plat}.tar.gz"), "r:gz") as tf:
+                member = tf.getmember("hived")
+                with tf.extractfile(member) as src, open(os.path.join(ext_dir, "hived"), "wb") as dst:
+                    dst.write(src.read())
+            bpath = os.path.join(ext_dir, "hived")
+            os.chmod(bpath, 0o755)
+            f_out = subprocess.check_output(["file", bpath], text=True).strip()
+            assert fmt_tok in f_out and arch_tok in f_out, f"Unexpected binary format for {plat}: {f_out}"
+            if plat == ht:
+                host_bin_path = bpath
+
+        # Execute the downloaded host-native binary and verify exact version + /health + local_only consent!
+        assert host_bin_path is not None
+        ver_str = subprocess.check_output([host_bin_path, "--version"], text=True).strip()
+        assert ver_str == f"hived {ver}", f"Downloaded binary reported '{ver_str}', expected 'hived {ver}'"
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        proc = subprocess.Popen(
+            [
+                host_bin_path,
+                "--node-id",
+                "published-smoke",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                str(port),
+                "--db",
+                os.path.join(td, "smoke.db"),
+                "--federation-mode",
+                "local-only",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            ready = False
+            for _ in range(60):
+                try:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=1) as resp:
+                        h = json.loads(resp.read().decode())
+                        if h.get("ok") is True and h.get("service") == "hived" and h.get("version") == ver:
+                            ready = True
+                            break
+                except Exception:
+                    time.sleep(0.1)
+            assert ready, f"Downloaded published hived {ver} failed health check"
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/federation/consent", timeout=2) as resp:
+                c = json.loads(resp.read().decode())
+                assert c["mode"] == "local_only" and c["allow_peer_recall"] is False, c
+        finally:
+            proc.terminate()
+            proc.wait(timeout=10)
+
+    print(
+        f"[4/4 PASS] Published GitHub release {tag} verified end-to-end: CI done {ci_done} < published {pub_at}, "
+        f"exact 6 assets downloaded & SHA-256 verified, 3 platform binaries verified, host binary ({ht}) executed live!"
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description="Read-only checkpoint verifier for HIVE MIND releases")
-    parser.add_argument("version", help="Release version (e.g. 1.1.4 or v1.1.4)")
-    parser.add_argument("--check-github-release", action="store_true", help="Also verify GitHub tag/CI/release chronology")
+    parser.add_argument("version", help="Release version (e.g. 1.1.5 or v1.1.5)")
+    parser.add_argument("--check-github-release", action="store_true", help="Also verify & download published GitHub release assets")
     args = parser.parse_args()
 
     ver = args.version.lstrip("v")
     tag = f"v{ver}"
 
-    # 1. Verify corpus MANIFEST.sha256 against files on disk
-    manifest_path = os.path.join(REPO_ROOT, "benchmarks", "MANIFEST.sha256")
+    benchmarks_dir = os.path.join(REPO_ROOT, "benchmarks")
+    manifest_path = os.path.join(benchmarks_dir, "MANIFEST.sha256")
     manifest = ve.load_manifest(manifest_path)
     assert len(manifest) >= 2, "MANIFEST.sha256 must list both blind and holdout corpora"
-    for rel, expected_sha in manifest.items():
-        full = os.path.join(REPO_ROOT, "benchmarks", rel)
-        actual_sha = sha256_file(full)
-        assert actual_sha == expected_sha, f"Corpus SHA-256 mismatch for {rel}: expected {expected_sha}, got {actual_sha}"
-    print(f"[1/4 PASS] Frozen corpus MANIFEST.sha256 verified on disk ({len(manifest)} files)")
+    corpus_specs = ve.load_corpus_specs(benchmarks_dir, manifest)
+    assert len(corpus_specs) >= 2, "Both blind and holdout corpus files must exist and verify on disk"
+    print(f"[1/4 PASS] Frozen corpus MANIFEST.sha256 & ground-truth schemas verified on disk ({len(corpus_specs)} corpora)")
 
-    # 2. Validate actual release evidence bundle
-    ev_path = os.path.join(REPO_ROOT, "benchmarks", f"evidence-{tag}.json")
+    ev_path = os.path.join(benchmarks_dir, f"evidence-{tag}.json")
     data = json.loads(open(ev_path, "r", encoding="utf-8").read())
-    errs = ve.validate_evidence(data, ver, manifest, 100_000)
+    errs = ve.validate_evidence(data, ver, manifest, 100_000, corpus_specs=corpus_specs)
     assert errs == [], f"Release evidence failed validation: {errs}"
-    print(f"[2/4 PASS] Release evidence {ev_path} passed full schema + recomputed threshold validation")
+    print(f"[2/4 PASS] Release evidence {ev_path} passed full mathematical + canonical-threshold validation ({len(data['thresholds'])}/{len(data['thresholds'])})")
 
-    # 3. Execute all 4 Checkpoint #2C independent mutations directly against the real release evidence
-    m1 = copy.deepcopy(data)
-    for t in m1["thresholds"]:
-        t.pop("observed", None)
-    assert ve.validate_evidence(m1, ver, manifest, 100_000), "Mutation #1 (missing observed) must be rejected!"
+    mut_results = tv.run_all_adversarial_mutations(data, ver, manifest, corpus_specs)
+    for name, m_errs in mut_results:
+        assert len(m_errs) > 0, f"Adversarial mutation '{name}' on REAL release evidence WAS NOT REJECTED!"
+    print(f"[3/4 PASS] All {len(mut_results)}/{len(mut_results)} independent adversarial mutations rejected on real release evidence")
 
-    m2 = copy.deepcopy(data)
-    m2["e2e_http"]["e2e_exact_needle_recall_at_5"] = 2.0
-    assert ve.validate_evidence(m2, ver, manifest, 100_000), "Mutation #2 (recall 2.0) must be rejected!"
-
-    m3 = copy.deepcopy(data)
-    m3["holdout"] = copy.deepcopy(data["blind"])
-    assert ve.validate_evidence(m3, ver, manifest, 100_000), "Mutation #3 (holdout=blind) must be rejected!"
-
-    m4 = copy.deepcopy(data)
-    ci = m4["holdout"]["equal_doc_signals_mrr_lift"]
-    ci["ci95_low"], ci["ci95_high"] = ci["ci95_high"], ci["ci95_low"]
-    assert ve.validate_evidence(m4, ver, manifest, 100_000), "Mutation #4 (reversed CI) must be rejected!"
-    print("[3/4 PASS] All 4 independent malformed evidence mutations rejected on real release evidence")
-
-    # 4. Optional GitHub tag + exact-commit CI chronology check
     if args.check_github_release:
-        head = subprocess.check_output(["git", "-C", REPO_ROOT, "rev-parse", "HEAD"], text=True).strip()
-        tag_sha = subprocess.check_output(["git", "-C", REPO_ROOT, "rev-parse", f"{tag}^{{commit}}"], text=True).strip()
-        assert head == tag_sha, f"HEAD ({head}) != {tag}^{{commit}} ({tag_sha})"
-        rel = json.loads(
-            subprocess.check_output(
-                ["gh", "release", "view", tag, "--json", "publishedAt,isDraft,assets"],
-                cwd=REPO_ROOT, text=True,
-            )
-        )
-        assert rel["isDraft"] is False, "Release must not remain draft"
-        assert len(rel["assets"]) >= 6, f"Expected >=6 release assets, got {len(rel['assets'])}"
-        ci_runs = json.loads(
-            subprocess.check_output(
-                ["gh", "api", f"repos/up2itnow0822/Hive-Mind/actions/workflows/ci.yml/runs?head_sha={tag_sha}&branch=main&event=push&per_page=5"],
-                cwd=REPO_ROOT, text=True,
-            )
-        )["workflow_runs"]
-        good_ci = [r for r in ci_runs if r["conclusion"] == "success" and r["status"] == "completed"]
-        assert good_ci, f"No passing main-push CI run found for exact commit {tag_sha}"
-        ci_done = good_ci[0]["updated_at"]
-        pub_at = rel["publishedAt"]
-        assert ci_done < pub_at, f"CI completed ({ci_done}) is NOT strictly before release published ({pub_at})!"
-        print(f"[4/4 PASS] GitHub tag/CI/release chronology verified: CI done {ci_done} < published {pub_at} ({len(rel['assets'])} assets)")
+        verify_downloaded_release(tag, ver)
     else:
-        print("[4/4 SKIP] GitHub release chronology check skipped (pass --check-github-release after publishing)")
+        print("[4/4 SKIP] GitHub release download/chronology check skipped (pass --check-github-release after publishing)")
 
     print("CHECKPOINT VERIFICATION PASSED!")
 

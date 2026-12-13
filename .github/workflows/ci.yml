@@ -14,16 +14,38 @@ jobs:
     name: build
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository (SHA-256)
+      - name: Checkout exact triggering commit (SHA-256, immutable SHA pinned)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          TRIGGER_SHA: ${{ github.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          TRIGGER_REF: ${{ github.ref }}
         run: |
           git init --object-format=sha256 .
           git remote add origin "https://github.com/${{ github.repository }}.git"
           AUTH_B64=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
-          git -c "http.https://github.com/.extraHeader=AUTHORIZATION: basic ${AUTH_B64}" \
-            fetch --no-tags --depth=1 origin "${{ github.ref }}"
-          git checkout --detach FETCH_HEAD
+          if [ "$EVENT_NAME" = "push" ]; then
+            git -c "http.https://github.com/.extraHeader=AUTHORIZATION: basic ${AUTH_B64}" \
+              fetch --no-tags --depth=1 origin "$TRIGGER_SHA"
+            git checkout --detach "$TRIGGER_SHA"
+            ACTUAL_SHA=$(git rev-parse HEAD)
+            if [ "$ACTUAL_SHA" != "$TRIGGER_SHA" ]; then
+              echo "ERROR: Checked-out SHA ${ACTUAL_SHA} != triggering push SHA ${TRIGGER_SHA}" >&2
+              exit 1
+            fi
+            echo "Verified immutable push checkout: ${ACTUAL_SHA}"
+          else
+            git -c "http.https://github.com/.extraHeader=AUTHORIZATION: basic ${AUTH_B64}" \
+              fetch --no-tags --depth=2 origin "$TRIGGER_REF"
+            git checkout --detach FETCH_HEAD
+            ACTUAL_SHA=$(git rev-parse HEAD)
+            if [ -n "$PR_HEAD_SHA" ] && ! git merge-base --is-ancestor "$PR_HEAD_SHA" HEAD; then
+              echo "ERROR: PR head SHA ${PR_HEAD_SHA} is not an ancestor of checked-out merge commit ${ACTUAL_SHA}" >&2
+              exit 1
+            fi
+            echo "Verified pull_request checkout: ${ACTUAL_SHA} (PR head ${PR_HEAD_SHA})"
+          fi
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
