@@ -3505,4 +3505,230 @@ mod tests {
         srv.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn v123_authenticated_http_interleaved_migration_ownership_and_rollback() {
+        let dir = std::env::temp_dir().join(format!("hive-v123-http-b10-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("http_b10.db");
+        let token = "b10-http-secret-token";
+        let auth = format!("Bearer {token}");
+        let client = reqwest::Client::new();
+
+        let payload_a = concat!(
+            "{\"id\":\"probe-first\",\"memory\":\"First record about planting trees\",\"categories\":[\"botany\"],\"created_at\":1700000100}\n",
+            "{\"id\":\"probe-next\",\"memory\":\"Second record about transport routes\",\"categories\":[\"transit\"],\"created_at\":1700000200}"
+        );
+        let payload_b = "{\"id\":\"probe-next\",\"memory\":\"Independent entry about ocean surveys\",\"categories\":[\"ocean\"],\"created_at\":1700000300}";
+
+        // Boot #1: start Migration A (1/2) -> in_progress with durable reservation on `probe-next`
+        let (base1, srv1) = {
+            let node = HiveNode::open_persistent("http-b10", &db).unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let base = format!("http://{addr}");
+            let state = AppState::new_with_config(
+                node,
+                base.clone(),
+                false,
+                true,
+                false,
+                Some(token.to_string()),
+                None,
+            );
+            let app = build_router(state);
+            let srv = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            (base, srv)
+        };
+
+        let ja1: serde_json::Value = client
+            .post(format!("{base1}/v1/migrate/import"))
+            .header(header::AUTHORIZATION, &auth)
+            .json(&serde_json::json!({
+                "format": "mem0_jsonl",
+                "payload": payload_a,
+                "dry_run": false,
+                "resume_job_id": "job-a",
+                "resume_offset": 0,
+                "max_items_per_batch": 1,
+                "actor": "tester"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(ja1["status"], "in_progress");
+        assert_eq!(ja1["processed_records"].as_u64(), Some(1));
+        srv1.abort();
+        let _ = srv1.await;
+
+        // Boot #2 (cold restart): Migration B imports `probe-next` ("ocean surveys"), then A resumes, then A rolls back!
+        let (base2, srv2) = {
+            let node = HiveNode::open_persistent("http-b10", &db).unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let base = format!("http://{addr}");
+            let state = AppState::new_with_config(
+                node,
+                base.clone(),
+                false,
+                true,
+                false,
+                Some(token.to_string()),
+                None,
+            );
+            let app = build_router(state);
+            let srv = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            (base, srv)
+        };
+
+        let jb: serde_json::Value = client
+            .post(format!("{base2}/v1/migrate/import"))
+            .header(header::AUTHORIZATION, &auth)
+            .json(&serde_json::json!({
+                "format": "mem0_jsonl",
+                "payload": payload_b,
+                "dry_run": false,
+                "resume_job_id": "job-b",
+                "resume_offset": 0,
+                "max_items_per_batch": 1,
+                "actor": "tester"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(jb["status"], "completed");
+        let b_id = jb["id_mappings"]["probe-next"].as_str().unwrap().to_string();
+        assert_ne!(b_id, "probe-next");
+
+        let ja2: serde_json::Value = client
+            .post(format!("{base2}/v1/migrate/import"))
+            .header(header::AUTHORIZATION, &auth)
+            .json(&serde_json::json!({
+                "format": "mem0_jsonl",
+                "payload": payload_a,
+                "dry_run": false,
+                "resume_job_id": "job-a",
+                "resume_offset": 1,
+                "max_items_per_batch": 1,
+                "actor": "tester"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(ja2["status"], "completed");
+
+        // Verify BOTH records coexist with their exact actual content before rollback!
+        let get_a: serde_json::Value = client
+            .get(format!("{base2}/v1/engrams/probe-next"))
+            .header(header::AUTHORIZATION, &auth)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            get_a["summary"]["content"],
+            "Second record about transport routes"
+        );
+        let get_b: serde_json::Value = client
+            .get(format!("{base2}/v1/engrams/{b_id}"))
+            .header(header::AUTHORIZATION, &auth)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            get_b["summary"]["content"],
+            "Independent entry about ocean surveys"
+        );
+
+        // Roll back Migration A
+        let rba: serde_json::Value = client
+            .post(format!("{base2}/v1/migrate/jobs/job-a/rollback"))
+            .header(header::AUTHORIZATION, &auth)
+            .json(&serde_json::json!({ "actor": "tester" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(rba["status"], "rolled_back");
+        srv2.abort();
+        let _ = srv2.await;
+
+        // Boot #3 (cold restart after rollback): A is 404, B's ACTUAL content is HTTP 200 & FTS searchable!
+        let (base3, srv3) = {
+            let node = HiveNode::open_persistent("http-b10", &db).unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let base = format!("http://{addr}");
+            let state = AppState::new_with_config(
+                node,
+                base.clone(),
+                false,
+                true,
+                false,
+                Some(token.to_string()),
+                None,
+            );
+            let app = build_router(state);
+            let srv = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            (base, srv)
+        };
+
+        let a_after = client
+            .get(format!("{base3}/v1/engrams/probe-next"))
+            .header(header::AUTHORIZATION, &auth)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(a_after.status(), StatusCode::NOT_FOUND);
+
+        let b_after: serde_json::Value = client
+            .get(format!("{base3}/v1/engrams/{b_id}"))
+            .header(header::AUTHORIZATION, &auth)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            b_after["summary"]["content"],
+            "Independent entry about ocean surveys"
+        );
+        let fts_after: serde_json::Value = client
+            .get(format!("{base3}/v1/engrams?q=ocean%20surveys"))
+            .header(header::AUTHORIZATION, &auth)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(fts_after["total_matching"].as_u64(), Some(1));
+        assert_eq!(fts_after["items"][0]["id"].as_str(), Some(b_id.as_str()));
+
+        srv3.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

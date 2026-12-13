@@ -1957,9 +1957,14 @@ impl HiveNode {
             }
         }
 
-        // Durable, immutable COMPLETE `id_mappings` across 0..total_records (B10 closure):
-        // - Fresh jobs compute the full bundle mapping ONCE at offset 0 and persist ALL entries in `job.id_mappings`.
-        // - Resumed jobs MUST reuse the persisted `job.id_mappings` verbatim and fail closed if any payload ID is unbound.
+        // Durable, immutable COMPLETE `id_mappings` across 0..total_records + full-bundle
+        // destination-ID reservations across active `in_progress` jobs (B10 closure):
+        // - Fresh jobs compute the full bundle mapping ONCE at offset 0 while respecting BOTH
+        //   already-persisted `self.engrams` IDs AND destination IDs reserved by any other active
+        //   `in_progress` migration job (`self.migration_reservations` + active `migration_jobs`).
+        // - Resumed jobs MUST reuse persisted `job.id_mappings` verbatim (never recomputing) and
+        //   fail closed if any payload ID is unbound or if any destination ID became occupied.
+        let mut new_job_reservations: Vec<String> = Vec::new();
         let complete_id_map: HashMap<String, String> = if is_resuming {
             for (idx, item) in parsed.engrams.iter().enumerate() {
                 let raw_id = item.id.trim();
@@ -1973,6 +1978,19 @@ impl HiveNode {
         } else {
             let mut computed: HashMap<String, String> = HashMap::with_capacity(parsed.engrams.len());
             let mut reserved_ids: HashSet<String> = self.engrams.keys().cloned().collect();
+            for (eid, holder) in &self.migration_reservations {
+                if holder != &job_id {
+                    reserved_ids.insert(eid.clone());
+                }
+            }
+            for (other_jid, other_job) in &self.migration_jobs {
+                if other_jid != &job_id && other_job.status == "in_progress" {
+                    for mapped_dest in other_job.id_mappings.values() {
+                        reserved_ids.insert(mapped_dest.clone());
+                    }
+                }
+            }
+            let mut planned_res_set: HashSet<String> = HashSet::new();
             for (idx, item) in parsed.engrams.iter().enumerate() {
                 let raw_id = item.id.trim();
                 if raw_id.is_empty() || computed.contains_key(raw_id) {
@@ -1983,31 +2001,30 @@ impl HiveNode {
                 } else {
                     item.provenance.content_digest.clone()
                 };
-                let assigned = if let Some(existing) = self.engrams.get(raw_id) {
-                    if existing.deleted_at.is_none() && existing.provenance.content_digest == digest {
-                        raw_id.to_string()
-                    } else {
-                        let mut nonce = 0u32;
-                        loop {
-                            let cand = format!(
-                                "mig-{}",
-                                &sha256_hex_str(&format!("{job_id}:{idx}:{raw_id}:{nonce}"))[..24]
-                            );
-                            if !reserved_ids.contains(&cand) {
-                                break cand;
-                            }
-                            nonce += 1;
-                        }
-                    }
+                let is_existing_identical_dup = self.engrams.get(raw_id).is_some_and(|ex| {
+                    ex.deleted_at.is_none() && ex.provenance.content_digest == digest
+                });
+                let assigned = if is_existing_identical_dup {
+                    raw_id.to_string()
                 } else if !reserved_ids.contains(raw_id) {
                     raw_id.to_string()
                 } else {
-                    format!(
-                        "mig-{}",
-                        &sha256_hex_str(&format!("{job_id}:{idx}:{raw_id}"))[..24]
-                    )
+                    let mut nonce = 0u32;
+                    loop {
+                        let cand = format!(
+                            "mig-{}",
+                            &sha256_hex_str(&format!("{job_id}:{idx}:{raw_id}:{nonce}"))[..24]
+                        );
+                        if !reserved_ids.contains(&cand) {
+                            break cand;
+                        }
+                        nonce += 1;
+                    }
                 };
                 reserved_ids.insert(assigned.clone());
+                if !is_existing_identical_dup && planned_res_set.insert(assigned.clone()) {
+                    new_job_reservations.push(assigned.clone());
+                }
                 computed.insert(raw_id.to_string(), assigned);
             }
             job.id_mappings = computed.clone();
@@ -2032,6 +2049,7 @@ impl HiveNode {
 
         let mut pending_actors: Vec<EngramActor> = Vec::new();
         let mut batch_imported_ids: Vec<String> = Vec::new();
+        let mut batch_assigned_ids: HashSet<String> = HashSet::new();
 
         for (idx, mut item) in parsed
             .engrams
@@ -2139,8 +2157,38 @@ impl HiveNode {
                     .cloned()
                     .unwrap_or_else(|| item.id.clone())
             } else {
-                format!("mig-{}", uuid::Uuid::new_v4())
+                loop {
+                    let cand = format!("mig-{}", uuid::Uuid::new_v4());
+                    if !self.engrams.contains_key(&cand)
+                        && !self.migration_reservations.contains_key(&cand)
+                        && !batch_assigned_ids.contains(&cand)
+                    {
+                        break cand;
+                    }
+                }
             };
+            // Fail-closed destination ownership & reservation verification BEFORE any write (B10):
+            if let Some(occupant) = self.engrams.get(&assigned_id) {
+                return Err(HiveError::InvalidTransition(format!(
+                    "migration job '{job_id}' refused overwrite of occupied destination engram ID '{assigned_id}' (owner: '{}')",
+                    occupant
+                        .owner_migration_job_id
+                        .as_deref()
+                        .unwrap_or("non_migration")
+                )));
+            }
+            if let Some(holder) = self.migration_reservations.get(&assigned_id) {
+                if holder != &job_id {
+                    return Err(HiveError::InvalidTransition(format!(
+                        "migration job '{job_id}' cannot claim destination engram ID '{assigned_id}' reserved by active job '{holder}'"
+                    )));
+                }
+            }
+            if !batch_assigned_ids.insert(assigned_id.clone()) {
+                return Err(HiveError::InvalidTransition(format!(
+                    "migration job '{job_id}' encountered duplicate conflicting destination engram ID '{assigned_id}' within the same batch"
+                )));
+            }
             if !item.id.trim().is_empty() {
                 job.id_mappings.insert(item.id.clone(), assigned_id.clone());
             }
@@ -2196,6 +2244,7 @@ impl HiveNode {
             actor.last_tier_change_at = item.last_tier_change_at;
             actor.reinforcement_history = item.reinforcement_history;
             actor.tier_history = item.tier_history;
+            actor.owner_migration_job_id = Some(job_id.clone());
             actor.provenance = item.provenance;
             actor.provenance.content_digest = digest;
             actor.provenance.enforce_canonical_verification_status();
@@ -2302,11 +2351,25 @@ impl HiveNode {
         };
 
         if !req.dry_run {
+            let reserve_for_tx: Vec<String> = if !is_resuming && !completed {
+                new_job_reservations
+            } else {
+                Vec::new()
+            };
             if let Some(store) = &self.store {
                 let actor_refs: Vec<&EngramActor> = pending_actors.iter().collect();
                 let contra_refs: Vec<&ContradictionResolution> =
                     pending_contradictions.iter().collect();
-                store.persist_migration_batch_atomic(&actor_refs, &contra_refs, &job)?;
+                store.persist_migration_batch_atomic(
+                    &actor_refs,
+                    &contra_refs,
+                    &job,
+                    &reserve_for_tx,
+                    completed,
+                )?;
+            }
+            for rid in reserve_for_tx {
+                self.migration_reservations.insert(rid, job.job_id.clone());
             }
             for actor in pending_actors {
                 let id = actor.id.clone();
@@ -2315,6 +2378,10 @@ impl HiveNode {
             }
             for c in pending_contradictions {
                 self.contradictions.insert(c.id.clone(), c);
+            }
+            if completed {
+                self.migration_reservations
+                    .retain(|_, holder| holder != &job.job_id);
             }
             self.migration_jobs.insert(job.job_id.clone(), job.clone());
             self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
@@ -2341,6 +2408,21 @@ impl HiveNode {
             return Err(HiveError::InvalidTransition(format!(
                 "migration job '{job_id}' was a dry run and cannot be rolled back"
             )));
+        }
+
+        // Fail-closed ownership verification BEFORE modifying or deleting any record (B10):
+        for eid in &job.imported_engram_ids {
+            if let Some(existing) = self.engrams.get(eid) {
+                if existing.owner_migration_job_id.as_deref() != Some(job_id) {
+                    return Err(HiveError::Security(format!(
+                        "refused migration rollback for job '{job_id}': engram '{eid}' is owned by '{}' rather than '{job_id}'",
+                        existing
+                            .owner_migration_job_id
+                            .as_deref()
+                            .unwrap_or("non_migration")
+                    )));
+                }
+            }
         }
 
         let imported_set: HashSet<&str> =
@@ -2414,6 +2496,8 @@ impl HiveNode {
         for cid in &job.imported_contradiction_ids {
             self.contradictions.remove(cid);
         }
+        self.migration_reservations
+            .retain(|_, holder| holder != job_id);
         self.migration_jobs.insert(job.job_id.clone(), job.clone());
         self.mutation_audit.insert(0, audit);
         if self.mutation_audit.len() > 1024 {
@@ -3912,8 +3996,39 @@ mod tests {
         assert_eq!(weak_dst.strong_count(), 0);
 
         let mut dst2 = HiveNode::open_persistent("b10-dst", &dst_db).unwrap();
-        // Insert a new colliding record matching e3.id AFTER chunk 1 & cold restart to prove
-        // chunk 2 obeys the immutable persisted mapping rather than drifting!
+        // Verify competing Migration B trying to claim A's reserved future destination ID (`planned_e3`)
+        // AFTER chunk 1 & cold restart is safely isolated (remapped away from A's reservation) rather
+        // than stealing `planned_e3` or being overwritten when A resumes!
+        let competing_payload = format!(
+            "{{\"id\":\"{planned_e3}\",\"memory\":\"Competing job B entry about ocean surveys\",\"categories\":[\"ocean\"]}}"
+        );
+        let jb = dst2
+            .import_migration(MigrationImportRequest {
+                format: MigrationFormat::Mem0Jsonl,
+                payload: competing_payload,
+                dry_run: false,
+                max_privacy_tier: None,
+                resume_job_id: Some("competing-job-b".into()),
+                resume_offset: Some(0),
+                max_items_per_batch: Some(10),
+                actor: Some("tester".into()),
+            })
+            .unwrap();
+        assert_eq!(jb.status, "completed");
+        let b_assigned = jb.id_mappings[&planned_e3].clone();
+        assert_ne!(
+            b_assigned, planned_e3,
+            "competing job B must not steal active job A's reserved destination ID"
+        );
+        assert_eq!(
+            dst2.engrams[&b_assigned].content,
+            "Competing job B entry about ocean surveys"
+        );
+        assert_eq!(
+            dst2.engrams[&b_assigned].owner_migration_job_id.as_deref(),
+            Some("competing-job-b")
+        );
+
         let j2 = dst2
             .import_migration(MigrationImportRequest {
                 format: MigrationFormat::HivePortableV1,
@@ -3931,6 +4046,15 @@ mod tests {
         assert_eq!(j2.id_mappings[&e1.id], planned_e1);
         assert_eq!(j2.id_mappings[&e2.id], planned_e2);
         assert_eq!(j2.id_mappings[&e3.id], planned_e3);
+        // Competing job B's actual content remained completely untouched when job A resumed!
+        assert_eq!(
+            dst2.engrams[&b_assigned].content,
+            "Competing job B entry about ocean surveys"
+        );
+        assert_eq!(
+            dst2.engrams[&planned_e3].content,
+            "Chunk 2 record referencing chunk 1 backward"
+        );
         // Forward edge from chunk 1 points to EXACT chunk 2 remapped target; backward edge points to chunk 1!
         assert_eq!(dst2.engrams[&planned_e1].edges[0].target_id, planned_e2);
         assert_eq!(
@@ -3941,6 +4065,356 @@ mod tests {
         assert_eq!(
             dst2.engrams[&planned_e3].edges[0].weight.to_bits(),
             0.625_f32.to_bits()
+        );
+
+        // Rolling back job A removes ONLY A-owned records; competing job B's actual content survives!
+        let rb_a = dst2
+            .rollback_migration_job("bound-cold-resume-job", "tester")
+            .unwrap();
+        assert_eq!(rb_a.status, "rolled_back");
+        assert_eq!(
+            dst2.engrams[&b_assigned].content,
+            "Competing job B entry about ocean surveys"
+        );
+        assert!(!dst2.engrams.contains_key(&planned_e3));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v123_interleaved_migration_ownership_cold_restart_reverse_rollback_and_fail_closed() {
+        let dir = std::env::temp_dir().join(format!("hive-v123-b10-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // === Scenario 1: Exact Evaluator Mem0 Interleaved Reproduction (Rollback A -> B survives) ===
+        let db1 = dir.join("s1.db");
+        let payload_a = concat!(
+            "{\"id\":\"probe-first\",\"memory\":\"First record about planting trees\",\"categories\":[\"botany\"],\"created_at\":1700000100}\n",
+            "{\"id\":\"probe-next\",\"memory\":\"Second record about transport routes\",\"categories\":[\"transit\"],\"created_at\":1700000200}"
+        );
+        let payload_b = "{\"id\":\"probe-next\",\"memory\":\"Independent entry about ocean surveys\",\"categories\":[\"ocean\"],\"created_at\":1700000300}";
+
+        let mut node = HiveNode::open_persistent("b10-s1", &db1).unwrap();
+        let ja1 = node
+            .import_migration(MigrationImportRequest {
+                format: MigrationFormat::Mem0Jsonl,
+                payload: payload_a.into(),
+                dry_run: false,
+                max_privacy_tier: None,
+                resume_job_id: Some("job-a".into()),
+                resume_offset: Some(0),
+                max_items_per_batch: Some(1),
+                actor: Some("tester".into()),
+            })
+            .unwrap();
+        assert_eq!(ja1.status, "in_progress");
+        assert_eq!(ja1.processed_records, 1);
+        assert_eq!(ja1.id_mappings.get("probe-next").map(String::as_str), Some("probe-next"));
+        assert_eq!(
+            node.migration_reservations.get("probe-next").map(String::as_str),
+            Some("job-a")
+        );
+
+        // True cold restart #1 (Weak::strong_count == 0)
+        let arc1 = std::sync::Arc::new(node);
+        let weak1 = std::sync::Arc::downgrade(&arc1);
+        drop(arc1);
+        assert_eq!(weak1.strong_count(), 0);
+        let mut node = HiveNode::open_persistent("b10-s1", &db1).unwrap();
+        assert_eq!(
+            node.migration_reservations.get("probe-next").map(String::as_str),
+            Some("job-a"),
+            "durable destination-ID reservation must survive true cold restart"
+        );
+
+        // Competing Migration B imports `probe-next` with independent ocean surveys content!
+        let jb = node
+            .import_migration(MigrationImportRequest {
+                format: MigrationFormat::Mem0Jsonl,
+                payload: payload_b.into(),
+                dry_run: false,
+                max_privacy_tier: None,
+                resume_job_id: Some("job-b".into()),
+                resume_offset: Some(0),
+                max_items_per_batch: Some(1),
+                actor: Some("tester".into()),
+            })
+            .unwrap();
+        assert_eq!(jb.status, "completed");
+        let b_id = jb.id_mappings["probe-next"].clone();
+        assert_ne!(b_id, "probe-next", "job B must not claim job A's reserved ID");
+        assert_eq!(
+            node.engrams[&b_id].content,
+            "Independent entry about ocean surveys"
+        );
+        assert_eq!(node.engrams[&b_id].owner_migration_job_id.as_deref(), Some("job-b"));
+        assert!(!node.engrams.contains_key("probe-next"));
+
+        // Resume Migration A unchanged -> both records coexist with exact actual content!
+        let ja2 = node
+            .import_migration(MigrationImportRequest {
+                format: MigrationFormat::Mem0Jsonl,
+                payload: payload_a.into(),
+                dry_run: false,
+                max_privacy_tier: None,
+                resume_job_id: Some("job-a".into()),
+                resume_offset: Some(1),
+                max_items_per_batch: Some(1),
+                actor: Some("tester".into()),
+            })
+            .unwrap();
+        assert_eq!(ja2.status, "completed");
+        assert_eq!(ja2.processed_records, 2);
+        assert!(
+            !node.migration_reservations.values().any(|h| h == "job-a"),
+            "completed job A must release its destination reservations"
+        );
+        assert_eq!(
+            node.engrams["probe-first"].content,
+            "First record about planting trees"
+        );
+        assert_eq!(
+            node.engrams["probe-next"].content,
+            "Second record about transport routes"
+        );
+        assert_eq!(
+            node.engrams[&b_id].content,
+            "Independent entry about ocean surveys"
+        );
+
+        // Roll back Migration A -> ONLY A's records vanish; B's actual content & indexes survive!
+        let rba = node.rollback_migration_job("job-a", "tester").unwrap();
+        assert_eq!(rba.status, "rolled_back");
+        assert_eq!(
+            node.exhaustive_index_presence_counts(&[
+                "probe-first".to_string(),
+                "probe-next".to_string()
+            ])
+            .unwrap(),
+            (0, 0, 0, 0, 0)
+        );
+        assert_eq!(
+            node.engrams[&b_id].content,
+            "Independent entry about ocean surveys"
+        );
+        assert_eq!(node.secondary_index_presence(&b_id).unwrap(), (true, true, true));
+
+        // True cold restart #2 -> B's actual content & indexes remain intact in SQLite/RAM/FTS5/HNSW/token!
+        let arc2 = std::sync::Arc::new(node);
+        let weak2 = std::sync::Arc::downgrade(&arc2);
+        drop(arc2);
+        assert_eq!(weak2.strong_count(), 0);
+        let mut reopened = HiveNode::open_persistent("b10-s1", &db1).unwrap();
+        assert_eq!(
+            reopened
+                .exhaustive_index_presence_counts(&[
+                    "probe-first".to_string(),
+                    "probe-next".to_string()
+                ])
+                .unwrap(),
+            (0, 0, 0, 0, 0)
+        );
+        assert_eq!(
+            reopened.engrams[&b_id].content,
+            "Independent entry about ocean surveys"
+        );
+        assert_eq!(
+            reopened.secondary_index_presence(&b_id).unwrap(),
+            (true, true, true)
+        );
+        let fts_page = reopened
+            .query_engrams_page(&EngramQueryFilter {
+                q: Some("ocean surveys".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(fts_page.items.len(), 1);
+        assert_eq!(fts_page.items[0].id, b_id);
+        let recall = reopened.local_auction(&QueryPacket::local("ocean surveys", "verify"));
+        assert!(recall.winners.iter().any(|w| w.engram_id == b_id));
+
+        // === Scenario 2: Reverse-Order Rollback (Rollback B first -> A's actual content survives!) ===
+        let db2 = dir.join("s2.db");
+        let mut n2 = HiveNode::open_persistent("b10-s2", &db2).unwrap();
+        n2.import_migration(MigrationImportRequest {
+            format: MigrationFormat::Mem0Jsonl,
+            payload: payload_a.into(),
+            dry_run: false,
+            max_privacy_tier: None,
+            resume_job_id: Some("rev-a".into()),
+            resume_offset: Some(0),
+            max_items_per_batch: Some(1),
+            actor: Some("tester".into()),
+        })
+        .unwrap();
+        let rev_b = n2
+            .import_migration(MigrationImportRequest {
+                format: MigrationFormat::Mem0Jsonl,
+                payload: payload_b.into(),
+                dry_run: false,
+                max_privacy_tier: None,
+                resume_job_id: Some("rev-b".into()),
+                resume_offset: Some(0),
+                max_items_per_batch: Some(1),
+                actor: Some("tester".into()),
+            })
+            .unwrap();
+        let rev_b_id = rev_b.id_mappings["probe-next"].clone();
+        n2.import_migration(MigrationImportRequest {
+            format: MigrationFormat::Mem0Jsonl,
+            payload: payload_a.into(),
+            dry_run: false,
+            max_privacy_tier: None,
+            resume_job_id: Some("rev-a".into()),
+            resume_offset: Some(1),
+            max_items_per_batch: Some(1),
+            actor: Some("tester".into()),
+        })
+        .unwrap();
+        // Roll back B FIRST!
+        n2.rollback_migration_job("rev-b", "tester").unwrap();
+        assert_eq!(
+            n2.exhaustive_index_presence_counts(&[rev_b_id.clone()]).unwrap(),
+            (0, 0, 0, 0, 0)
+        );
+        assert_eq!(
+            n2.engrams["probe-first"].content,
+            "First record about planting trees"
+        );
+        assert_eq!(
+            n2.engrams["probe-next"].content,
+            "Second record about transport routes"
+        );
+        assert_eq!(
+            n2.secondary_index_presence("probe-next").unwrap(),
+            (true, true, true)
+        );
+        // Cold restart verifies A still intact, then roll back A cleanly!
+        let arc_r = std::sync::Arc::new(n2);
+        let weak_r = std::sync::Arc::downgrade(&arc_r);
+        drop(arc_r);
+        assert_eq!(weak_r.strong_count(), 0);
+        let mut n2 = HiveNode::open_persistent("b10-s2", &db2).unwrap();
+        assert_eq!(
+            n2.engrams["probe-next"].content,
+            "Second record about transport routes"
+        );
+        n2.rollback_migration_job("rev-a", "tester").unwrap();
+        assert_eq!(
+            n2.exhaustive_index_presence_counts(&[
+                "probe-first".to_string(),
+                "probe-next".to_string(),
+                rev_b_id
+            ])
+            .unwrap(),
+            (0, 0, 0, 0, 0)
+        );
+
+        // === Scenario 3: Partial in_progress rollback releases reservations for future jobs ===
+        let db3 = dir.join("s3.db");
+        let mut n3 = HiveNode::open_persistent("b10-s3", &db3).unwrap();
+        n3.import_migration(MigrationImportRequest {
+            format: MigrationFormat::Mem0Jsonl,
+            payload: payload_a.into(),
+            dry_run: false,
+            max_privacy_tier: None,
+            resume_job_id: Some("partial-a".into()),
+            resume_offset: Some(0),
+            max_items_per_batch: Some(1),
+            actor: Some("tester".into()),
+        })
+        .unwrap();
+        assert_eq!(
+            n3.migration_reservations.get("probe-next").map(String::as_str),
+            Some("partial-a")
+        );
+        n3.rollback_migration_job("partial-a", "tester").unwrap();
+        assert!(!n3.migration_reservations.contains_key("probe-next"));
+        let jc = n3
+            .import_migration(MigrationImportRequest {
+                format: MigrationFormat::Mem0Jsonl,
+                payload: payload_b.into(),
+                dry_run: false,
+                max_privacy_tier: None,
+                resume_job_id: Some("job-c".into()),
+                resume_offset: Some(0),
+                max_items_per_batch: Some(1),
+                actor: Some("tester".into()),
+            })
+            .unwrap();
+        assert_eq!(jc.id_mappings["probe-next"], "probe-next");
+        assert_eq!(
+            n3.engrams["probe-next"].content,
+            "Independent entry about ocean surveys"
+        );
+
+        // === Scenario 4 & 5: Out-of-band SQLite occupancy fails closed on resume AND tampered rollback fails closed ===
+        let db4 = dir.join("s4.db");
+        let mut n4 = HiveNode::open_persistent("b10-s4", &db4).unwrap();
+        n4.import_migration(MigrationImportRequest {
+            format: MigrationFormat::Mem0Jsonl,
+            payload: payload_a.into(),
+            dry_run: false,
+            max_privacy_tier: None,
+            resume_job_id: Some("oob-a".into()),
+            resume_offset: Some(0),
+            max_items_per_batch: Some(1),
+            actor: Some("tester".into()),
+        })
+        .unwrap();
+        // Inject an out-of-band foreign non-migration actor directly at `probe-next` in SQLite!
+        let mut foreign = n4.engrams["probe-first"].clone();
+        foreign.id = "probe-next".into();
+        foreign.content = "Protected out-of-band operator memory".into();
+        foreign.provenance.content_digest = sha256_hex_str(&foreign.content);
+        foreign.owner_migration_job_id = None;
+        n4.store_ref().unwrap().upsert_engram(&foreign).unwrap();
+        drop(n4);
+
+        let mut n4 = HiveNode::open_persistent("b10-s4", &db4).unwrap();
+        // Resuming oob-a MUST FAIL CLOSED instead of overwriting `probe-next`!
+        let resume_err = n4.import_migration(MigrationImportRequest {
+            format: MigrationFormat::Mem0Jsonl,
+            payload: payload_a.into(),
+            dry_run: false,
+            max_privacy_tier: None,
+            resume_job_id: Some("oob-a".into()),
+            resume_offset: Some(1),
+            max_items_per_batch: Some(1),
+            actor: Some("tester".into()),
+        });
+        assert!(
+            resume_err.is_err(),
+            "resuming migration into an occupied destination ID must fail closed"
+        );
+        assert_eq!(
+            n4.engrams["probe-next"].content,
+            "Protected out-of-band operator memory"
+        );
+        assert_eq!(n4.migration_jobs["oob-a"].status, "in_progress");
+
+        // Tamper `oob-a.imported_engram_ids` to claim `probe-next` -> rollback MUST FAIL CLOSED!
+        {
+            let j = n4.migration_jobs.get_mut("oob-a").unwrap();
+            j.imported_engram_ids.push("probe-next".into());
+            let snap = j.clone();
+            n4.store_ref().unwrap().upsert_migration_job(&snap).unwrap();
+        }
+        let rb_err = n4.rollback_migration_job("oob-a", "tester");
+        assert!(
+            rb_err.is_err(),
+            "rollback must refuse deleting an engram owned by a different job or non-migration record"
+        );
+        assert_eq!(
+            n4.engrams["probe-next"].content,
+            "Protected out-of-band operator memory"
+        );
+        // Verify SQLite also still has the protected memory intact after cold reopen!
+        drop(n4);
+        let n4_re = HiveNode::open_persistent("b10-s4", &db4).unwrap();
+        assert_eq!(
+            n4_re.engrams["probe-next"].content,
+            "Protected out-of-band operator memory"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

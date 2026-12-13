@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# HIVE MIND — Fail-Closed Deterministic Installer (v1.2.2)
+# HIVE MIND — Fail-Closed Deterministic Installer (v1.2.3)
 #
 # Recommended failure-propagating version-pinned install:
-#   curl -fsSL https://github.com/up2itnow0822/Hive-Mind/releases/download/v1.2.2/install.sh -o install.sh \
-#     && curl -fsSL https://github.com/up2itnow0822/Hive-Mind/releases/download/v1.2.2/SHA256SUMS.txt -o SHA256SUMS.txt \
+#   curl -fsSL https://github.com/up2itnow0822/Hive-Mind/releases/download/v1.2.3/install.sh -o install.sh \
+#     && curl -fsSL https://github.com/up2itnow0822/Hive-Mind/releases/download/v1.2.3/SHA256SUMS.txt -o SHA256SUMS.txt \
 #     && grep " install.sh$" SHA256SUMS.txt | (command -v sha256sum >/dev/null && sha256sum -c - || shasum -a 256 -c -) \
-#     && bash install.sh --version v1.2.2
+#     && bash install.sh --version v1.2.3
 #
 # Options:
 #   --version <vX.Y.Z|latest>   Exact release tag to install (default: latest)

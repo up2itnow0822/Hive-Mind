@@ -275,7 +275,20 @@ def build_expected_snippets(data: dict) -> list[tuple[str, str]]:
             )
         )
         edges_cmp = ma.get("edges_compared")
-        if ma.get("exact_f32_bit_parity") is True and isinstance(edges_cmp, int) and edges_cmp >= 140:
+        if (
+            ma.get("interleaved_cross_job_isolated") is True
+            and ma.get("exact_f32_bit_parity") is True
+            and isinstance(edges_cmp, int)
+            and edges_cmp >= 140
+        ):
+            checks.append(
+                (
+                    "P1.5 migration table row",
+                    f"| **P1.5 Cross-Agent Migration (`{ma['schema_version']}`)** | "
+                    f"**`{ma['round_trip_records']:,}`-memory fixture bit-exact parity `{ma['required_field_parity']*100.0:.2f}%`** (`{edges_cmp}` edges across all `7` variants, `1`-ULP checked) · `{ma['secrets_blocked_on_export']}/{ma['canary_records_planted']}` canaries blocked (`{ma['credentials_transferred']}` leaks) · `{ma['privacy_widenings']}` widenings · cross-job ownership isolation + exhaustive `{ma['exhaustive_rollback_ids_checked']:,}`-ID rollback + cold restart · `{ma['external_ecosystems_verified']}` external adapters |",
+                )
+            )
+        elif ma.get("exact_f32_bit_parity") is True and isinstance(edges_cmp, int) and edges_cmp >= 140:
             checks.append(
                 (
                     "P1.5 migration table row",

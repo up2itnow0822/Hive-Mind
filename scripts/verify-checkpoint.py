@@ -5,9 +5,9 @@ Independently executes:
 1. Full SHA-256 verification of all corpora in benchmarks/MANIFEST.sha256 + on-disk corpus parsing.
 2. Defined schema, retrieval-invariant, serial-timing polytope, and canonical-threshold validation of
    benchmarks/evidence-v<VER>.json.
-3. All 132 shared malformed evidence mutations (CP2C–CP3A + deep v1.2.2 commercial semantic & timing
-   mutations) plus 56 generated boundary/invariant property checks executed IN-MEMORY directly
-   against the REAL release evidence bundle.
+3. All 156 shared malformed evidence mutations (CP2C–CP3B + deep v1.2.3 commercial semantic, domain, date,
+   interleaved-ownership & malformed-type mutations) plus 127 generated boundary/invariant/type-safety
+   property checks executed IN-MEMORY directly against the REAL release evidence bundle.
 4. Machine-verified verbatim reconciliation of README.md headline metrics against
    benchmarks/evidence-v<VER>.json.
 5. Optional GitHub release verification (`--check-github-release`):

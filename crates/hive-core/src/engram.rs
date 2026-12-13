@@ -118,6 +118,9 @@ pub struct EngramActor {
     pub reinforcement_history: Vec<ReinforcementRecord>,
     #[serde(default)]
     pub tier_history: Vec<TierHistoryEntry>,
+    /// Local migration job ID that created and exclusively owns this engram (B10 ownership isolation).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_migration_job_id: Option<String>,
 }
 
 impl EngramActor {
@@ -204,6 +207,7 @@ impl EngramActor {
                 actor: "system".to_string(),
                 hard_switch: false,
             }],
+            owner_migration_job_id: None,
         }
     }
 

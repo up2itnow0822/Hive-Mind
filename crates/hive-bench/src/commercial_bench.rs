@@ -143,6 +143,9 @@ pub struct MigrationAuditReport {
     pub legacy_unbound_resume_rejected: bool,
     pub fresh_nonzero_offset_rejected: bool,
     pub cross_restart_resumed_remap_verified: bool,
+    pub interleaved_cross_job_isolated: bool,
+    pub interleaved_reverse_rollback_verified: bool,
+    pub out_of_band_conflict_rejected: bool,
     pub privacy_widenings: usize,
     pub all_privacy_ceilings_verified: bool,
     pub silent_losses: usize,
@@ -2362,6 +2365,204 @@ pub fn bench_p1_5_migration_audit(quiet: bool) -> MigrationAuditReport {
         silent_losses += 1;
     }
 
+    // Verify B10 interleaved cross-job ownership isolation, reverse-order rollback, and
+    // out-of-band occupancy/rollback rejection (asserting ACTUAL surviving content across cold restarts)!
+    let (
+        interleaved_cross_job_isolated,
+        interleaved_reverse_rollback_verified,
+        out_of_band_conflict_rejected,
+    ) = {
+        let p_a = concat!(
+            "{\"id\":\"probe-first\",\"memory\":\"First record about planting trees\",\"categories\":[\"botany\"],\"created_at\":1700000100}\n",
+            "{\"id\":\"probe-next\",\"memory\":\"Second record about transport routes\",\"categories\":[\"transit\"],\"created_at\":1700000200}"
+        );
+        let p_b = "{\"id\":\"probe-next\",\"memory\":\"Independent entry about ocean surveys\",\"categories\":[\"ocean\"],\"created_at\":1700000300}";
+
+        // 1) Forward interleaved rollback (A paused -> cold restart -> B imports -> A resumes -> Rollback A -> cold restart -> B content intact)
+        let db_fwd = tmp.join("interleaved_fwd.db");
+        let mut nf = HiveNode::open_persistent("mig-inter-fwd", &db_fwd).unwrap();
+        let ja1 = nf
+            .import_migration(MigrationImportRequest {
+                format: MigrationFormat::Mem0Jsonl,
+                payload: p_a.into(),
+                dry_run: false,
+                max_privacy_tier: None,
+                resume_job_id: Some("inter-a".into()),
+                resume_offset: Some(0),
+                max_items_per_batch: Some(1),
+                actor: Some("bench".into()),
+            })
+            .unwrap();
+        let arc_f1 = Arc::new(nf);
+        let weak_f1 = Arc::downgrade(&arc_f1);
+        drop(arc_f1);
+        assert_eq!(weak_f1.strong_count(), 0);
+        let mut nf = HiveNode::open_persistent("mig-inter-fwd", &db_fwd).unwrap();
+        let jb = nf
+            .import_migration(MigrationImportRequest {
+                format: MigrationFormat::Mem0Jsonl,
+                payload: p_b.into(),
+                dry_run: false,
+                max_privacy_tier: None,
+                resume_job_id: Some("inter-b".into()),
+                resume_offset: Some(0),
+                max_items_per_batch: Some(1),
+                actor: Some("bench".into()),
+            })
+            .unwrap();
+        let b_id = jb.id_mappings["probe-next"].clone();
+        let ja2 = nf
+            .import_migration(MigrationImportRequest {
+                format: MigrationFormat::Mem0Jsonl,
+                payload: p_a.into(),
+                dry_run: false,
+                max_privacy_tier: None,
+                resume_job_id: Some("inter-a".into()),
+                resume_offset: Some(1),
+                max_items_per_batch: Some(1),
+                actor: Some("bench".into()),
+            })
+            .unwrap();
+        let coexist_ok = ja1.status == "in_progress"
+            && jb.status == "completed"
+            && ja2.status == "completed"
+            && b_id != "probe-next"
+            && nf.engrams.get("probe-next").map(|e| e.content.as_str())
+                == Some("Second record about transport routes")
+            && nf.engrams.get(&b_id).map(|e| e.content.as_str())
+                == Some("Independent entry about ocean surveys");
+        let rba = nf.rollback_migration_job("inter-a", "bench").unwrap();
+        let arc_f2 = Arc::new(nf);
+        let weak_f2 = Arc::downgrade(&arc_f2);
+        drop(arc_f2);
+        assert_eq!(weak_f2.strong_count(), 0);
+        let nf2 = HiveNode::open_persistent("mig-inter-fwd", &db_fwd).unwrap();
+        let a_gone = nf2
+            .exhaustive_index_presence_counts(&[
+                "probe-first".to_string(),
+                "probe-next".to_string(),
+            ])
+            .unwrap()
+            == (0, 0, 0, 0, 0);
+        let b_survives = nf2.engrams.get(&b_id).map(|e| e.content.as_str())
+            == Some("Independent entry about ocean surveys")
+            && nf2.secondary_index_presence(&b_id).unwrap() == (true, true, true);
+        let fwd_ok = coexist_ok && rba.status == "rolled_back" && a_gone && b_survives;
+
+        // 2) Reverse-order rollback (Rollback B first -> A's actual content intact across cold restart -> Rollback A)
+        let db_rev = tmp.join("interleaved_rev.db");
+        let mut nr = HiveNode::open_persistent("mig-inter-rev", &db_rev).unwrap();
+        nr.import_migration(MigrationImportRequest {
+            format: MigrationFormat::Mem0Jsonl,
+            payload: p_a.into(),
+            dry_run: false,
+            max_privacy_tier: None,
+            resume_job_id: Some("rev-a".into()),
+            resume_offset: Some(0),
+            max_items_per_batch: Some(1),
+            actor: Some("bench".into()),
+        })
+        .unwrap();
+        let rb_job = nr
+            .import_migration(MigrationImportRequest {
+                format: MigrationFormat::Mem0Jsonl,
+                payload: p_b.into(),
+                dry_run: false,
+                max_privacy_tier: None,
+                resume_job_id: Some("rev-b".into()),
+                resume_offset: Some(0),
+                max_items_per_batch: Some(1),
+                actor: Some("bench".into()),
+            })
+            .unwrap();
+        let rb_id = rb_job.id_mappings["probe-next"].clone();
+        nr.import_migration(MigrationImportRequest {
+            format: MigrationFormat::Mem0Jsonl,
+            payload: p_a.into(),
+            dry_run: false,
+            max_privacy_tier: None,
+            resume_job_id: Some("rev-a".into()),
+            resume_offset: Some(1),
+            max_items_per_batch: Some(1),
+            actor: Some("bench".into()),
+        })
+        .unwrap();
+        nr.rollback_migration_job("rev-b", "bench").unwrap();
+        let arc_r1 = Arc::new(nr);
+        let weak_r1 = Arc::downgrade(&arc_r1);
+        drop(arc_r1);
+        assert_eq!(weak_r1.strong_count(), 0);
+        let mut nr2 = HiveNode::open_persistent("mig-inter-rev", &db_rev).unwrap();
+        let rev_ok = nr2
+            .exhaustive_index_presence_counts(&[rb_id])
+            .unwrap()
+            == (0, 0, 0, 0, 0)
+            && nr2.engrams.get("probe-first").map(|e| e.content.as_str())
+                == Some("First record about planting trees")
+            && nr2.engrams.get("probe-next").map(|e| e.content.as_str())
+                == Some("Second record about transport routes")
+            && nr2.secondary_index_presence("probe-next").unwrap() == (true, true, true)
+            && nr2
+                .rollback_migration_job("rev-a", "bench")
+                .is_ok_and(|j| j.status == "rolled_back")
+            && nr2
+                .exhaustive_index_presence_counts(&[
+                    "probe-first".to_string(),
+                    "probe-next".to_string(),
+                ])
+                .unwrap()
+                == (0, 0, 0, 0, 0);
+
+        // 3) Out-of-band conflict & foreign-owner rollback rejection
+        let db_oob = tmp.join("interleaved_oob.db");
+        let mut no = HiveNode::open_persistent("mig-inter-oob", &db_oob).unwrap();
+        no.import_migration(MigrationImportRequest {
+            format: MigrationFormat::Mem0Jsonl,
+            payload: p_a.into(),
+            dry_run: false,
+            max_privacy_tier: None,
+            resume_job_id: Some("oob-a".into()),
+            resume_offset: Some(0),
+            max_items_per_batch: Some(1),
+            actor: Some("bench".into()),
+        })
+        .unwrap();
+        // Inject an out-of-band foreign occupant directly into RAM (in-memory node check) & verify fail-closed!
+        let mut foreign = no.engrams["probe-first"].clone();
+        foreign.id = "probe-next".into();
+        foreign.content = "Protected foreign occupant memory".into();
+        foreign.provenance.content_digest = sha256_hex_str(&foreign.content);
+        foreign.owner_migration_job_id = None;
+        no.engrams.insert("probe-next".into(), foreign);
+        let resume_rejected = no
+            .import_migration(MigrationImportRequest {
+                format: MigrationFormat::Mem0Jsonl,
+                payload: p_a.into(),
+                dry_run: false,
+                max_privacy_tier: None,
+                resume_job_id: Some("oob-a".into()),
+                resume_offset: Some(1),
+                max_items_per_batch: Some(1),
+                actor: Some("bench".into()),
+            })
+            .is_err();
+        let content_untouched = no.engrams.get("probe-next").map(|e| e.content.as_str())
+            == Some("Protected foreign occupant memory");
+        no.migration_jobs
+            .get_mut("oob-a")
+            .unwrap()
+            .imported_engram_ids
+            .push("probe-next".into());
+        let foreign_rb_rejected = no.rollback_migration_job("oob-a", "bench").is_err();
+        let oob_ok = resume_rejected
+            && content_untouched
+            && foreign_rb_rejected
+            && no.engrams.get("probe-next").map(|e| e.content.as_str())
+                == Some("Protected foreign occupant memory");
+
+        (fwd_ok, rev_ok, oob_ok)
+    };
+
     let _ = fs::remove_dir_all(&tmp);
 
     let report = MigrationAuditReport {
@@ -2391,6 +2592,9 @@ pub fn bench_p1_5_migration_audit(quiet: bool) -> MigrationAuditReport {
         legacy_unbound_resume_rejected,
         fresh_nonzero_offset_rejected,
         cross_restart_resumed_remap_verified,
+        interleaved_cross_job_isolated,
+        interleaved_reverse_rollback_verified,
+        out_of_band_conflict_rejected,
         privacy_widenings,
         all_privacy_ceilings_verified: all_ceilings_ok,
         silent_losses,
