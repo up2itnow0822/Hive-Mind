@@ -1757,6 +1757,32 @@ mod tests {
             err_h.to_string().contains("ancient-bad"),
             "unexpected Fault H error: {err_h}"
         );
+        // After repairing/removing the ancient corrupt row, migration MUST succeed cleanly,
+        // preserve preexisting elevated counters, and reopen idempotently!
+        {
+            let conn = Connection::open(&db_h).unwrap();
+            conn.execute("DELETE FROM egress_audit WHERE id = 'ancient-bad'", [])
+                .unwrap();
+        }
+        let store_h = HiveStore::open(&db_h)
+            .expect("migration MUST succeed cleanly after removing ancient corrupt row");
+        let stats_h = store_h.load_egress_lifetime_stats().unwrap();
+        assert_eq!(
+            (
+                stats_h.total_events,
+                stats_h.allowed_events,
+                stats_h.blocked_events,
+                stats_h.total_bytes_sent,
+                stats_h.confirmed_bytes_sent,
+            ),
+            (99999, 87654, 12345, 555555, 444444),
+            "repaired Scenario H migration MUST preserve preexisting elevated lifetime counters"
+        );
+        drop(store_h);
+        let store_h2 = HiveStore::open(&db_h)
+            .expect("subsequent reopen after Scenario H repair must be idempotent");
+        assert_eq!(store_h2.load_egress_lifetime_stats().unwrap(), stats_h);
+        drop(store_h2);
 
         // --- Fault I: Ignored schema_migrations upsert MUST roll back entire migration & recover after drop ---
         let db_i = dir.join("fault_schema_migrations_ignore.db");

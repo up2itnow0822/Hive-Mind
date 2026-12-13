@@ -262,13 +262,23 @@ def main():
 
     failures = []
     for label, snippet in checks:
-        if snippet not in readme_text:
-            failures.append((label, snippet))
+        count = readme_text.count(snippet)
+        if count == 0:
+            failures.append((label, f"expected verbatim snippet not found: {snippet}"))
+        elif label in ("scale table row N=100000", "E2E HTTP table row") and count > 1:
+            failures.append((label, f"duplicate table row found ({count} occurrences)"))
+
+    for hdr_label, hdr_tok in (
+        ("scale table header", "| Workload | Population (`N`) | Strategy |"),
+        ("5-arm ablation table header", "| Corpus | Metric | Flat Text | HIVE Text | Flat Struct | Flat EqDoc | **HIVE Struct** |"),
+    ):
+        if readme_text.count(hdr_tok) != 1:
+            failures.append((hdr_label, f"expected exactly 1 occurrence of {hdr_tok!r}, found {readme_text.count(hdr_tok)}"))
 
     if failures:
-        print(f"FAIL: {len(failures)}/{len(checks)} README.md reconciliation checks mismatched {args.evidence}:", file=sys.stderr)
-        for label, snippet in failures:
-            print(f"  - [{label}] expected verbatim snippet not found in {args.readme}:\n      {snippet}", file=sys.stderr)
+        print(f"FAIL: {len(failures)} README.md reconciliation check(s) failed against {args.evidence}:", file=sys.stderr)
+        for label, detail in failures:
+            print(f"  - [{label}] {detail}", file=sys.stderr)
         sys.exit(1)
 
     print(
