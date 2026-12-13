@@ -231,12 +231,16 @@ def main():
     data = json.loads(open(ev_path, "r", encoding="utf-8").read())
     errs = ve.validate_evidence(data, ver, manifest, 100_000, corpus_specs=corpus_specs)
     assert errs == [], f"Release evidence failed validation: {errs}"
-    print(f"[2/4 PASS] Release evidence {ev_path} passed full mathematical + canonical-threshold validation ({len(data['thresholds'])}/{len(data['thresholds'])})")
+    print(f"[2/4 PASS] Release evidence {ev_path} passed defined schema, retrieval-invariant, serial-timing & canonical-threshold validation ({len(data['thresholds'])}/{len(data['thresholds'])})")
 
     mut_results = tv.run_all_adversarial_mutations(data, ver, manifest, corpus_specs)
     for name, m_errs in mut_results:
         assert len(m_errs) > 0, f"Adversarial mutation '{name}' on REAL release evidence WAS NOT REJECTED!"
-    print(f"[3/4 PASS] All {len(mut_results)}/{len(mut_results)} independent adversarial mutations rejected on real release evidence")
+    prop_count = tv.run_invariant_property_tests(data, ver, manifest, corpus_specs)
+    print(
+        f"[3/4 PASS] Real release evidence rejected {len(mut_results)}/{len(mut_results)} regression mutations "
+        f"and passed {prop_count}/{prop_count} generated boundary & invariant property checks"
+    )
 
     if args.check_github_release:
         verify_downloaded_release(tag, ver)

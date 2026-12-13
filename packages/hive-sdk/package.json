@@ -1,6 +1,6 @@
 {
   "name": "@hive-mind/sdk",
-  "version": "1.1.5",
+  "version": "1.1.6",
   "description": "Typed Zod-validated TypeScript SDK for HIVE MIND sovereign agent-memory nodes",
   "license": "Apache-2.0",
   "repository": {

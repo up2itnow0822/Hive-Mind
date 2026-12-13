@@ -180,23 +180,60 @@ impl HiveStore {
                  );",
         )
         .map_err(|e| HiveError::Storage(e.to_string()))?;
-        // Safe idempotent, atomic, resumable migrations for pre-v1.1.4 databases BEFORE seeding/indexing
-        let _ = conn.execute(
-            "ALTER TABLE egress_audit ADD COLUMN outcome TEXT NOT NULL DEFAULT 'sent'",
-            [],
-        );
-        let _ = conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_egress_audit_outcome ON egress_audit(outcome)",
-            [],
-        );
-        let _ = conn.execute(
-            "ALTER TABLE egress_lifetime_stats ADD COLUMN confirmed_bytes_sent INTEGER NOT NULL DEFAULT 0",
-            [],
-        );
-
+        // Atomic, fail-closed, idempotent migration transaction for pre-v1.1.4 databases.
+        // Inspects PRAGMA table_info explicitly instead of swallowing ALTER TABLE errors,
+        // rejects malformed historical payloads rather than skipping them, requires exactly
+        // 1 affected row on every normalization UPDATE and singleton INSERT (rolling back
+        // completely on any suppressed write), and preserves preexisting lifetime counters!
         let tx = conn
             .transaction()
             .map_err(|e| HiveError::Storage(e.to_string()))?;
+
+        let audit_cols: Vec<String> = {
+            let mut stmt = tx
+                .prepare("PRAGMA table_info(egress_audit)")
+                .map_err(|e| HiveError::Storage(e.to_string()))?;
+            let iter = stmt
+                .query_map([], |r| r.get::<_, String>(1))
+                .map_err(|e| HiveError::Storage(e.to_string()))?;
+            iter.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| HiveError::Storage(e.to_string()))?
+        };
+        if !audit_cols.iter().any(|c| c == "outcome") {
+            tx.execute(
+                "ALTER TABLE egress_audit ADD COLUMN outcome TEXT NOT NULL DEFAULT 'sent'",
+                [],
+            )
+            .map_err(|e| HiveError::Storage(format!("egress_audit migration ALTER TABLE failed: {e}")))?;
+        }
+        tx.execute(
+            "CREATE INDEX IF NOT EXISTS idx_egress_audit_outcome ON egress_audit(outcome)",
+            [],
+        )
+        .map_err(|e| HiveError::Storage(format!("egress_audit migration CREATE INDEX failed: {e}")))?;
+
+        let stats_cols: Vec<String> = {
+            let mut stmt = tx
+                .prepare("PRAGMA table_info(egress_lifetime_stats)")
+                .map_err(|e| HiveError::Storage(e.to_string()))?;
+            let iter = stmt
+                .query_map([], |r| r.get::<_, String>(1))
+                .map_err(|e| HiveError::Storage(e.to_string()))?;
+            iter.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| HiveError::Storage(e.to_string()))?
+        };
+        if !stats_cols.iter().any(|c| c == "confirmed_bytes_sent") {
+            tx.execute(
+                "ALTER TABLE egress_lifetime_stats ADD COLUMN confirmed_bytes_sent INTEGER NOT NULL DEFAULT 0",
+                [],
+            )
+            .map_err(|e| {
+                HiveError::Storage(format!(
+                    "egress_lifetime_stats migration ALTER TABLE failed: {e}"
+                ))
+            })?;
+        }
+
         let stats_exists: i64 = tx
             .query_row(
                 "SELECT COUNT(*) FROM egress_lifetime_stats WHERE id = 1",
@@ -215,8 +252,8 @@ impl HiveStore {
             )
             .map_err(|e| HiveError::Storage(e.to_string()))?;
 
-        // Atomically normalize legacy rows and seed egress_lifetime_stats from existing audit history
-        // whenever upgrading or resuming an interrupted legacy migration.
+        // Atomically normalize legacy rows and seed egress_lifetime_stats (only if missing,
+        // preserving preexisting historical counters that may exceed the retained 5,000-row window!).
         if stats_exists == 0 || unnormalized_legacy_rows > 0 {
             let existing_rows: Vec<(String, String, String)> = {
                 let mut stmt = tx
@@ -242,54 +279,74 @@ impl HiveStore {
 
             for (row_id, raw_json, col_outcome) in existing_rows {
                 let raw_val: serde_json::Value =
-                    serde_json::from_str(&raw_json).unwrap_or(serde_json::Value::Null);
+                    serde_json::from_str(&raw_json).map_err(|e| {
+                        HiveError::Storage(format!(
+                            "corrupt/malformed historical egress_audit JSON for id '{row_id}': {e}"
+                        ))
+                    })?;
                 let has_explicit_outcome = raw_val
                     .get("outcome")
                     .and_then(|v| v.as_str())
                     .map(|s| !s.is_empty())
                     .unwrap_or(false);
-                if let Ok(mut entry) = serde_json::from_str::<EgressAuditEntry>(&raw_json) {
-                    let mut needs_write = false;
-                    if !has_explicit_outcome && !entry.allowed {
-                        entry.outcome = "blocked".to_string();
-                        needs_write = true;
-                    }
-                    if col_outcome != entry.outcome {
-                        needs_write = true;
-                    }
-                    if needs_write {
-                        let normalized_json = serde_json::to_string(&entry)?;
-                        tx.execute(
+                let mut entry: EgressAuditEntry =
+                    serde_json::from_str(&raw_json).map_err(|e| {
+                        HiveError::Storage(format!(
+                            "invalid historical EgressAuditEntry schema for id '{row_id}': {e}"
+                        ))
+                    })?;
+                let mut needs_write = false;
+                if !has_explicit_outcome && !entry.allowed {
+                    entry.outcome = "blocked".to_string();
+                    needs_write = true;
+                }
+                if col_outcome != entry.outcome {
+                    needs_write = true;
+                }
+                if needs_write {
+                    let normalized_json = serde_json::to_string(&entry)?;
+                    let updated_rows = tx
+                        .execute(
                             "UPDATE egress_audit SET payload_json = ?1, outcome = ?2 WHERE id = ?3",
                             params![normalized_json, entry.outcome, row_id],
                         )
                         .map_err(|e| HiveError::Storage(e.to_string()))?;
+                    if updated_rows != 1 {
+                        return Err(HiveError::Storage(format!(
+                            "egress_audit migration normalization updated {updated_rows} rows for id '{row_id}' (expected 1); rolling back migration"
+                        )));
                     }
-                    total_events += 1;
-                    if entry.allowed {
-                        allowed_events += 1;
-                        total_bytes_sent += entry.bytes_sent as i64;
-                        if entry.outcome == "sent" {
-                            confirmed_bytes_sent += entry.bytes_sent as i64;
-                        }
-                    } else {
-                        blocked_events += 1;
+                }
+                total_events += 1;
+                if entry.allowed {
+                    allowed_events += 1;
+                    total_bytes_sent += entry.bytes_sent as i64;
+                    if entry.outcome == "sent" {
+                        confirmed_bytes_sent += entry.bytes_sent as i64;
                     }
+                } else {
+                    blocked_events += 1;
                 }
             }
             if stats_exists == 0 {
-                tx.execute(
-                    "INSERT INTO egress_lifetime_stats (id, total_events, allowed_events, blocked_events, total_bytes_sent, confirmed_bytes_sent)
-                     VALUES (1, ?1, ?2, ?3, ?4, ?5)",
-                    params![
-                        total_events,
-                        allowed_events,
-                        blocked_events,
-                        total_bytes_sent,
-                        confirmed_bytes_sent
-                    ],
-                )
-                .map_err(|e| HiveError::Storage(e.to_string()))?;
+                let inserted_stats = tx
+                    .execute(
+                        "INSERT INTO egress_lifetime_stats (id, total_events, allowed_events, blocked_events, total_bytes_sent, confirmed_bytes_sent)
+                         VALUES (1, ?1, ?2, ?3, ?4, ?5)",
+                        params![
+                            total_events,
+                            allowed_events,
+                            blocked_events,
+                            total_bytes_sent,
+                            confirmed_bytes_sent
+                        ],
+                    )
+                    .map_err(|e| HiveError::Storage(e.to_string()))?;
+                if inserted_stats != 1 {
+                    return Err(HiveError::Storage(format!(
+                        "egress_lifetime_stats migration initialization inserted {inserted_stats} rows (expected 1); rolling back migration"
+                    )));
+                }
             }
         }
         tx.commit().map_err(|e| HiveError::Storage(e.to_string()))?;
@@ -1274,6 +1331,186 @@ mod tests {
         assert_eq!(
             s3, s1,
             "zero-row insert rollback MUST leave egress_lifetime_stats completely unchanged"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit_migration_enforces_exact_rows_rolls_back_faults_and_recovers_idempotently() {
+        let dir = std::env::temp_dir().join(format!("hive-mig-tx-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let legacy_blocked_json = serde_json::json!({
+            "id": "legacy-blk-1",
+            "timestamp": 1_700_000_010,
+            "direction": "outbound",
+            "kind": "peer_recall",
+            "target_peer": "all_peers",
+            "endpoint": "/v1/federation/auction",
+            "bytes_sent": 0,
+            "fields_sent": [],
+            "payload_preview": "legacy query",
+            "metadata_stripped": true,
+            "allowed": false,
+            "reason": "local_only"
+        })
+        .to_string();
+
+        // Helper to seed a genuine legacy v1.1.0 egress_audit table (no `outcome`, no `egress_lifetime_stats`)
+        let seed_legacy_db = |db_path: &Path| {
+            let conn = Connection::open(db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE egress_audit (
+                     id TEXT PRIMARY KEY,
+                     timestamp INTEGER NOT NULL,
+                     payload_json TEXT NOT NULL
+                 );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO egress_audit (id, timestamp, payload_json) VALUES (?1, ?2, ?3)",
+                params!["legacy-blk-1", 1_700_000_010, legacy_blocked_json],
+            )
+            .unwrap();
+        };
+
+        // --- Fault A: Ignored normalization UPDATE via SQLite RAISE(IGNORE) MUST roll back completely ---
+        let db_a = dir.join("fault_norm_ignore.db");
+        seed_legacy_db(&db_a);
+        {
+            let conn = Connection::open(&db_a).unwrap();
+            conn.execute_batch(
+                "CREATE TRIGGER swallow_norm_update BEFORE UPDATE ON egress_audit
+                 BEGIN SELECT RAISE(IGNORE); END;",
+            )
+            .unwrap();
+        }
+        let err_a = HiveStore::open(&db_a)
+            .err()
+            .expect("zero-row migration normalization MUST fail");
+        assert!(
+            err_a.to_string().contains("updated 0 rows") && err_a.to_string().contains("expected 1"),
+            "unexpected Fault A error: {err_a}"
+        );
+        // Verify ZERO inconsistent state committed: egress_lifetime_stats must have 0 rows (rolled back!)
+        {
+            let conn = Connection::open(&db_a).unwrap();
+            let stats_cnt: i64 = conn
+                .query_row("SELECT COUNT(*) FROM egress_lifetime_stats", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(stats_cnt, 0, "rolled-back normalization fault must NOT commit lifetime stats");
+            conn.execute("DROP TRIGGER swallow_norm_update", []).unwrap();
+        }
+        // Retry after removing fault -> succeeds cleanly & idempotently!
+        let store_a = HiveStore::open(&db_a).expect("retry after dropping Fault A trigger must succeed");
+        let stats_a = store_a.load_egress_lifetime_stats().unwrap();
+        assert_eq!((stats_a.total_events, stats_a.blocked_events, stats_a.allowed_events), (1, 1, 0));
+        let rows_a = store_a.load_recent_egress_audit(10).unwrap();
+        assert_eq!(rows_a.len(), 1);
+        assert_eq!(rows_a[0].outcome, "blocked");
+        drop(store_a);
+        // Repeated initialization MUST be idempotent
+        let store_a2 = HiveStore::open(&db_a).expect("repeated open must be idempotent");
+        assert_eq!(store_a2.load_egress_lifetime_stats().unwrap(), stats_a);
+        drop(store_a2);
+
+        // --- Fault B: Ignored singleton INSERT via SQLite RAISE(IGNORE) MUST roll back row normalization too ---
+        let db_b = dir.join("fault_stats_ignore.db");
+        seed_legacy_db(&db_b);
+        {
+            let conn = Connection::open(&db_b).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE egress_lifetime_stats (
+                     id INTEGER PRIMARY KEY CHECK (id = 1),
+                     total_events INTEGER NOT NULL DEFAULT 0,
+                     allowed_events INTEGER NOT NULL DEFAULT 0,
+                     blocked_events INTEGER NOT NULL DEFAULT 0,
+                     total_bytes_sent INTEGER NOT NULL DEFAULT 0,
+                     confirmed_bytes_sent INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE TRIGGER swallow_stats_insert BEFORE INSERT ON egress_lifetime_stats
+                 BEGIN SELECT RAISE(IGNORE); END;",
+            )
+            .unwrap();
+        }
+        let err_b = HiveStore::open(&db_b)
+            .err()
+            .expect("zero-row stats singleton insert MUST fail");
+        assert!(
+            err_b.to_string().contains("inserted 0 rows") && err_b.to_string().contains("expected 1"),
+            "unexpected Fault B error: {err_b}"
+        );
+        // Verify row normalization ALSO rolled back (outcome column rolled back with DDL/DML tx!)
+        {
+            let conn = Connection::open(&db_b).unwrap();
+            let raw_p: String = conn
+                .query_row(
+                    "SELECT payload_json FROM egress_audit WHERE id = 'legacy-blk-1'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(
+                !raw_p.contains("\"outcome\":\"blocked\""),
+                "rolled-back stats fault must NOT leave partial normalized payload committed: {raw_p}"
+            );
+            conn.execute("DROP TRIGGER swallow_stats_insert", []).unwrap();
+        }
+        let store_b = HiveStore::open(&db_b).expect("retry after dropping Fault B trigger must succeed");
+        assert_eq!(store_b.load_egress_lifetime_stats().unwrap().blocked_events, 1);
+        assert_eq!(store_b.load_recent_egress_audit(10).unwrap()[0].outcome, "blocked");
+        drop(store_b);
+
+        // --- Case C: Preexisting historical lifetime counters exceeding retained subset MUST be preserved intact ---
+        let db_c = dir.join("preserve_high_counters.db");
+        seed_legacy_db(&db_c);
+        {
+            let conn = Connection::open(&db_c).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE egress_lifetime_stats (
+                     id INTEGER PRIMARY KEY CHECK (id = 1),
+                     total_events INTEGER NOT NULL DEFAULT 0,
+                     allowed_events INTEGER NOT NULL DEFAULT 0,
+                     blocked_events INTEGER NOT NULL DEFAULT 0,
+                     total_bytes_sent INTEGER NOT NULL DEFAULT 0
+                 );
+                 INSERT INTO egress_lifetime_stats (id, total_events, allowed_events, blocked_events, total_bytes_sent)
+                 VALUES (1, 99999, 87654, 12345, 555555);",
+            )
+            .unwrap();
+        }
+        let store_c = HiveStore::open(&db_c).expect("migration with preexisting counters must succeed");
+        let stats_c = store_c.load_egress_lifetime_stats().unwrap();
+        assert_eq!(
+            (stats_c.total_events, stats_c.allowed_events, stats_c.blocked_events, stats_c.total_bytes_sent),
+            (99999, 87654, 12345, 555555),
+            "preexisting historical lifetime counters exceeding retained rows MUST stay intact"
+        );
+        assert_eq!(store_c.load_recent_egress_audit(10).unwrap()[0].outcome, "blocked");
+        drop(store_c);
+
+        // --- Fault D: Malformed historical payload JSON MUST fail closed and roll back ---
+        let db_d = dir.join("corrupt_legacy_payload.db");
+        {
+            let conn = Connection::open(&db_d).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE egress_audit (
+                     id TEXT PRIMARY KEY,
+                     timestamp INTEGER NOT NULL,
+                     payload_json TEXT NOT NULL
+                 );
+                 INSERT INTO egress_audit (id, timestamp, payload_json)
+                 VALUES ('bad-json-1', 1700000001, '{not-valid-json');",
+            )
+            .unwrap();
+        }
+        let err_d = HiveStore::open(&db_d)
+            .err()
+            .expect("corrupt legacy egress_audit JSON MUST fail closed rather than silently skipping");
+        assert!(
+            err_d.to_string().contains("corrupt/malformed historical egress_audit JSON"),
+            "unexpected Fault D error: {err_d}"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

@@ -19,6 +19,7 @@ import copy
 import importlib.util
 import math
 import os
+import random
 import sys
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -255,6 +256,21 @@ def run_all_adversarial_mutations(valid_data: dict, ver: str, manifest: dict, co
     add("Boolean False substituted for integer 0 egress/leaks", lambda d: (d["e2e_http"].__setitem__("local_only_egress_bytes", False), d["privacy"].__setitem__("local_only_leaks", False)))
     add("Missing byzantine_fl / immune_audit sections", lambda d: (d.pop("byzantine_fl", None), d.pop("immune_audit", None)))
 
+    # --- Checkpoint #2E serial elapsed-time polytope & physical domain regressions ---
+    add("CP2E NEW-D1: Impossible E2E HTTP max_ms=10000 inside subsecond run", lambda d: d["e2e_http"].__setitem__("e2e_http_max_ms", 10000.0))
+    add("CP2E NEW-D2: Impossible internal scale max_ms=10000 inside subsecond run", lambda d: d["scale"][0].__setitem__("max_ms", 10000.0))
+    add(
+        "Collective quantile sum exceeds T_total while max_ms < T_total",
+        lambda d: d["e2e_http"].__setitem__(
+            "e2e_http_max_ms",
+            0.75 * (1000.0 * d["e2e_http"]["measured_queries"] / d["e2e_http"]["e2e_http_qps"]),
+        ),
+    )
+    add("Artificially tiny E2E QPS violating S_max upper bound", lambda d: d["e2e_http"].__setitem__("e2e_http_qps", 1.0))
+    add("Non-monotonic scale reconfigs count", lambda d: (d["scale"][0].__setitem__("reconfigs", 5), d["scale"][1].__setitem__("reconfigs", 1)))
+    add("Out-of-bounds FL cold_start_margin > 1.0", lambda d: d["byzantine_fl"].__setitem__("cold_start_margin_after", 2.5))
+    add("Out-of-bounds DP centroid L2 distance > 2.0", lambda d: d["privacy"].__setitem__("mean_dp_perturbation_l2", 3.5))
+
     results = []
     for name, mutated in cases:
         errs = mod.validate_evidence(mutated, ver, manifest, 100_000, corpus_specs=corpus_specs)
@@ -262,24 +278,101 @@ def run_all_adversarial_mutations(valid_data: dict, ver: str, manifest: dict, co
     return results
 
 
+def run_invariant_property_tests(valid_data: dict, ver: str, manifest: dict, corpus_specs: dict):
+    """Independently generated boundary & randomized invariant property tests (not a static mutation list)."""
+    rng = random.Random(20261213)
+    N = valid_data["e2e_http"]["measured_queries"]
+    i50 = mod.rust_percentile_index(N, 0.50)
+    i95 = mod.rust_percentile_index(N, 0.95)
+    i99 = mod.rust_percentile_index(N, 0.99)
+
+    # 1. Exact S_min == T_total boundary MUST PASS; S_min == T_total + 2.0ms MUST FAIL
+    # Construct exact feasible distribution sitting right on S_min:
+    # first i50 queries = 0.001ms, next (i95-i50) = 1.0ms, next (i99-i95) = 2.0ms, next (N-1-i99) = 3.0ms, last = 10.0ms
+    p50, p95, p99, mx = 1.0, 2.0, 3.0, 10.0
+    s_min = (i95 - i50) * p50 + (i99 - i95) * p95 + ((N - 1) - i99) * p99 + mx
+    qps_exact = 1000.0 * N / s_min
+    ok_bnd = copy.deepcopy(valid_data)
+    ok_bnd["scale"][0].update({"p50_ms": p50, "p95_ms": p95, "p99_ms": p99, "max_ms": mx, "qps": qps_exact})
+    errs_ok = mod.validate_evidence(ok_bnd, ver, manifest, 100_000, corpus_specs=corpus_specs)
+    assert errs_ok == [], f"Exact feasible S_min==T_total boundary should pass, got: {errs_ok}"
+
+    bad_bnd = copy.deepcopy(ok_bnd)
+    # Increase max_ms by 2.0ms so S_min exceeds T_total + eps_low (~0.12ms)
+    bad_bnd["scale"][0]["max_ms"] = mx + 2.0
+    errs_bad = mod.validate_evidence(bad_bnd, ver, manifest, 100_000, corpus_specs=corpus_specs)
+    assert any("S_min" in e for e in errs_bad), f"S_min > T_total + eps_low must fail, got: {errs_bad}"
+
+    # 2. 25 randomly generated genuine serial latency distributions MUST ALL PASS
+    for trial in range(25):
+        samples = sorted(rng.uniform(0.2, 4.0) + (rng.uniform(0.0, 8.0) if rng.random() < 0.05 else 0.0) for _ in range(N))
+        overhead_ms = rng.uniform(0.0, 0.15 * sum(samples))
+        t_tot = sum(samples) + overhead_ms
+        qps = 1000.0 * N / t_tot
+        cand = copy.deepcopy(valid_data)
+        cand["scale"][1].update({
+            "p50_ms": samples[i50],
+            "p95_ms": samples[i95],
+            "p99_ms": samples[i99],
+            "max_ms": samples[-1],
+            "qps": qps,
+        })
+        e = mod.validate_evidence(cand, ver, manifest, 100_000, corpus_specs=corpus_specs)
+        assert e == [], f"Random genuine serial run #{trial} failed: {e}"
+
+    # 3. 25 independently perturbed infeasible serial timing combinations MUST ALL REJECT
+    for trial in range(25):
+        cand = copy.deepcopy(valid_data)
+        target = cand["scale"][trial % len(cand["scale"])]
+        t_tot = 1000.0 * target["measured_queries"] / target["qps"]
+        mode = trial % 5
+        if mode == 0:
+            # max_ms > T_total
+            target["max_ms"] = t_tot + rng.uniform(5.0, 5000.0)
+        elif mode == 1:
+            # Collective quantile excess while max_ms < T_total
+            cur_smin = (i95 - i50) * target["p50_ms"] + (i99 - i95) * target["p95_ms"] + ((N - 1) - i99) * target["p99_ms"] + target["max_ms"]
+            extra = (t_tot - cur_smin) + rng.uniform(5.0, 50.0)
+            target["max_ms"] = target["max_ms"] + extra
+        elif mode == 2:
+            # Inflated p95/p99/max collectively exceeding T_total
+            bump = (t_tot / max(1, (N - i95))) + 1.0
+            target["p95_ms"] = bump
+            target["p99_ms"] = bump + 0.5
+            target["max_ms"] = bump + 1.0
+        elif mode == 3:
+            # Inflated QPS violating S_min
+            target["qps"] = target["qps"] * rng.uniform(2.5, 10.0)
+        else:
+            # Artificially tiny QPS violating S_max upper bound
+            target["qps"] = rng.uniform(0.05, 5.0)
+        e = mod.validate_evidence(cand, ver, manifest, 100_000, corpus_specs=corpus_specs)
+        assert len(e) > 0, f"Infeasible generated timing trial #{trial} (mode={mode}) was NOT rejected!"
+
+    return 52  # 2 boundary + 25 valid random + 25 invalid random
+
+
 def main():
     benchmarks_dir = os.path.join(REPO_ROOT, "benchmarks")
     manifest = mod.load_manifest(os.path.join(benchmarks_dir, "MANIFEST.sha256"))
     corpus_specs = mod.load_corpus_specs(benchmarks_dir, manifest)
-    base = make_valid_fixture(manifest, corpus_specs, "1.1.5")
+    base = make_valid_fixture(manifest, corpus_specs, "1.1.6")
 
-    total_checks = 31
-    errs = mod.validate_evidence(base, "1.1.5", manifest, 100_000, corpus_specs=corpus_specs)
+    results = run_all_adversarial_mutations(base, "1.1.6", manifest, corpus_specs)
+    total_checks = 1 + len(results)
+    errs = mod.validate_evidence(base, "1.1.6", manifest, 100_000, corpus_specs=corpus_specs)
     assert errs == [], f"Valid fixture failed: {errs}"
     print(f"[1/{total_checks} PASS] Valid complete mathematically consistent fixture accepted")
 
-    results = run_all_adversarial_mutations(base, "1.1.5", manifest, corpus_specs)
-    assert len(results) == total_checks - 1, f"Expected {total_checks - 1} malformed fixtures, got {len(results)}"
     for idx, (name, mut_errs) in enumerate(results, start=2):
         assert len(mut_errs) > 0, f"Malformed fixture #{idx-1} ('{name}') WAS INCORRECTLY ACCEPTED!"
         print(f"[{idx}/{total_checks} PASS] Malformed #{idx-1}: {name} rejected ({len(mut_errs)} err)")
 
-    print(f"ALL {total_checks} EVIDENCE VALIDATOR FIXTURE CHECKS PASSED (1 valid + {total_checks - 1} malformed)!")
+    prop_count = run_invariant_property_tests(base, "1.1.6", manifest, corpus_specs)
+    print(
+        f"ALL {total_checks} FIXTURE CHECKS (1 valid + {len(results)} malformed) + "
+        f"{prop_count} INVARIANT/BOUNDARY PROPERTY CHECKS PASSED!"
+    )
 
 
 if __name__ == "__main__":

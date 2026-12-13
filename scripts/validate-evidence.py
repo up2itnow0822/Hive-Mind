@@ -1,29 +1,27 @@
 #!/usr/bin/env python3
-"""Fail-closed mathematical & schema contract validator for HIVE MIND benchmark evidence bundles.
+"""Fail-closed schema, retrieval-invariant & serial timing-feasibility validator for HIVE MIND evidence JSON.
 
-Enforces the complete underlying evidence contract rather than ad-hoc special cases:
-1. Strict environment & cardinality contract (exact release version, build profile, positive
+Enforces the defined benchmark evidence verification contract:
+1. Strict environment & cardinality checks (exact release version, build profile, positive
    logical CPUs, scale/E2E targets, warmup & measured query counts, probe counts; booleans never
    accepted as integers).
-2. Complete prescribed scale ladder ([1000, 10000, 50000, 100000] minimum, strictly increasing),
-   ordered latencies (0 < p50 <= p95 <= p99 <= max), Markov median-to-QPS & max-to-QPS physics
-   bounds, exact measured_queries & probe counts, and discrete binary probe quantization
-   (recall * probes must be an exact integer).
-3. Complete E2E HTTP contract (exact hived_version, persisted_engrams >= min_e2e_n matching
-   environment.e2e_n, ordered latencies & QPS physics bounds, discrete binary probe quantization,
-   exact local_only_egress_bytes == 0).
+2. Prescribed scale ladder ([1000, 10000, 50000, 100000] minimum, strictly increasing),
+   non-decreasing cumulative reconfigs, ordered latencies (0 < p50 <= p95 <= p99 <= max),
+   serial order-statistic elapsed-time polytope feasibility (max_ms <= T_total + eps,
+   S_min <= T_total + eps, T_total <= S_max * 1.25 + 0.5 * N), exact measured_queries & probe
+   counts, and discrete binary probe quantization (recall * probes must be an exact integer).
+3. E2E HTTP checks (exact hived_version, persisted_engrams >= min_e2e_n matching environment.e2e_n,
+   ordered latencies, serial elapsed-time polytope feasibility for both outer HTTP and server-internal
+   quantiles, discrete binary probe quantization, exact local_only_egress_bytes == 0).
 4. Ground-truth disk corpus reconciliation (SHA-256 verified against MANIFEST.sha256 AND parsed on
-   disk): exact unique category coverage (zero missing, zero extra, zero duplicates), exact
-   per-category and aggregate scenario-count equality, all 5 mandatory comparison arms on every
-   category and overall, exact mathematical retrieval inequalities on every arm
-   (R@1 <= R@5, R@1 + 0.2*(R@5-R@1) <= MRR@5 <= R@1 + 0.5*(R@5-R@1),
-    R@1 + (1/log2(6))*(R@5-R@1) <= NDCG@5 <= R@1 + (1/log2(3))*(R@5-R@1), MRR@5 <= NDCG@5,
-    discrete R@1/R@5 scenario quantization & 60*S*MRR@5 quantization), exact weighted aggregate
-   recomputation from category observations (all 40 metrics <= 1e-6), and all 7 mandatory
-   bootstrap lift/ablation intervals with valid bounds & exact arm-difference mean equality.
-5. Complete required privacy, Byzantine FL, and Digital Immune audit sections (no missing-as-zero).
+   disk): exact unique category coverage, exact per-category and aggregate scenario counts, all 5
+   mandatory comparison arms, single-target retrieval metric inequalities & quantization, weighted
+   aggregate recomputation across all 40 metrics (<= 1e-6), and all 7 mandatory bootstrap lift/ablation
+   intervals with arm-difference mean equality.
+5. Required privacy (0 < mean_dp_perturbation_l2 <= 2.0, zero missing-as-zero), Byzantine FL
+   (margins in [-1, 1]), and Digital Immune audit sections.
 6. Exact canonical threshold set AND exact (passed, observed, threshold) triple reconciliation
-   derived from typed raw observations for every one of the 22 mandatory thresholds.
+   derived from typed raw observations for all 22 mandatory thresholds.
 
 Usage:
   python3 scripts/validate-evidence.py <evidence.json> <expected_version> \
@@ -233,30 +231,78 @@ def validate_arm(arm, label: str, scenario_count, errors: list):
             )
 
 
+def rust_percentile_index(n_samples: int, p: float) -> int:
+    """Matches crates/hive-bench/src/main.rs: `(((len - 1) as f64) * p).round() as usize` (round-half-away-from-zero)."""
+    idx = int(math.floor((n_samples - 1) * p + 0.5))
+    return min(max(idx, 0), n_samples - 1)
+
+
 def validate_latency_and_qps(
-    p50, p95, p99, max_ms, qps, label: str, errors: list
+    n_queries, p50, p95, p99, max_ms, qps, label: str, errors: list
 ):
+    """Enforce ordering and exact serial order-statistic elapsed-time polytope feasibility.
+
+    For `N = n_queries` serially measured non-negative latencies sorted as x_0 <= ... <= x_{N-1},
+    with T_total_ms = 1000 * N / qps:
+      - Sharp lower bound on total query time:
+          S_min = (i95 - i50)*p50 + (i99 - i95)*p95 + ((N - 1) - i99)*p99 + max_ms
+        Every serial run MUST satisfy max_ms <= T_total_ms + eps_low AND S_min <= T_total_ms + eps_low,
+        where eps_low = max(1e-3 * T_total_ms, 0.05) accounts strictly for IEEE-754 QPS rounding and
+        sub-millisecond monotonic clock discretization.
+      - Sharp upper bound on total query time:
+          S_max = (i50 + 1)*p50 + (i95 - i50)*p95 + (i99 - i95)*p99 + ((N - 1) - i99)*max_ms
+        Every serial run MUST satisfy T_total_ms <= S_max * 1.25 + 0.5 * N (allowing bounded harness
+        loop/serialization overhead without permitting artificially tiny QPS).
+    """
     for k, v in (("p50_ms", p50), ("p95_ms", p95), ("p99_ms", p99), ("max_ms", max_ms), ("qps", qps)):
         if not is_finite_number(v) or v <= 0.0:
             errors.append(f"{label}.{k} must be finite > 0, got {v!r}")
+    if not (is_exact_int(n_queries) and n_queries >= 2):
+        return
     if not all(is_finite_number(v) and v > 0.0 for v in (p50, p95, p99, max_ms, qps)):
         return
     if p50 > p95 + 1e-9 or p95 > p99 + 1e-9 or p99 > max_ms + 1e-9:
         errors.append(
             f"{label} latency percentiles out of order: p50={p50} p95={p95} p99={p99} max={max_ms}"
         )
-    # Physics bounds for sequential measured queries:
-    # - Median theorem (Markov): at least 50% of samples >= p50 => mean_ms >= 0.5 * p50 => qps <= 2000 / p50.
-    # - Upper bound: every sample <= max_ms => mean_ms <= max_ms (allow 2x wall-clock overhead cushion).
-    max_physical_qps = 2000.0 / p50
-    min_physical_qps = 500.0 / max_ms
-    if qps > max_physical_qps * 1.05:
+        return
+
+    t_total_ms = 1000.0 * float(n_queries) / float(qps)
+    # Justified tolerance: 0.1% relative float/QPS rounding + 0.05ms (50 us) clock discretization floor
+    eps_low = max(1e-3 * t_total_ms, 0.05)
+
+    i50 = rust_percentile_index(n_queries, 0.50)
+    i95 = rust_percentile_index(n_queries, 0.95)
+    i99 = rust_percentile_index(n_queries, 0.99)
+    s_min = (
+        (i95 - i50) * p50
+        + (i99 - i95) * p95
+        + ((n_queries - 1) - i99) * p99
+        + max_ms
+    )
+    s_max = (
+        (i50 + 1) * p50
+        + (i95 - i50) * p95
+        + (i99 - i95) * p99
+        + ((n_queries - 1) - i99) * max_ms
+    )
+
+    if max_ms > t_total_ms + eps_low:
         errors.append(
-            f"{label}.qps ({qps}) violates median latency physics bound (max <= {max_physical_qps:.2f} for p50={p50}ms)"
+            f"{label}.max_ms ({max_ms:.4f}ms) exceeds total serial measured duration "
+            f"T_total={t_total_ms:.4f}ms (N={n_queries}, qps={qps:.4f})"
         )
-    if qps < min_physical_qps * 0.5:
+    if s_min > t_total_ms + eps_low:
         errors.append(
-            f"{label}.qps ({qps}) inconsistent with max_ms ({max_ms}ms; expected >= {min_physical_qps * 0.5:.2f})"
+            f"{label} order-statistic minimum query sum S_min={s_min:.4f}ms exceeds total serial "
+            f"measured duration T_total={t_total_ms:.4f}ms (N={n_queries}, qps={qps:.4f}, "
+            f"p50={p50}, p95={p95}, p99={p99}, max={max_ms})"
+        )
+    max_allowed_total = s_max * 1.25 + 0.5 * float(n_queries)
+    if t_total_ms > max_allowed_total:
+        errors.append(
+            f"{label} implied total duration T_total={t_total_ms:.4f}ms exceeds serial upper bound "
+            f"{max_allowed_total:.4f}ms derived from S_max={s_max:.4f}ms (qps={qps:.4f} too low)"
         )
 
 
@@ -591,6 +637,7 @@ def validate_evidence(
                 errors.append(f"scale[{idx}].reconfigs must be non-negative int, got {pt.get('reconfigs')!r}")
 
             validate_latency_and_qps(
+                mq,
                 pt.get("p50_ms"),
                 pt.get("p95_ms"),
                 pt.get("p99_ms"),
@@ -599,6 +646,10 @@ def validate_evidence(
                 f"scale[{idx}]",
                 errors,
             )
+
+        reconfigs_seq = [pt.get("reconfigs") for pt in scale if isinstance(pt, dict) and is_exact_int(pt.get("reconfigs"))]
+        if len(reconfigs_seq) == len(scale) and any(reconfigs_seq[i] > reconfigs_seq[i + 1] for i in range(len(reconfigs_seq) - 1)):
+            errors.append(f"scale[*].reconfigs must be monotonically non-decreasing across cumulative scale points: {reconfigs_seq}")
 
         # Enforce exact strictly increasing prescribed scale ladder [1000, 10000, 50000, 100000, ...]
         if seen_ns != sorted(set(seen_ns)):
@@ -665,6 +716,7 @@ def validate_evidence(
             errors.append(f"e2e_http.measured_queries ({e2e_mq}) != environment.measured_queries_per_scale ({env_measured_q})")
 
         validate_latency_and_qps(
+            e2e_mq,
             e2e.get("e2e_http_p50_ms"),
             e2e.get("e2e_http_p95_ms"),
             e2e.get("e2e_http_p99_ms"),
@@ -679,14 +731,25 @@ def validate_evidence(
             errors.append("e2e_http.server_internal_p50_ms and server_internal_p95_ms must be finite > 0")
         elif sip50 > sip95 + 1e-9:
             errors.append(f"e2e_http.server_internal_p50_ms ({sip50}) > server_internal_p95_ms ({sip95})")
-        elif is_finite_number(e2e.get("e2e_http_p50_ms")) and sip50 > e2e["e2e_http_p50_ms"] + 0.25:
-            errors.append(
-                f"e2e_http.server_internal_p50_ms ({sip50}) exceeds outer client e2e_http_p50_ms ({e2e['e2e_http_p50_ms']})"
-            )
-        elif is_finite_number(e2e.get("e2e_http_p95_ms")) and sip95 > e2e["e2e_http_p95_ms"] + 0.5:
-            errors.append(
-                f"e2e_http.server_internal_p95_ms ({sip95}) exceeds outer client e2e_http_p95_ms ({e2e['e2e_http_p95_ms']})"
-            )
+        else:
+            if is_finite_number(e2e.get("e2e_http_p50_ms")) and sip50 > e2e["e2e_http_p50_ms"] + 0.25:
+                errors.append(
+                    f"e2e_http.server_internal_p50_ms ({sip50}) exceeds outer client e2e_http_p50_ms ({e2e['e2e_http_p50_ms']})"
+                )
+            if is_finite_number(e2e.get("e2e_http_p95_ms")) and sip95 > e2e["e2e_http_p95_ms"] + 0.5:
+                errors.append(
+                    f"e2e_http.server_internal_p95_ms ({sip95}) exceeds outer client e2e_http_p95_ms ({e2e['e2e_http_p95_ms']})"
+                )
+            if is_exact_int(e2e_mq) and e2e_mq >= 2 and is_finite_number(e2e.get("e2e_http_qps")) and e2e["e2e_http_qps"] > 0.0:
+                t_tot = 1000.0 * float(e2e_mq) / float(e2e["e2e_http_qps"])
+                eps_low = max(1e-3 * t_tot, 0.05)
+                i50 = rust_percentile_index(e2e_mq, 0.50)
+                i95 = rust_percentile_index(e2e_mq, 0.95)
+                s_min_srv = (i95 - i50) * sip50 + (e2e_mq - i95) * sip95
+                if s_min_srv > t_tot + eps_low:
+                    errors.append(
+                        f"e2e_http server-internal quantile sum S_min_srv={s_min_srv:.4f}ms exceeds total measured duration {t_tot:.4f}ms"
+                    )
 
         ep = e2e.get("exact_probe_count")
         sp = e2e.get("semantic_probe_count")
@@ -817,8 +880,8 @@ def validate_evidence(
         mean_l2 = priv.get("mean_dp_perturbation_l2")
         if not is_finite_number(max_cos) or not (-1.0 <= max_cos <= 1.0):
             errors.append(f"privacy.max_centroid_cosine_to_local_only must be in [-1, 1], got {max_cos!r}")
-        if not is_finite_number(mean_l2) or mean_l2 <= 0.0:
-            errors.append(f"privacy.mean_dp_perturbation_l2 must be finite > 0, got {mean_l2!r}")
+        if not is_finite_number(mean_l2) or mean_l2 <= 0.0 or mean_l2 > 2.0 + 1e-5:
+            errors.append(f"privacy.mean_dp_perturbation_l2 must be in (0, 2.0] for unit-norm centroids, got {mean_l2!r}")
         if not is_nonempty_str(priv.get("caveat")):
             errors.append("privacy.caveat is mandatory and must be non-empty")
 
@@ -842,8 +905,9 @@ def validate_evidence(
         if not is_exact_int(rej) or rej < 0 or (is_exact_int(rt) and rej > rt):
             errors.append(f"byzantine_fl.attacker_rounds_rejected invalid: {rej!r} (rounds={rt!r})")
         for fk in ("cold_start_margin_before", "cold_start_margin_after"):
-            if not is_finite_number(fl.get(fk)):
-                errors.append(f"byzantine_fl.{fk} must be finite number, got {fl.get(fk)!r}")
+            mv = fl.get(fk)
+            if not is_finite_number(mv) or not (-1.0 <= mv <= 1.0):
+                errors.append(f"byzantine_fl.{fk} must be finite in [-1.0, 1.0], got {mv!r}")
         if is_exact_int(rt) and is_exact_int(rej):
             expected_thresholds["byzantine_fl_attacker_rejection"] = (
                 rt >= 3 and rej == rt,
@@ -998,7 +1062,7 @@ def main():
     print(
         f"EVIDENCE VALIDATION PASSED: {args.evidence_path} "
         f"(version={expected_ver}, e2e_n={data['e2e_http']['persisted_engrams']}, "
-        f"thresholds={len(data['thresholds'])}/{len(data['thresholds'])}, full contract + canonical observations reconciled)"
+        f"thresholds={len(data['thresholds'])}/{len(data['thresholds'])}, defined schema/timing/retrieval invariants & canonical observations verified)"
     )
 
 
