@@ -438,6 +438,7 @@ impl HiveStore {
             ("author_agent", "TEXT NOT NULL DEFAULT 'unknown'"),
             ("confidence", "REAL NOT NULL DEFAULT 0.5"),
             ("created_at", "INTEGER NOT NULL DEFAULT 0"),
+            ("owner_migration_job_id", "TEXT"),
         ];
         for (col_name, col_def) in needed_engram_cols {
             if !engram_cols.iter().any(|c| c == col_name) {
@@ -515,7 +516,18 @@ impl HiveStore {
                  payload_json TEXT NOT NULL
              );
              CREATE INDEX IF NOT EXISTS idx_migration_jobs_ts
-                 ON migration_jobs(updated_at DESC);",
+                 ON migration_jobs(updated_at DESC);
+
+             CREATE INDEX IF NOT EXISTS idx_engrams_owner_mig
+                 ON engrams(owner_migration_job_id);
+
+             CREATE TABLE IF NOT EXISTS migration_id_reservations (
+                 engram_id TEXT PRIMARY KEY,
+                 job_id TEXT NOT NULL,
+                 created_at INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_mig_res_job
+                 ON migration_id_reservations(job_id);",
         )
         .map_err(|e| HiveError::Storage(format!("commercial_v1_2 schema creation failed: {e}")))?;
 
@@ -602,6 +614,78 @@ impl HiveStore {
             )
             .map_err(|e| HiveError::Storage(e.to_string()))?;
         }
+
+        // Idempotent v1.2.3 migration ownership & durable ID reservation backfill.
+        let mig_own_ver: i64 = tx2
+            .query_row(
+                "SELECT version FROM schema_migrations WHERE name = 'migration_ownership_v1'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| HiveError::Storage(e.to_string()))?
+            .unwrap_or(0);
+        if mig_own_ver < 1 {
+            let legacy_jobs: Vec<MigrationJobRecord> = {
+                let mut stmt = tx2
+                    .prepare("SELECT payload_json FROM migration_jobs ORDER BY updated_at ASC")
+                    .map_err(|e| HiveError::Storage(e.to_string()))?;
+                let iter = stmt
+                    .query_map([], |r| r.get::<_, String>(0))
+                    .map_err(|e| HiveError::Storage(e.to_string()))?;
+                let mut out = Vec::new();
+                for raw in iter {
+                    let s = raw.map_err(|e| HiveError::Storage(e.to_string()))?;
+                    if let Ok(j) = serde_json::from_str::<MigrationJobRecord>(&s) {
+                        out.push(j);
+                    }
+                }
+                out
+            };
+            for job in &legacy_jobs {
+                if job.status == "in_progress" || job.status == "completed" {
+                    for eid in &job.imported_engram_ids {
+                        tx2.execute(
+                            "UPDATE engrams SET owner_migration_job_id = ?1
+                             WHERE id = ?2 AND owner_migration_job_id IS NULL",
+                            params![job.job_id, eid],
+                        )
+                        .map_err(|e| HiveError::Storage(e.to_string()))?;
+                    }
+                }
+                if job.status == "in_progress" {
+                    for assigned_id in job.id_mappings.values() {
+                        let foreign_owner: Option<Option<String>> = tx2
+                            .query_row(
+                                "SELECT owner_migration_job_id FROM engrams WHERE id = ?1",
+                                params![assigned_id],
+                                |r| r.get::<_, Option<String>>(0),
+                            )
+                            .optional()
+                            .map_err(|e| HiveError::Storage(e.to_string()))?;
+                        let can_reserve = match foreign_owner {
+                            None => true,
+                            Some(Some(ref owner)) if owner == &job.job_id => true,
+                            _ => false,
+                        };
+                        if can_reserve {
+                            tx2.execute(
+                                "INSERT OR IGNORE INTO migration_id_reservations (engram_id, job_id, created_at)
+                                 VALUES (?1, ?2, ?3)",
+                                params![assigned_id, job.job_id, job.created_at],
+                            )
+                            .map_err(|e| HiveError::Storage(e.to_string()))?;
+                        }
+                    }
+                }
+            }
+            tx2.execute(
+                "INSERT INTO schema_migrations (name, version) VALUES ('migration_ownership_v1', 1)
+                 ON CONFLICT(name) DO UPDATE SET version = excluded.version",
+                [],
+            )
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        }
         tx2.commit()
             .map_err(|e| HiveError::Storage(e.to_string()))?;
         Ok(())
@@ -621,9 +705,10 @@ impl HiveStore {
                 "INSERT INTO engrams (
                      id, payload_json, tier, is_active, updated_at,
                      kind, privacy_tier, quarantined, pinned, deleted_at,
-                     revoked, superseded_by, source_id, source_type, author_agent, confidence, created_at
+                     revoked, superseded_by, source_id, source_type, author_agent, confidence, created_at,
+                     owner_migration_job_id
                  )
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
                  ON CONFLICT(id) DO UPDATE SET
                    payload_json = excluded.payload_json,
                    tier = excluded.tier,
@@ -640,7 +725,8 @@ impl HiveStore {
                    source_type = excluded.source_type,
                    author_agent = excluded.author_agent,
                    confidence = excluded.confidence,
-                   created_at = excluded.created_at
+                   created_at = excluded.created_at,
+                   owner_migration_job_id = excluded.owner_migration_job_id
                  RETURNING rowid",
                 params![
                     actor.id,
@@ -659,7 +745,8 @@ impl HiveStore {
                     actor.provenance.source_type.as_str(),
                     actor.provenance.author_agent,
                     actor.q_value as f64,
-                    actor.created_at
+                    actor.created_at,
+                    actor.owner_migration_job_id
                 ],
                 |r| r.get(0),
             )
@@ -701,9 +788,10 @@ impl HiveStore {
                     "INSERT INTO engrams (
                          id, payload_json, tier, is_active, updated_at,
                          kind, privacy_tier, quarantined, pinned, deleted_at,
-                         revoked, superseded_by, source_id, source_type, author_agent, confidence, created_at
+                         revoked, superseded_by, source_id, source_type, author_agent, confidence, created_at,
+                         owner_migration_job_id
                      )
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
                      ON CONFLICT(id) DO UPDATE SET
                        payload_json = excluded.payload_json,
                        tier = excluded.tier,
@@ -720,7 +808,8 @@ impl HiveStore {
                        source_type = excluded.source_type,
                        author_agent = excluded.author_agent,
                        confidence = excluded.confidence,
-                       created_at = excluded.created_at
+                       created_at = excluded.created_at,
+                       owner_migration_job_id = excluded.owner_migration_job_id
                      RETURNING rowid",
                 )
                 .map_err(|e| HiveError::Storage(e.to_string()))?;
@@ -754,7 +843,8 @@ impl HiveStore {
                             actor.provenance.source_type.as_str(),
                             actor.provenance.author_agent,
                             actor.q_value as f64,
-                            actor.created_at
+                            actor.created_at,
+                            actor.owner_migration_job_id
                         ],
                         |r| r.get(0),
                     )
@@ -980,16 +1070,44 @@ impl HiveStore {
             .lock()
             .map_err(|e| HiveError::Storage(e.to_string()))?;
         let mut stmt = conn
-            .prepare("SELECT payload_json FROM engrams")
+            .prepare("SELECT payload_json, owner_migration_job_id FROM engrams")
             .map_err(|e| HiveError::Storage(e.to_string()))?;
         let rows = stmt
-            .query_map([], |row| row.get::<_, String>(0))
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+            })
             .map_err(|e| HiveError::Storage(e.to_string()))?;
         let mut out = Vec::new();
         for r in rows {
-            let s = r.map_err(|e| HiveError::Storage(e.to_string()))?;
-            let actor: EngramActor = serde_json::from_str(&s)?;
+            let (s, col_owner) = r.map_err(|e| HiveError::Storage(e.to_string()))?;
+            let mut actor: EngramActor = serde_json::from_str(&s)?;
+            if actor.owner_migration_job_id.is_none() && col_owner.is_some() {
+                actor.owner_migration_job_id = col_owner;
+            }
             out.push(actor);
+        }
+        Ok(out)
+    }
+
+    pub fn load_migration_reservations(
+        &self,
+    ) -> HiveResult<std::collections::HashMap<String, String>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        let mut stmt = conn
+            .prepare("SELECT engram_id, job_id FROM migration_id_reservations")
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        let mut out = std::collections::HashMap::new();
+        for r in rows {
+            let (eid, jid) = r.map_err(|e| HiveError::Storage(e.to_string()))?;
+            out.insert(eid, jid);
         }
         Ok(out)
     }
@@ -1711,9 +1829,10 @@ impl HiveStore {
                 "INSERT INTO engrams (
                      id, payload_json, tier, is_active, updated_at,
                      kind, privacy_tier, quarantined, pinned, deleted_at,
-                     revoked, superseded_by, source_id, source_type, author_agent, confidence, created_at
+                     revoked, superseded_by, source_id, source_type, author_agent, confidence, created_at,
+                     owner_migration_job_id
                  )
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
                  ON CONFLICT(id) DO UPDATE SET
                    payload_json = excluded.payload_json,
                    tier = excluded.tier,
@@ -1730,7 +1849,8 @@ impl HiveStore {
                    source_type = excluded.source_type,
                    author_agent = excluded.author_agent,
                    confidence = excluded.confidence,
-                   created_at = excluded.created_at
+                   created_at = excluded.created_at,
+                   owner_migration_job_id = excluded.owner_migration_job_id
                  RETURNING rowid",
                 params![
                     actor.id,
@@ -1749,13 +1869,119 @@ impl HiveStore {
                     actor.provenance.source_type.as_str(),
                     actor.provenance.author_agent,
                     actor.q_value as f64,
-                    actor.created_at
+                    actor.created_at,
+                    actor.owner_migration_job_id
                 ],
                 |r| r.get(0),
             )
             .map_err(|e| HiveError::Storage(e.to_string()))?;
         tx.execute("DELETE FROM engrams_fts WHERE rowid = ?1", params![rowid])
             .map_err(|e| HiveError::Storage(e.to_string()))?;
+        if actor.deleted_at.is_none() && !actor.provenance.revoked {
+            tx.execute(
+                "INSERT INTO engrams_fts (rowid, engram_id, content, tags, source_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    rowid,
+                    actor.id,
+                    actor.content,
+                    actor.tags.join(" "),
+                    actor.provenance.source_id
+                ],
+            )
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        }
+        Ok(())
+    }
+
+    /// Strict INSERT-ONLY migration record persistence (B10 ownership isolation):
+    /// Verifies inside the active SQLite transaction that (1) `actor.owner_migration_job_id`
+    /// matches `expected_job_id`, (2) `actor.id` is NOT already present in `engrams`, and
+    /// (3) `actor.id` is NOT reserved by any different active migration job, then performs a
+    /// plain `INSERT INTO engrams` (NO `ON CONFLICT DO UPDATE`) so a migration can NEVER silently
+    /// overwrite another job's or non-migration record.
+    fn insert_new_migration_engram_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        actor: &EngramActor,
+        expected_job_id: &str,
+    ) -> HiveResult<()> {
+        if actor.owner_migration_job_id.as_deref() != Some(expected_job_id) {
+            return Err(HiveError::Security(format!(
+                "migration insert rejected for engram '{}': owner_migration_job_id ({:?}) != job '{}'",
+                actor.id, actor.owner_migration_job_id, expected_job_id
+            )));
+        }
+        let existing_owner: Option<Option<String>> = tx
+            .query_row(
+                "SELECT owner_migration_job_id FROM engrams WHERE id = ?1",
+                params![actor.id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        if let Some(owner) = existing_owner {
+            return Err(HiveError::InvalidTransition(format!(
+                "migration job '{expected_job_id}' refused overwrite of occupied destination engram ID '{}' (current owner: '{}')",
+                actor.id,
+                owner.as_deref().unwrap_or("non_migration")
+            )));
+        }
+        let reserved_by: Option<String> = tx
+            .query_row(
+                "SELECT job_id FROM migration_id_reservations WHERE engram_id = ?1",
+                params![actor.id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        if let Some(holder) = reserved_by {
+            if holder != expected_job_id {
+                return Err(HiveError::InvalidTransition(format!(
+                    "migration job '{expected_job_id}' cannot claim destination engram ID '{}' reserved by active job '{holder}'",
+                    actor.id
+                )));
+            }
+        }
+
+        let json = serde_json::to_string(actor)?;
+        let rowid: i64 = tx
+            .query_row(
+                "INSERT INTO engrams (
+                     id, payload_json, tier, is_active, updated_at,
+                     kind, privacy_tier, quarantined, pinned, deleted_at,
+                     revoked, superseded_by, source_id, source_type, author_agent, confidence, created_at,
+                     owner_migration_job_id
+                 )
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+                 RETURNING rowid",
+                params![
+                    actor.id,
+                    json,
+                    actor.tier.as_str(),
+                    if actor.is_active { 1 } else { 0 },
+                    actor.last_activated_at,
+                    actor.kind.as_str(),
+                    actor.privacy_tier.as_str(),
+                    if actor.quarantined { 1 } else { 0 },
+                    if actor.tier_locked { 1 } else { 0 },
+                    actor.deleted_at,
+                    if actor.provenance.revoked { 1 } else { 0 },
+                    actor.superseded_by,
+                    actor.provenance.source_id,
+                    actor.provenance.source_type.as_str(),
+                    actor.provenance.author_agent,
+                    actor.q_value as f64,
+                    actor.created_at,
+                    actor.owner_migration_job_id
+                ],
+                |r| r.get(0),
+            )
+            .map_err(|e| {
+                HiveError::InvalidTransition(format!(
+                    "insert-only migration persistence failed for '{}': {e}",
+                    actor.id
+                ))
+            })?;
         if actor.deleted_at.is_none() && !actor.provenance.revoked {
             tx.execute(
                 "INSERT INTO engrams_fts (rowid, engram_id, content, tags, source_id)
@@ -1967,13 +2193,16 @@ impl HiveStore {
         Ok(())
     }
 
-    /// Atomically persists a migration batch (engrams + FTS5 + contradictions + job progress)
-    /// in one SQLite transaction (B09/B10 closure).
+    /// Atomically persists a migration batch (durable destination-ID reservations + insert-only
+    /// owned engrams + FTS5 + contradictions + job progress + reservation release on completion)
+    /// in a single SQLite transaction (B09/B10 closure).
     pub fn persist_migration_batch_atomic(
         &self,
         actors: &[&EngramActor],
         contradictions: &[&ContradictionResolution],
         job: &MigrationJobRecord,
+        reserve_ids: &[String],
+        release_reservations_on_complete: bool,
     ) -> HiveResult<()> {
         let mut conn = self
             .conn
@@ -1982,19 +2211,78 @@ impl HiveStore {
         let tx = conn
             .transaction()
             .map_err(|e| HiveError::Storage(e.to_string()))?;
+        for rid in reserve_ids {
+            let existing_owner: Option<Option<String>> = tx
+                .query_row(
+                    "SELECT owner_migration_job_id FROM engrams WHERE id = ?1",
+                    params![rid],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .optional()
+                .map_err(|e| HiveError::Storage(e.to_string()))?;
+            if let Some(owner) = existing_owner {
+                if owner.as_deref() != Some(job.job_id.as_str()) {
+                    return Err(HiveError::InvalidTransition(format!(
+                        "migration job '{}' cannot reserve already-occupied engram ID '{}' (owner: '{}')",
+                        job.job_id,
+                        rid,
+                        owner.as_deref().unwrap_or("non_migration")
+                    )));
+                }
+            }
+            let existing_holder: Option<String> = tx
+                .query_row(
+                    "SELECT job_id FROM migration_id_reservations WHERE engram_id = ?1",
+                    params![rid],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(|e| HiveError::Storage(e.to_string()))?;
+            match existing_holder {
+                Some(holder) if holder != job.job_id => {
+                    return Err(HiveError::InvalidTransition(format!(
+                        "migration job '{}' cannot reserve engram ID '{}' already reserved by active job '{holder}'",
+                        job.job_id, rid
+                    )));
+                }
+                Some(_) => {}
+                None => {
+                    tx.execute(
+                        "INSERT INTO migration_id_reservations (engram_id, job_id, created_at)
+                         VALUES (?1, ?2, ?3)",
+                        params![rid, job.job_id, job.created_at],
+                    )
+                    .map_err(|e| {
+                        HiveError::InvalidTransition(format!(
+                            "failed reserving destination engram ID '{}' for job '{}': {e}",
+                            rid, job.job_id
+                        ))
+                    })?;
+                }
+            }
+        }
         for actor in actors {
-            Self::upsert_engram_in_tx(&tx, actor)?;
+            Self::insert_new_migration_engram_in_tx(&tx, actor, &job.job_id)?;
         }
         for c in contradictions {
             Self::upsert_contradiction_in_tx(&tx, c)?;
         }
         Self::upsert_migration_job_in_tx(&tx, job)?;
+        if release_reservations_on_complete {
+            tx.execute(
+                "DELETE FROM migration_id_reservations WHERE job_id = ?1",
+                params![job.job_id],
+            )
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        }
         tx.commit().map_err(|e| HiveError::Storage(e.to_string()))?;
         Ok(())
     }
 
-    /// Atomically rolls back an entire migration job across SQLite, FTS5, surviving graph references,
-    /// imported contradictions, job status, and audit trail in a single transaction (B09 closure).
+    /// Atomically rolls back a migration job across SQLite, FTS5, surviving graph references,
+    /// imported contradictions, destination-ID reservations, job status, and audit trail in one
+    /// transaction after verifying exclusive `owner_migration_job_id == job.job_id` ownership
+    /// on every existing target engram (B09/B10 closure).
     pub fn rollback_migration_atomic(
         &self,
         delete_engram_ids: &[String],
@@ -2010,6 +2298,28 @@ impl HiveStore {
         let tx = conn
             .transaction()
             .map_err(|e| HiveError::Storage(e.to_string()))?;
+        // Verify exclusive ownership in SQLite BEFORE modifying or deleting any row!
+        for eid in delete_engram_ids {
+            let owner_opt: Option<Option<String>> = tx
+                .query_row(
+                    "SELECT owner_migration_job_id FROM engrams WHERE id = ?1",
+                    params![eid],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .optional()
+                .map_err(|e| HiveError::Storage(e.to_string()))?;
+            if let Some(owner) = owner_opt {
+                if owner.as_deref() != Some(job.job_id.as_str()) {
+                    return Err(HiveError::Security(format!(
+                        "refused migration rollback for job '{}': engram '{}' is owned by '{}' rather than '{}'",
+                        job.job_id,
+                        eid,
+                        owner.as_deref().unwrap_or("non_migration"),
+                        job.job_id
+                    )));
+                }
+            }
+        }
         for survivor in updated_survivors {
             Self::upsert_engram_in_tx(&tx, survivor)?;
         }
@@ -2023,6 +2333,11 @@ impl HiveStore {
             )
             .map_err(|e| HiveError::Storage(e.to_string()))?;
         }
+        tx.execute(
+            "DELETE FROM migration_id_reservations WHERE job_id = ?1",
+            params![job.job_id],
+        )
+        .map_err(|e| HiveError::Storage(e.to_string()))?;
         Self::upsert_migration_job_in_tx(&tx, job)?;
         Self::append_mutation_audit_in_tx(&tx, audit)?;
         tx.commit().map_err(|e| HiveError::Storage(e.to_string()))?;

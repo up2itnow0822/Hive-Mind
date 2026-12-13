@@ -148,9 +148,22 @@ def make_valid_fixture(manifest: dict, corpus_specs: dict, ver: str = "1.1.5") -
     include_commercial = ver_parts >= (1, 2, 0)
     strict_v121 = ver_parts >= (1, 2, 1)
     strict_v122 = ver_parts >= (1, 2, 2)
+    strict_v123 = ver_parts >= (1, 2, 3)
 
     if include_commercial:
-        if strict_v122:
+        if strict_v123:
+            thresholds.extend([
+                {"name": "p1_1_inspection_100k_p95_under_500ms", "passed": True, "observed": "N=100000, q=120, pages=120/120, p95=18.50ms", "threshold": "N >= 100000 & q >= 100 & pages=100% & p95 < 500.0ms"},
+                {"name": "p1_1_inspection_zero_secondary_index_leaks", "passed": True, "observed": "leaks=0, restore=true, lifecycle=true, restart=true, terms=12", "threshold": "leaks=0, restore=true, lifecycle=true, restart=true, terms=12"},
+                {"name": "p1_2_contradiction_precision_ge_90pct", "passed": True, "observed": "100.0% (manifest=true, N=100)", "threshold": ">= 90.0% & manifest=true & N>=100"},
+                {"name": "p1_2_contradiction_recall_ge_85pct", "passed": True, "observed": "recall=92.7%, temporal=100.0%", "threshold": "recall >= 85.0% & temporal >= 85.0%"},
+                {"name": "p1_2_contradiction_persistence_and_evidence", "passed": True, "observed": "preserved=true, full_eq=true, 5act=true, overlap=true, cold=true, bk=true", "threshold": "all true"},
+                {"name": "p1_3_citation_support_ge_95pct", "passed": True, "observed": "100.0% (disclaimer=true, canonical_import=true)", "threshold": ">= 95.0% & truth_disclaimer=true & canonical_import=true"},
+                {"name": "p1_3_zero_unauthorized_source_and_revocation_leaks", "passed": True, "observed": "ext=0, rev_p=0, rev_d=0, insp=0, exp=0, reingest=true, imp_blk=true, peer_blk=true, cold=true, bk=true", "threshold": "0/0/0/0/0 & reingest/imp_blk/peer_blk/cold/bk=true"},
+                {"name": "p1_4_roi_net_cost_reduction_ge_20pct", "passed": True, "observed": "wfs=3, tasks=30, recs=90, net_red=75.0%, qual_delta=+10.0pp, op=$0.0150", "threshold": "wfs>=3, tasks>=30, recs>=90, net_red>=20.0%, qual_delta>=-2.0pp, op>0"},
+                {"name": "p1_5_migration_10k_roundtrip_parity_and_safety", "passed": True, "observed": "N=10002, edges=143 (7v=true, bit=true, 1ulp=true), parity=100.00%, sec_blk=6, wid=0, creds=0, dups=0, eco=3, inter=true/true/true, rb10k=true (exh=10002, refs=true/true), cold=true", "threshold": "N>=10000, edges>=140 (7v/bit/1ulp=true), parity=100%, sec_blk>=6, 0 wid/creds/dups, eco>=3, inter=true/true/true, exh_rb10k/refs/cold=true"},
+            ])
+        elif strict_v122:
             thresholds.extend([
                 {"name": "p1_1_inspection_100k_p95_under_500ms", "passed": True, "observed": "N=100000, q=120, pages=120/120, p95=18.50ms", "threshold": "N >= 100000 & q >= 100 & pages=100% & p95 < 500.0ms"},
                 {"name": "p1_1_inspection_zero_secondary_index_leaks", "passed": True, "observed": "leaks=0, restore=true, lifecycle=true, restart=true, terms=12", "threshold": "leaks=0, restore=true, lifecycle=true, restart=true, terms=12"},
@@ -413,6 +426,9 @@ def make_valid_fixture(manifest: dict, corpus_specs: dict, ver: str = "1.1.5") -
             "legacy_unbound_resume_rejected": True,
             "fresh_nonzero_offset_rejected": True,
             "cross_restart_resumed_remap_verified": True,
+            "interleaved_cross_job_isolated": True,
+            "interleaved_reverse_rollback_verified": True,
+            "out_of_band_conflict_rejected": True,
             "privacy_widenings": 0,
             "all_privacy_ceilings_verified": True,
             "silent_losses": 0,
@@ -695,6 +711,34 @@ def run_all_adversarial_mutations(valid_data: dict, ver: str, manifest: dict, co
             add("v1.2.2 P1.5: surviving_superseded_by_cleaned = False", lambda d: d["migration_audit"].__setitem__("surviving_superseded_by_cleaned", False))
             add("v1.2.2 P1.5: canary_records_planted = 0", lambda d: d["migration_audit"].__setitem__("canary_records_planted", 0))
 
+            # --- ALL 9 Checkpoint #3B Independent Adversarial Mutations (N01-N09, Permanently Locked In!) ---
+            add("CP3B N01: P1.1 fts_hits_before_delete = 2 (fixture expects unique canary == 1)", lambda d: d["inspection_100k"].__setitem__("fts_hits_before_delete", 2))
+            add("CP3B N02: P1.2 precision = 1.0000000005 (> 1.0 domain violation)", lambda d: d["contradiction_audit"].__setitem__("precision", 1.0000000005))
+            add("CP3B N03: P1.2 temporal_distinction_accuracy = 1.0000000005 (> 1.0 domain violation)", lambda d: d["contradiction_audit"].__setitem__("temporal_distinction_accuracy", 1.0000000005))
+            add("CP3B N04: P1.2 no_conflict_specificity = 1.0000000005 (> 1.0 domain violation)", lambda d: d["contradiction_audit"].__setitem__("no_conflict_specificity", 1.0000000005))
+            add("CP3B N05: P1.3 citation_support_accuracy = 1.0000000005 (> 1.0 domain violation)", lambda d: d["provenance_audit"].__setitem__("citation_support_accuracy", 1.0000000005))
+            add("CP3B N06: P1.3 external_recalls_checked = 33 (> cited_memories_tested)", lambda d: d["provenance_audit"].__setitem__("external_recalls_checked", 33))
+            add("CP3B N07: P1.4 pricing.effective_date = 2026-02-31 (impossible calendar date)", lambda d: d["roi_benchmark"]["summary"]["pricing"].__setitem__("effective_date", "2026-02-31"))
+            add("CP3B N08: P1.5 edge_types_verified duplicate Refines (8 elements)", lambda d: d["migration_audit"]["edge_types_verified"].append("Refines"))
+            add("CP3B N09: P1.5 edge_types_verified 7 JSON dict objects (must reject without TypeError)", lambda d: d["migration_audit"].__setitem__("edge_types_verified", [{} for _ in range(7)]))
+            add("v1.2.3 P1.2: precision = 0.999999999 (1e-9 drift from exact 1.0)", lambda d: d["contradiction_audit"].__setitem__("precision", 0.999999999))
+            add("v1.2.3 P1.4: pricing.effective_date = 2026-02-29 (non-leap year)", lambda d: d["roi_benchmark"]["summary"]["pricing"].__setitem__("effective_date", "2026-02-29"))
+            add("v1.2.3 P1.4: pricing.cached_input > input_usd_per_1m_tokens", lambda d: d["roi_benchmark"]["summary"]["pricing"].__setitem__("cached_input_usd_per_1m_tokens", 9.0))
+            add("v1.2.3 P1.4: overall_hive_mind.mean_latency_ms drift by 0.01ms", lambda d: d["roi_benchmark"]["summary"]["overall_hive_mind"].__setitem__("mean_latency_ms", d["roi_benchmark"]["summary"]["overall_hive_mind"]["mean_latency_ms"] + 0.01))
+            add("v1.2.3 P1.5: contradictions_compared = 100001 (> round_trip_records)", lambda d: d["migration_audit"].__setitem__("contradictions_compared", 100_001))
+            add("v1.2.3 P1.5: required_field_parity = 1.0000000005 (> 1.0)", lambda d: d["migration_audit"].__setitem__("required_field_parity", 1.0000000005))
+            add("v1.2.3 core malformed member type: holdout.text_only_mrr_lift = 'bad'", lambda d: d["holdout"].__setitem__("text_only_mrr_lift", "bad"))
+            add("v1.2.3 core malformed member type: holdout.categories[0].hive_structured = [1]", lambda d: d["holdout"]["categories"][0].__setitem__("hive_structured", [1]))
+
+        if ver_parts >= (1, 2, 3):
+            add("v1.2.3 P1.3: external_recalls_checked = 17 (fixture expects exact 16)", lambda d: d["provenance_audit"].__setitem__("external_recalls_checked", 17))
+            add("v1.2.3 P1.3: manual_unknown_labeled = 9 (fixture expects exact 8)", lambda d: d["provenance_audit"].__setitem__("manual_unknown_labeled", 9))
+            add("v1.2.3 P1.3: revoked_primary_count = 4 (!= revoked_sources_count)", lambda d: d["provenance_audit"].__setitem__("revoked_primary_count", 4))
+            add("v1.2.3 P1.3: revoked_derived_count = 10 (!= rsc*multigen_depth)", lambda d: d["provenance_audit"].__setitem__("revoked_derived_count", 10))
+            add("v1.2.3 P1.5: interleaved_cross_job_isolated = False", lambda d: d["migration_audit"].__setitem__("interleaved_cross_job_isolated", False))
+            add("v1.2.3 P1.5: interleaved_reverse_rollback_verified = False", lambda d: d["migration_audit"].__setitem__("interleaved_reverse_rollback_verified", False))
+            add("v1.2.3 P1.5: out_of_band_conflict_rejected = False", lambda d: d["migration_audit"].__setitem__("out_of_band_conflict_rejected", False))
+
     results = []
     for name, mutated in cases:
         errs = mod.validate_evidence(mutated, ver, manifest, 100_000, corpus_specs=corpus_specs)
@@ -805,23 +849,51 @@ def run_invariant_property_tests(valid_data: dict, ver: str, manifest: dict, cor
         e = mod.validate_evidence(cand, ver, manifest, 100_000, corpus_specs=corpus_specs)
         assert len(e) > 0, f"Infeasible generated timing trial #{trial} (mode={mode}) was NOT rejected!"
 
-    return 56  # 6 boundary/isolated checks + 25 valid random + 25 invalid random
+    # 4. Malformed JSON member-type robustness checks (MUST return structured errors, NEVER raise!)
+    malformed_type_samples = [None, True, False, 0, -1, 1.5, "", "bad", [], {}, [{}]]
+    type_targets = [
+        ("inspection_100k", "fts_hits_before_delete"),
+        ("contradiction_audit", "four_class_confusion_matrix"),
+        ("provenance_audit", "external_recalls_checked"),
+        ("roi_benchmark", "summary"),
+        ("migration_audit", "edge_types_verified"),
+        ("migration_audit", "external_ecosystems"),
+    ]
+    type_checks = 0
+    for sec, key in type_targets:
+        if sec not in valid_data:
+            continue
+        for bad_val in malformed_type_samples:
+            cand = copy.deepcopy(valid_data)
+            cand[sec][key] = copy.deepcopy(bad_val)
+            e = mod.validate_evidence(cand, ver, manifest, 100_000, corpus_specs=corpus_specs)
+            assert isinstance(e, list) and len(e) > 0, (
+                f"Malformed member type {sec}.{key}={bad_val!r} was not rejected cleanly!"
+            )
+            type_checks += 1
+    # Top-level non-dict JSON roots must also fail cleanly without raising
+    for top_bad in ([], "str", 123, None, True):
+        e = mod.validate_evidence(top_bad, ver, manifest, 100_000, corpus_specs=corpus_specs)
+        assert isinstance(e, list) and len(e) > 0, f"Malformed top-level {top_bad!r} not rejected!"
+        type_checks += 1
+
+    return 56 + type_checks  # 6 boundary/isolated + 25 valid + 25 invalid + malformed-type checks
 
 
 def main():
     benchmarks_dir = os.path.join(REPO_ROOT, "benchmarks")
     manifest = mod.load_manifest(os.path.join(benchmarks_dir, "MANIFEST.sha256"))
     corpus_specs = mod.load_corpus_specs(benchmarks_dir, manifest)
-    base = make_valid_fixture(manifest, corpus_specs, "1.2.2")
+    base = make_valid_fixture(manifest, corpus_specs, "1.2.3")
 
-    results = run_all_adversarial_mutations(base, "1.2.2", manifest, corpus_specs)
+    results = run_all_adversarial_mutations(base, "1.2.3", manifest, corpus_specs)
     total_checks = 1 + len(results)
-    errs = mod.validate_evidence(base, "1.2.2", manifest, 100_000, corpus_specs=corpus_specs, expected_queries=200)
-    assert errs == [], f"Valid v1.2.2 fixture failed: {errs}"
-    print(f"[1/{total_checks} PASS] Valid complete consistent v1.2.2 fixture accepted (31 canonical gates)")
+    errs = mod.validate_evidence(base, "1.2.3", manifest, 100_000, corpus_specs=corpus_specs, expected_queries=200)
+    assert errs == [], f"Valid v1.2.3 fixture failed: {errs}"
+    print(f"[1/{total_checks} PASS] Valid complete consistent v1.2.3 fixture accepted (31 canonical gates)")
 
-    # Confirm backward-compatibility with historical v1.1.8 (22 gates), v1.2.0 & v1.2.1 (31 gates) formats
-    for hist_ver in ("1.1.8", "1.2.0", "1.2.1"):
+    # Confirm backward-compatibility with historical v1.1.8 (22 gates), v1.2.0, v1.2.1 & v1.2.2 (31 gates) formats
+    for hist_ver in ("1.1.8", "1.2.0", "1.2.1", "1.2.2"):
         hist_base = make_valid_fixture(manifest, corpus_specs, hist_ver)
         hist_errs = mod.validate_evidence(hist_base, hist_ver, manifest, 100_000, corpus_specs=corpus_specs, expected_queries=200)
         assert hist_errs == [], f"Backward-compatible v{hist_ver} fixture failed: {hist_errs}"
@@ -830,10 +902,10 @@ def main():
         assert len(mut_errs) > 0, f"Malformed fixture #{idx-1} ('{name}') WAS INCORRECTLY ACCEPTED!"
         print(f"[{idx}/{total_checks} PASS] Malformed #{idx-1}: {name} rejected ({len(mut_errs)} err)")
 
-    prop_count = run_invariant_property_tests(base, "1.2.2", manifest, corpus_specs)
+    prop_count = run_invariant_property_tests(base, "1.2.3", manifest, corpus_specs)
     print(
-        f"ALL {total_checks} FIXTURE CHECKS (1 valid v1.2.2 + v1.1.8/v1.2.0/v1.2.1 compat + {len(results)} malformed) + "
-        f"{prop_count} INVARIANT/BOUNDARY PROPERTY CHECKS PASSED!"
+        f"ALL {total_checks} FIXTURE CHECKS (1 valid v1.2.3 + v1.1.8/v1.2.0/v1.2.1/v1.2.2 compat + {len(results)} malformed) + "
+        f"{prop_count} INVARIANT/BOUNDARY/TYPE-SAFETY PROPERTY CHECKS PASSED!"
     )
 
 

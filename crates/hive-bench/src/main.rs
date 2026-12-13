@@ -1200,6 +1200,9 @@ fn evaluate_thresholds(
                     && ma.legacy_unbound_resume_rejected
                     && ma.fresh_nonzero_offset_rejected
                     && ma.cross_restart_resumed_remap_verified
+                    && ma.interleaved_cross_job_isolated
+                    && ma.interleaved_reverse_rollback_verified
+                    && ma.out_of_band_conflict_rejected
                     && ma.privacy_widenings == 0
                     && ma.all_privacy_ceilings_verified
                     && ma.silent_losses == 0
@@ -1220,7 +1223,7 @@ fn evaluate_thresholds(
                     && ma.elapsed_ms.is_finite()
                     && ma.elapsed_ms > 0.0,
                 observed: format!(
-                    "N={}, edges={} (7v={}, bit={}, 1ulp={}), parity={:.2}%, sec_blk={}, wid={}, creds={}, dups={}, eco={}, rb10k={} (exh={}, refs={}/{}), cold={}",
+                    "N={}, edges={} (7v={}, bit={}, 1ulp={}), parity={:.2}%, sec_blk={}, wid={}, creds={}, dups={}, eco={}, inter={}/{}/{}, rb10k={} (exh={}, refs={}/{}), cold={}",
                     ma.round_trip_records,
                     ma.edges_compared,
                     ma.all_seven_edge_types_verified,
@@ -1232,13 +1235,16 @@ fn evaluate_thresholds(
                     ma.canary_serialized_scan_leaks,
                     ma.idempotent_reimport_duplicates,
                     ma.external_ecosystems_verified,
+                    ma.interleaved_cross_job_isolated,
+                    ma.interleaved_reverse_rollback_verified,
+                    ma.out_of_band_conflict_rejected,
                     ma.full_scale_10k_rollback_verified,
                     ma.exhaustive_rollback_ids_checked,
                     ma.surviving_inbound_edges_cleaned,
                     ma.surviving_superseded_by_cleaned,
                     ma.post_rollback_cold_restart_clean
                 ),
-                threshold: "N>=10000, edges>=140 (7v/bit/1ulp=true), parity=100%, sec_blk>=6, 0 wid/creds/dups, eco>=3, exh_rb10k/refs/cold=true".into(),
+                threshold: "N>=10000, edges>=140 (7v/bit/1ulp=true), parity=100%, sec_blk>=6, 0 wid/creds/dups, eco>=3, inter=true/true/true, exh_rb10k/refs/cold=true".into(),
             });
         }
     }

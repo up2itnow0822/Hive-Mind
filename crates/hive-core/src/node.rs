@@ -229,6 +229,8 @@ pub struct HiveNode {
     pub revoked_sources: HashMap<String, SourceRevocationRecord>,
     pub usage_telemetry: Vec<UsageTelemetryRecord>,
     pub migration_jobs: HashMap<String, MigrationJobRecord>,
+    /// Durable destination-ID reservations held by active `in_progress` migration jobs (`engram_id -> job_id`).
+    pub migration_reservations: HashMap<String, String>,
     pub mutation_audit: Vec<MemoryMutationAudit>,
     pub events: Vec<HiveEvent>,
     pub(crate) mutation_epoch: u64,
@@ -295,6 +297,7 @@ impl HiveNode {
             revoked_sources: HashMap::new(),
             usage_telemetry: Vec::new(),
             migration_jobs: HashMap::new(),
+            migration_reservations: HashMap::new(),
             mutation_audit: Vec::new(),
             events: Vec::new(),
             mutation_epoch: 0,
@@ -605,6 +608,7 @@ impl HiveNode {
         for j in store.load_all_migration_jobs()? {
             node.migration_jobs.insert(j.job_id.clone(), j);
         }
+        node.migration_reservations = store.load_migration_reservations()?;
         node.mutation_audit = store.load_mutation_audit(None, MAX_INMEM_MUTATION_AUDIT)?;
         node.store = Some(store);
         // Crash-recovery convergence: ensure any previously recorded revoked source has its
@@ -818,7 +822,12 @@ impl HiveNode {
             req.source_peer.as_deref(),
             req.provenance,
         )?;
-        let id = uuid::Uuid::new_v4().to_string();
+        let id = loop {
+            let cand = uuid::Uuid::new_v4().to_string();
+            if !self.engrams.contains_key(&cand) && !self.migration_reservations.contains_key(&cand) {
+                break cand;
+            }
+        };
         let vec = self.embedder.embed(&req.content);
         let abstract_form = match req.abstract_form {
             Some(a) => {
@@ -956,7 +965,12 @@ impl HiveNode {
             req.source_peer.as_deref(),
             req.provenance,
         )?;
-        let id = uuid::Uuid::new_v4().to_string();
+        let id = loop {
+            let cand = uuid::Uuid::new_v4().to_string();
+            if !self.engrams.contains_key(&cand) && !self.migration_reservations.contains_key(&cand) {
+                break cand;
+            }
+        };
         let vec = self.embedder.embed(&req.content);
         let abstract_form = if req.privacy_tier != PrivacyTier::LocalOnly {
             Some(self.sentry.scrub(&req.content).0)
