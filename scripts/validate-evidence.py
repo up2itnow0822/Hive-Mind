@@ -7,9 +7,10 @@ Enforces the defined benchmark evidence verification contract:
    accepted as integers).
 2. Prescribed scale ladder ([1000, 10000, 50000, 100000] minimum, strictly increasing),
    non-decreasing cumulative reconfigs, ordered latencies (0 < p50 <= p95 <= p99 <= max),
-   serial order-statistic elapsed-time polytope feasibility (max_ms <= T_total + eps,
-   S_min <= T_total + eps, T_total <= S_max * 1.25 + 0.5 * N), exact measured_queries & probe
-   counts, and discrete binary probe quantization (recall * probes must be an exact integer).
+   producer QPS cap (<= 1e6 * N), finite intermediate arithmetic (no overflow bypasses), and
+   relative-tolerance serial order-statistic elapsed-time polytope feasibility
+   (max_ms <= T_total * 1.001, S_min <= T_total * 1.001, T_total <= S_max * 1.25),
+   exact measured_queries & probe counts, and discrete binary probe quantization.
 3. E2E HTTP checks (exact hived_version, persisted_engrams >= min_e2e_n matching environment.e2e_n,
    ordered latencies, serial elapsed-time polytope feasibility for both outer HTTP and server-internal
    quantiles, discrete binary probe quantization, exact local_only_egress_bytes == 0).
@@ -240,19 +241,23 @@ def rust_percentile_index(n_samples: int, p: float) -> int:
 def validate_latency_and_qps(
     n_queries, p50, p95, p99, max_ms, qps, label: str, errors: list
 ):
-    """Enforce ordering and exact serial order-statistic elapsed-time polytope feasibility.
+    """Enforce ordering, producer QPS cap, overflow-free arithmetic, and serial order-statistic timing feasibility.
 
-    For `N = n_queries` serially measured non-negative latencies sorted as x_0 <= ... <= x_{N-1},
-    with T_total_ms = 1000 * N / qps:
+    For `N = n_queries` serially measured non-negative latencies sorted as x_0 <= ... <= x_{N-1}:
+      - Producer elapsed-seconds clamp `.max(1e-6)` (`crates/hive-bench/src/main.rs:950, 1185`)
+        caps representable QPS at `N / 1e-6 = 1_000_000 * N` (so `T_total_ms >= 0.001 ms`).
+      - Derived duration `T_total_ms = 1000 * N / qps` and ALL intermediate sums/bounds MUST remain
+        strictly finite IEEE-754 floats before any comparison (rejecting finite-input overflow pairs
+        such as `qps = 5e-324` paired with `max_ms = 1.7e308`).
+      - Purely relative lower tolerance `eps_low = 1e-3 * T_total_ms` (ZERO macroscopic absolute floor)
+        accounts solely for QPS/float rounding without admitting impossible short-duration timings.
       - Sharp lower bound on total query time:
           S_min = (i95 - i50)*p50 + (i99 - i95)*p95 + ((N - 1) - i99)*p99 + max_ms
-        Every serial run MUST satisfy max_ms <= T_total_ms + eps_low AND S_min <= T_total_ms + eps_low,
-        where eps_low = max(1e-3 * T_total_ms, 0.05) accounts strictly for IEEE-754 QPS rounding and
-        sub-millisecond monotonic clock discretization.
+        Every serial run MUST satisfy `max_ms <= T_total_ms + eps_low` AND `S_min <= T_total_ms + eps_low`.
       - Sharp upper bound on total query time:
           S_max = (i50 + 1)*p50 + (i95 - i50)*p95 + (i99 - i95)*p99 + ((N - 1) - i99)*max_ms
-        Every serial run MUST satisfy T_total_ms <= S_max * 1.25 + 0.5 * N (allowing bounded harness
-        loop/serialization overhead without permitting artificially tiny QPS).
+        Every serial run MUST satisfy `T_total_ms <= S_max * 1.25` (purely proportional
+        25% loop/serialization overhead margin with zero macroscopic additive slack).
     """
     for k, v in (("p50_ms", p50), ("p95_ms", p95), ("p99_ms", p99), ("max_ms", max_ms), ("qps", qps)):
         if not is_finite_number(v) or v <= 0.0:
@@ -261,48 +266,73 @@ def validate_latency_and_qps(
         return
     if not all(is_finite_number(v) and v > 0.0 for v in (p50, p95, p99, max_ms, qps)):
         return
-    if p50 > p95 + 1e-9 or p95 > p99 + 1e-9 or p99 > max_ms + 1e-9:
+    if float(p50) > float(p95) or float(p95) > float(p99) or float(p99) > float(max_ms):
         errors.append(
             f"{label} latency percentiles out of order: p50={p50} p95={p95} p99={p99} max={max_ms}"
         )
         return
 
-    t_total_ms = 1000.0 * float(n_queries) / float(qps)
-    # Justified tolerance: 0.1% relative float/QPS rounding + 0.05ms (50 us) clock discretization floor
-    eps_low = max(1e-3 * t_total_ms, 0.05)
+    max_producer_qps = 1_000_000.0 * float(n_queries)
+    if float(qps) > max_producer_qps:
+        errors.append(
+            f"{label}.qps ({qps:.6g}) exceeds benchmark producer cap {max_producer_qps:.6g} "
+            f"(N={n_queries}, minimum clamped duration 1e-6 s)"
+        )
+        return
 
     i50 = rust_percentile_index(n_queries, 0.50)
     i95 = rust_percentile_index(n_queries, 0.95)
     i99 = rust_percentile_index(n_queries, 0.99)
-    s_min = (
-        (i95 - i50) * p50
-        + (i99 - i95) * p95
-        + ((n_queries - 1) - i99) * p99
-        + max_ms
-    )
-    s_max = (
-        (i50 + 1) * p50
-        + (i95 - i50) * p95
-        + (i99 - i95) * p99
-        + ((n_queries - 1) - i99) * max_ms
-    )
-
-    if max_ms > t_total_ms + eps_low:
-        errors.append(
-            f"{label}.max_ms ({max_ms:.4f}ms) exceeds total serial measured duration "
-            f"T_total={t_total_ms:.4f}ms (N={n_queries}, qps={qps:.4f})"
+    try:
+        t_total_ms = 1000.0 * float(n_queries) / float(qps)
+        eps_low = 1e-3 * t_total_ms
+        t_total_upper = t_total_ms + eps_low
+        s_min = (
+            (i95 - i50) * float(p50)
+            + (i99 - i95) * float(p95)
+            + ((n_queries - 1) - i99) * float(p99)
+            + float(max_ms)
         )
-    if s_min > t_total_ms + eps_low:
+        s_max = (
+            (i50 + 1) * float(p50)
+            + (i95 - i50) * float(p95)
+            + (i99 - i95) * float(p99)
+            + ((n_queries - 1) - i99) * float(max_ms)
+        )
+        max_allowed_total = s_max * 1.25
+    except OverflowError as exc:
+        errors.append(f"{label} derived serial-timing arithmetic overflowed: {exc}")
+        return
+
+    for calc_name, calc_val in (
+        ("T_total", t_total_ms),
+        ("eps_low", eps_low),
+        ("T_total+eps_low", t_total_upper),
+        ("S_min", s_min),
+        ("S_max", s_max),
+        ("max_allowed_total", max_allowed_total),
+    ):
+        if not math.isfinite(calc_val) or calc_val <= 0.0:
+            errors.append(
+                f"{label} derived serial-timing intermediate {calc_name}={calc_val!r} is non-finite or non-positive"
+            )
+            return
+
+    if float(max_ms) > t_total_upper:
         errors.append(
-            f"{label} order-statistic minimum query sum S_min={s_min:.4f}ms exceeds total serial "
-            f"measured duration T_total={t_total_ms:.4f}ms (N={n_queries}, qps={qps:.4f}, "
+            f"{label}.max_ms ({max_ms:.6g}ms) exceeds total serial measured duration "
+            f"T_total={t_total_ms:.6g}ms (N={n_queries}, qps={qps:.6g})"
+        )
+    if s_min > t_total_upper:
+        errors.append(
+            f"{label} order-statistic minimum query sum S_min={s_min:.6g}ms exceeds total serial "
+            f"measured duration T_total={t_total_ms:.6g}ms (N={n_queries}, qps={qps:.6g}, "
             f"p50={p50}, p95={p95}, p99={p99}, max={max_ms})"
         )
-    max_allowed_total = s_max * 1.25 + 0.5 * float(n_queries)
     if t_total_ms > max_allowed_total:
         errors.append(
-            f"{label} implied total duration T_total={t_total_ms:.4f}ms exceeds serial upper bound "
-            f"{max_allowed_total:.4f}ms derived from S_max={s_max:.4f}ms (qps={qps:.4f} too low)"
+            f"{label} implied total duration T_total={t_total_ms:.6g}ms exceeds serial upper bound "
+            f"{max_allowed_total:.6g}ms derived from S_max={s_max:.6g}ms (qps={qps:.6g} too low)"
         )
 
 
@@ -729,27 +759,47 @@ def validate_evidence(
         sip95 = e2e.get("server_internal_p95_ms")
         if not is_finite_number(sip50) or sip50 <= 0.0 or not is_finite_number(sip95) or sip95 <= 0.0:
             errors.append("e2e_http.server_internal_p50_ms and server_internal_p95_ms must be finite > 0")
-        elif sip50 > sip95 + 1e-9:
+        elif float(sip50) > float(sip95):
             errors.append(f"e2e_http.server_internal_p50_ms ({sip50}) > server_internal_p95_ms ({sip95})")
         else:
-            if is_finite_number(e2e.get("e2e_http_p50_ms")) and sip50 > e2e["e2e_http_p50_ms"] + 0.25:
-                errors.append(
-                    f"e2e_http.server_internal_p50_ms ({sip50}) exceeds outer client e2e_http_p50_ms ({e2e['e2e_http_p50_ms']})"
-                )
-            if is_finite_number(e2e.get("e2e_http_p95_ms")) and sip95 > e2e["e2e_http_p95_ms"] + 0.5:
-                errors.append(
-                    f"e2e_http.server_internal_p95_ms ({sip95}) exceeds outer client e2e_http_p95_ms ({e2e['e2e_http_p95_ms']})"
-                )
-            if is_exact_int(e2e_mq) and e2e_mq >= 2 and is_finite_number(e2e.get("e2e_http_qps")) and e2e["e2e_http_qps"] > 0.0:
-                t_tot = 1000.0 * float(e2e_mq) / float(e2e["e2e_http_qps"])
-                eps_low = max(1e-3 * t_tot, 0.05)
-                i50 = rust_percentile_index(e2e_mq, 0.50)
-                i95 = rust_percentile_index(e2e_mq, 0.95)
-                s_min_srv = (i95 - i50) * sip50 + (e2e_mq - i95) * sip95
-                if s_min_srv > t_tot + eps_low:
+            outer_p50 = e2e.get("e2e_http_p50_ms")
+            outer_p95 = e2e.get("e2e_http_p95_ms")
+            if is_finite_number(outer_p50) and outer_p50 > 0.0:
+                lim50 = float(outer_p50) * 1.001
+                if not math.isfinite(lim50) or lim50 <= 0.0:
+                    errors.append("e2e_http server_internal_p50_ms comparison bound overflowed")
+                elif float(sip50) > lim50:
                     errors.append(
-                        f"e2e_http server-internal quantile sum S_min_srv={s_min_srv:.4f}ms exceeds total measured duration {t_tot:.4f}ms"
+                        f"e2e_http.server_internal_p50_ms ({sip50}) exceeds outer client e2e_http_p50_ms ({outer_p50})"
                     )
+            if is_finite_number(outer_p95) and outer_p95 > 0.0:
+                lim95 = float(outer_p95) * 1.001
+                if not math.isfinite(lim95) or lim95 <= 0.0:
+                    errors.append("e2e_http server_internal_p95_ms comparison bound overflowed")
+                elif float(sip95) > lim95:
+                    errors.append(
+                        f"e2e_http.server_internal_p95_ms ({sip95}) exceeds outer client e2e_http_p95_ms ({outer_p95})"
+                    )
+            if is_exact_int(e2e_mq) and e2e_mq >= 2 and is_finite_number(e2e.get("e2e_http_qps")) and e2e["e2e_http_qps"] > 0.0:
+                try:
+                    t_tot = 1000.0 * float(e2e_mq) / float(e2e["e2e_http_qps"])
+                    eps_low = 1e-3 * t_tot
+                    t_tot_upper = t_tot + eps_low
+                    i50 = rust_percentile_index(e2e_mq, 0.50)
+                    i95 = rust_percentile_index(e2e_mq, 0.95)
+                    s_min_srv = (i95 - i50) * float(sip50) + (e2e_mq - i95) * float(sip95)
+                except OverflowError as exc:
+                    errors.append(f"e2e_http server-internal timing arithmetic overflowed: {exc}")
+                else:
+                    if not all(math.isfinite(v) and v > 0.0 for v in (t_tot, eps_low, t_tot_upper, s_min_srv)):
+                        errors.append(
+                            f"e2e_http server-internal derived timing intermediate overflowed "
+                            f"(T_total={t_tot!r}, S_min_srv={s_min_srv!r})"
+                        )
+                    elif s_min_srv > t_tot_upper:
+                        errors.append(
+                            f"e2e_http server-internal quantile sum S_min_srv={s_min_srv:.6g}ms exceeds total measured duration {t_tot:.6g}ms"
+                        )
 
         ep = e2e.get("exact_probe_count")
         sp = e2e.get("semantic_probe_count")

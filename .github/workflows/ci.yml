@@ -84,6 +84,9 @@ jobs:
           CRATE_VER=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
           ./target/release/hive-bench --scale-max 100000 --e2e-n 10000 --min-e2e-n 10000 --queries 200 --hived-bin ./target/release/hived --check-thresholds --release-gate --json > /tmp/ci-evidence.json
           python3 scripts/validate-evidence.py /tmp/ci-evidence.json "$CRATE_VER" --manifest benchmarks/MANIFEST.sha256 --min-e2e-n 10000
+          if [ -f "benchmarks/evidence-v${CRATE_VER}.json" ]; then
+            python3 scripts/verify-checkpoint.py "$CRATE_VER"
+          fi
 
       - name: Run 11-case fail-closed installer matrix & live CLI demo/tour assertions
         run: |

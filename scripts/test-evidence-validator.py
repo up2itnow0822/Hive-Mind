@@ -271,6 +271,88 @@ def run_all_adversarial_mutations(valid_data: dict, ver: str, manifest: dict, co
     add("Out-of-bounds FL cold_start_margin > 1.0", lambda d: d["byzantine_fl"].__setitem__("cold_start_margin_after", 2.5))
     add("Out-of-bounds DP centroid L2 distance > 2.0", lambda d: d["privacy"].__setitem__("mean_dp_perturbation_l2", 3.5))
 
+    # --- Checkpoint #2F paired extreme timing, producer QPS cap & intermediate overflow regressions (F1 + F2) ---
+    # F1: Below-cap QPS (2e7) with tiny quantiles (0.0005ms) -> T_total=0.010ms vs S_min=0.050ms (5x impossible!) across ALL 5 records
+    for idx in range(len(valid_data["scale"])):
+        add(
+            f"CP2F F1 scale[{idx}]: Below-cap QPS=2e7 with 0.0005ms quantiles (S_min=5x T_total)",
+            lambda d, i=idx: d["scale"][i].update(
+                {"qps": 2e7, "p50_ms": 0.0005, "p95_ms": 0.0005, "p99_ms": 0.0005, "max_ms": 0.0005}
+            ),
+        )
+    add(
+        "CP2F F1 e2e_http: Below-cap QPS=2e7 with 0.0005ms quantiles (S_min=5x T_total)",
+        lambda d: d["e2e_http"].update(
+            {
+                "e2e_http_qps": 2e7,
+                "e2e_http_p50_ms": 0.0005,
+                "e2e_http_p95_ms": 0.0005,
+                "e2e_http_p99_ms": 0.0005,
+                "e2e_http_max_ms": 0.0005,
+                "server_internal_p50_ms": 0.0001,
+                "server_internal_p95_ms": 0.0001,
+            }
+        ),
+    )
+    # F1b: Above-producer-cap QPS (1e12 > 1e6*N) with tiny quantiles across scale & E2E
+    add(
+        "CP2F F1b scale[0]: Above-producer-cap QPS=1e12 with tiny quantiles",
+        lambda d: d["scale"][0].update(
+            {"qps": 1e12, "p50_ms": 1e-7, "p95_ms": 1e-7, "p99_ms": 1e-7, "max_ms": 1e-7}
+        ),
+    )
+    add(
+        "CP2F F1b e2e_http: Above-producer-cap QPS=1e12 with tiny quantiles",
+        lambda d: d["e2e_http"].update(
+            {
+                "e2e_http_qps": 1e12,
+                "e2e_http_p50_ms": 1e-7,
+                "e2e_http_p95_ms": 1e-7,
+                "e2e_http_p99_ms": 1e-7,
+                "e2e_http_max_ms": 1e-7,
+                "server_internal_p50_ms": 1e-8,
+                "server_internal_p95_ms": 1e-8,
+            }
+        ),
+    )
+    # F2: Paired finite inputs overflowing intermediate arithmetic (qps=5e-324, max_ms=1.7e308) across ALL 5 timing records
+    for idx in range(len(valid_data["scale"])):
+        add(
+            f"CP2F F2 scale[{idx}]: Paired intermediate overflow (qps=5e-324, max_ms=1.7e308)",
+            lambda d, i=idx: d["scale"][i].update({"qps": 5e-324, "max_ms": 1.7e308}),
+        )
+    add(
+        "CP2F F2 e2e_http: Paired intermediate overflow (qps=5e-324, max_ms=1.7e308)",
+        lambda d: d["e2e_http"].update({"e2e_http_qps": 5e-324, "e2e_http_max_ms": 1.7e308}),
+    )
+    # Additional paired tiny-scale upper-bound & server-internal relative checks
+    add(
+        "CP2F F1c scale[0]: Paired tiny quantiles (0.0001ms) + artificially slow QPS=2000 (T_total=5000x S_max)",
+        lambda d: d["scale"][0].update(
+            {"qps": 2000.0, "p50_ms": 0.0001, "p95_ms": 0.0001, "p99_ms": 0.0001, "max_ms": 0.0001}
+        ),
+    )
+    add(
+        "CP2F F1d e2e_http: Server-internal p50 exceeding small outer client p50 (relative tolerance)",
+        lambda d: d["e2e_http"].update(
+            {
+                "e2e_http_qps": 2e5,
+                "e2e_http_p50_ms": 0.001,
+                "e2e_http_p95_ms": 0.001,
+                "e2e_http_p99_ms": 0.001,
+                "e2e_http_max_ms": 0.001,
+                "server_internal_p50_ms": 0.1,
+                "server_internal_p95_ms": 0.1,
+            }
+        ),
+    )
+    add(
+        "CP2F F1e scale[0]: Reversed sub-nanosecond latency quantiles (no +1e-9 order slack)",
+        lambda d: d["scale"][0].update(
+            {"qps": 2e8, "p50_ms": 1e-10, "p95_ms": 5e-11, "p99_ms": 2e-11, "max_ms": 1e-11}
+        ),
+    )
+
     results = []
     for name, mutated in cases:
         errs = mod.validate_evidence(mutated, ver, manifest, 100_000, corpus_specs=corpus_specs)
@@ -303,10 +385,14 @@ def run_invariant_property_tests(valid_data: dict, ver: str, manifest: dict, cor
     errs_bad = mod.validate_evidence(bad_bnd, ver, manifest, 100_000, corpus_specs=corpus_specs)
     assert any("S_min" in e for e in errs_bad), f"S_min > T_total + eps_low must fail, got: {errs_bad}"
 
-    # 2. 25 randomly generated genuine serial latency distributions MUST ALL PASS
+    # 2. 25 randomly generated genuine serial latency distributions MUST ALL PASS (across microsecond to millisecond scales)
     for trial in range(25):
-        samples = sorted(rng.uniform(0.2, 4.0) + (rng.uniform(0.0, 8.0) if rng.random() < 0.05 else 0.0) for _ in range(N))
-        overhead_ms = rng.uniform(0.0, 0.15 * sum(samples))
+        scale_factor = 0.01 if trial < 5 else 1.0
+        samples = sorted(
+            scale_factor * (rng.uniform(0.2, 4.0) + (rng.uniform(0.0, 8.0) if rng.random() < 0.05 else 0.0))
+            for _ in range(N)
+        )
+        overhead_ms = rng.uniform(0.0, 0.08 * sum(samples))
         t_tot = sum(samples) + overhead_ms
         qps = 1000.0 * N / t_tot
         cand = copy.deepcopy(valid_data)

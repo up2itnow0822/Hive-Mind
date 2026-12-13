@@ -1,0 +1,281 @@
+#!/usr/bin/env python3
+"""Machine-verified reconciliation of README.md headline metrics against benchmarks/evidence-vX.Y.Z.json.
+
+Prevents stale or drifted numbers in README.md from shipping by recomputing every
+formatted table row, summary bullet, lift interval, multihop/non-multihop breakdown,
+and controlled privacy/FL/immune audit metric directly from the validated evidence JSON
+and asserting exact verbatim presence in README.md.
+
+Usage:
+  python3 scripts/check-readme-reconciliation.py benchmarks/evidence-v1.1.7.json [README.md]
+  python3 scripts/check-readme-reconciliation.py benchmarks/evidence-v1.1.7.json --print-expected
+"""
+
+import argparse
+import json
+import os
+import sys
+
+
+def fmt_pct(v: float) -> str:
+    return f"{v * 100.0:.1f}%"
+
+
+def fmt_signed_pp(v: float) -> str:
+    val = v * 100.0
+    if abs(val) < 1e-9:
+        return "+0.0"
+    return f"{val:+.1f}"
+
+
+def fmt_signed_4(v: float) -> str:
+    if abs(v) < 1e-9:
+        return "+0.0000"
+    return f"{v:+.4f}"
+
+
+def compute_non_multihop_eqdoc_diff(corpus: dict) -> float:
+    num = 0.0
+    den = 0
+    for cat in corpus["categories"]:
+        if cat["category"] == "multihop_causal":
+            continue
+        sc = cat["scenarios"]
+        num += sc * (
+            cat["hive_structured"]["mrr_at_5"] - cat["flat_equal_doc_signals"]["mrr_at_5"]
+        )
+        den += sc
+    return num / den
+
+
+def get_cat(corpus: dict, name: str) -> dict:
+    for cat in corpus["categories"]:
+        if cat["category"] == name:
+            return cat
+    raise KeyError(f"Category '{name}' missing from corpus")
+
+
+def build_expected_snippets(data: dict) -> list[tuple[str, str]]:
+    ver = data["environment"]["crate_version"]
+    tag = f"v{ver}"
+    cpus = data["environment"]["logical_cpus"]
+    e2e = data["e2e_http"]
+    blind = data["blind"]
+    hold = data["holdout"]
+    priv = data["privacy"]
+    fl = data["byzantine_fl"]
+    imm = data["immune_audit"]
+
+    checks: list[tuple[str, str]] = []
+
+    # 1. Version & top E2E headline bullet
+    checks.append(("release evidence link", f"`benchmarks/evidence-{tag}.json`"))
+    checks.append(("install version flag", f"bash install.sh --version {tag}"))
+    checks.append(
+        (
+            "top E2E HTTP headline bullet",
+            f"measured end-to-end HTTP `POST /v1/recall` at `p50 = {e2e['e2e_http_p50_ms']:.2f}ms` / "
+            f"`p95 = {e2e['e2e_http_p95_ms']:.2f}ms` (`{e2e['e2e_http_qps']:.0f} QPS`, "
+            f"`{e2e['startup_ms'] / 1000.0:.1f}s` cold SQLite boot, verified `{e2e['persisted_engrams']:,}` live persisted engrams) "
+            f"on Apple Silicon (`{data['environment']['os']}/{data['environment']['arch']}`, {cpus} logical CPUs) with "
+            f"`{fmt_pct(e2e['e2e_exact_needle_recall_at_5'])}` exact-ID recall@5 (`{e2e['exact_probe_count']}` probes) and "
+            f"`{fmt_pct(e2e['e2e_semantic_paraphrase_recall_at_5'])}` zero-sigil pure semantic-paraphrase recall@5 (`{e2e['semantic_probe_count']}` probes).",
+        )
+    )
+
+    # 2. Scale table rows (all 4 prescribed rungs)
+    for pt in data["scale"]:
+        checks.append(
+            (
+                f"scale table row N={pt['n']}",
+                f"| Internal `local_auction` | `{pt['n']:,}` | `{pt['index_strategy']}` | "
+                f"`p50={pt['p50_ms']:.2f}ms` · `p95={pt['p95_ms']:.2f}ms` · `p99={pt['p99_ms']:.2f}ms` (`{pt['qps']:.0f} QPS`) | "
+                f"`{fmt_pct(pt['exact_id_needle_recall_at_5'])}` | `{fmt_pct(pt['semantic_paraphrase_recall_at_5'])}` |",
+            )
+        )
+
+    # 3. E2E HTTP table row + hardware qualification note
+    checks.append(
+        (
+            "E2E HTTP table row",
+            f"| **End-to-End HTTP `POST /v1/recall`** | **`{e2e['persisted_engrams']:,}`** *(live `/v1/status`-verified SQLite)* | `hnsw_ann` | "
+            f"**`p50={e2e['e2e_http_p50_ms']:.2f}ms` · `p95={e2e['e2e_http_p95_ms']:.2f}ms` · `p99={e2e['e2e_http_p99_ms']:.2f}ms` (`{e2e['e2e_http_qps']:.0f} QPS`)** | "
+            f"**`{fmt_pct(e2e['e2e_exact_needle_recall_at_5'])}`** | **`{fmt_pct(e2e['e2e_semantic_paraphrase_recall_at_5'])}`** |",
+        )
+    )
+    checks.append(
+        (
+            "E2E startup qualification",
+            f"Cold startup loading `{e2e['persisted_engrams']:,}` persisted SQLite memories and rebuilding HNSW measured "
+            f"`{e2e['startup_ms'] / 1000.0:.1f}s` on Apple Silicon (`{e2e['local_only_egress_bytes']} B` outbound egress in `local_only` mode; "
+            f"daemon version `{e2e['hived_version']}` and persisted `total_engrams == {e2e['persisted_engrams']}` verified live via `/health` and `/v1/status`).",
+        )
+    )
+
+    # 4. 5-Arm Ablation Table (blind_v1.1.1 & holdout_v1.1.2)
+    def add_ablation_rows(corpus: dict, label_first: str, label_rest: str, r1_note: str):
+        ft = corpus["overall_flat_text_only"]
+        ht = corpus["overall_hive_text_only"]
+        fs = corpus["overall_flat_structured"]
+        fe = corpus["overall_flat_equal_doc_signals"]
+        hs = corpus["overall_hive_structured"]
+        r1_ci = corpus["equal_doc_signals_r1_lift"]
+        mrr_ci = corpus["equal_doc_signals_mrr_lift"]
+
+        # Bold the winning value(s) between Flat EqDoc and HIVE Struct for R@1 if appropriate
+        fe_r1 = f"**`{fmt_pct(fe['recall_at_1'])}`**" if fe["recall_at_1"] > hs["recall_at_1"] else f"`{fmt_pct(fe['recall_at_1'])}`"
+        hs_r1 = f"**`{fmt_pct(hs['recall_at_1'])}`**" if hs["recall_at_1"] >= fe["recall_at_1"] else f"`{fmt_pct(hs['recall_at_1'])}`"
+
+        checks.append(
+            (
+                f"{label_rest} Recall@1 row",
+                f"| {label_first} | Recall@1 | `{fmt_pct(ft['recall_at_1'])}` | `{fmt_pct(ht['recall_at_1'])}` | "
+                f"`{fmt_pct(fs['recall_at_1'])}` | {fe_r1} | {hs_r1} | "
+                f"`R@1 Δ = {fmt_signed_pp(r1_ci['mean'])}pp [{fmt_signed_pp(r1_ci['ci95_low'])}, {fmt_signed_pp(r1_ci['ci95_high'])}]`{r1_note} |",
+            )
+        )
+        checks.append(
+            (
+                f"{label_rest} Recall@5 row",
+                f"| {label_rest} | Recall@5 | `{fmt_pct(ft['recall_at_5'])}` | `{fmt_pct(ht['recall_at_5'])}` | "
+                f"`{fmt_pct(fs['recall_at_5'])}` | `{fmt_pct(fe['recall_at_5'])}` | **`{fmt_pct(hs['recall_at_5'])}`** | — |",
+            )
+        )
+        checks.append(
+            (
+                f"{label_rest} MRR@5 row",
+                f"| {label_rest} | **MRR@5** | `{ft['mrr_at_5']:.4f}` | `{ht['mrr_at_5']:.4f}` | "
+                f"`{fs['mrr_at_5']:.4f}` | `{fe['mrr_at_5']:.4f}` | **`{hs['mrr_at_5']:.4f}`** | "
+                f"**`{fmt_signed_4(mrr_ci['mean'])}` `[{fmt_signed_4(mrr_ci['ci95_low'])}, {fmt_signed_4(mrr_ci['ci95_high'])}]`** |",
+            )
+        )
+
+    add_ablation_rows(
+        blind,
+        "**`blind_v1.1.1`** (`120` + `360` dist.)",
+        "**`blind_v1.1.1`**",
+        "",
+    )
+    add_ablation_rows(
+        hold,
+        "**`holdout_v1.1.2`** *(disjoint, `60` + `180` dist.)*",
+        "**`holdout_v1.1.2`** *(disjoint)*",
+        " *(spans 0)*",
+    )
+
+    # 5. Text-only lift & multihop / non-multihop breakdown
+    bt = blind["text_only_mrr_lift"]
+    ht = hold["text_only_mrr_lift"]
+    checks.append(
+        (
+            "system-level text-query lift",
+            f"**System-Level Text-Query Lift (`HIVE Text - Flat Text`):** `{fmt_signed_4(bt['mean'])}` MRR "
+            f"(`[{fmt_signed_4(bt['ci95_low'])}, {fmt_signed_4(bt['ci95_high'])}]`) on `blind_v1.1.1`; "
+            f"`{fmt_signed_4(ht['mean'])}` MRR (`[{fmt_signed_4(ht['ci95_low'])}, {fmt_signed_4(ht['ci95_high'])}]`) on disjoint `holdout_v1.1.2`.",
+        )
+    )
+
+    bmh = get_cat(blind, "multihop_causal")
+    hmh = get_cat(hold, "multihop_causal")
+    bmh_lift = bmh["hive_structured"]["mrr_at_5"] - bmh["flat_equal_doc_signals"]["mrr_at_5"]
+    hmh_lift = hmh["hive_structured"]["mrr_at_5"] - hmh["flat_equal_doc_signals"]["mrr_at_5"]
+    b_nonmh = compute_non_multihop_eqdoc_diff(blind)
+    h_nonmh = compute_non_multihop_eqdoc_diff(hold)
+    b_r1 = blind["equal_doc_signals_r1_lift"]
+    h_r1 = hold["equal_doc_signals_r1_lift"]
+    bmh_hits = int(round(bmh["hive_structured"]["recall_at_5"] * bmh["scenarios"]))
+    hmh_hits = int(round(hmh["hive_structured"]["recall_at_5"] * hmh["scenarios"]))
+
+    checks.append(
+        (
+            "multihop_causal breakdown",
+            f"On `multihop_causal` (disjoint symptom vs remediation vocabulary), `R@1 = {fmt_pct(bmh['hive_structured']['recall_at_1'])}` while "
+            f"`R@5 = {fmt_pct(bmh['hive_structured']['recall_at_5'])}` on `blind_v1.1.1` (`{bmh_hits}/{bmh['scenarios']}` scenarios retrieve the remediation in Ranks `#2–#5`, "
+            f"`{bmh['scenarios'] - bmh_hits}/{bmh['scenarios']}` outside top 5; vs `{fmt_pct(bmh['flat_text_only']['recall_at_5'])}–{fmt_pct(bmh['flat_equal_doc_signals']['recall_at_5'])}` for flat arms "
+            f"[`FlatTxt {fmt_pct(bmh['flat_text_only']['recall_at_5'])}`, `FlatStr {fmt_pct(bmh['flat_structured']['recall_at_5'])}`, `FlatEqDoc {fmt_pct(bmh['flat_equal_doc_signals']['recall_at_5'])}`]), "
+            f"and `R@5 = {fmt_pct(hmh['hive_structured']['recall_at_5'])}` on `holdout_v1.1.2` (`{hmh_hits}/{hmh['scenarios']}` in Ranks `#2–#5`; "
+            f"vs `{fmt_pct(hmh['flat_text_only']['recall_at_5'])}–{fmt_pct(hmh['flat_equal_doc_signals']['recall_at_5'])}` for flat arms "
+            f"[`FlatTxt {fmt_pct(hmh['flat_text_only']['recall_at_5'])}`, `FlatStr {fmt_pct(hmh['flat_structured']['recall_at_5'])}`, `FlatEqDoc {fmt_pct(hmh['flat_equal_doc_signals']['recall_at_5'])}`]).",
+        )
+    )
+    checks.append(
+        (
+            "lift concentration & R@1 caveat",
+            f"The equal-document MRR@5 advantage is concentrated in `multihop_causal` (`{fmt_signed_4(bmh_lift)}` blind, `{fmt_signed_4(hmh_lift)}` holdout), "
+            f"while across the remaining 5 categories combined the equal-document MRR@5 difference is `{fmt_signed_4(b_nonmh)}` on `blind_v1.1.1` "
+            f"and `{fmt_signed_4(h_nonmh)}` on `holdout_v1.1.2`, and the paired 95% bootstrap CI for overall `Recall@1` spans zero on both corpora "
+            f"(`[{fmt_signed_4(b_r1['ci95_low'])}, {fmt_signed_4(b_r1['ci95_high'])}]` on `blind_v1.1.1`, `[{fmt_signed_4(h_r1['ci95_low'])}, {fmt_signed_4(h_r1['ci95_high'])}]` on `holdout_v1.1.2`).",
+        )
+    )
+
+    # 6. Controlled Privacy, FL & Immune Audit bullets
+    checks.append(
+        (
+            "privacy audit bullet",
+            f"**Cross-Node Privacy Audit (`{priv['recalls_executed']}` recalls / `{priv['total_bids_inspected']:,}` bids):** "
+            f"`{priv['local_only_leaks']}` `LocalOnly` leaks · `{priv['raw_pii_or_secret_leaks']}` raw PII/secret leaks · "
+            f"`{priv['egress_metadata_leaks']}` query metadata leaks (`strip_query_metadata=true`) · "
+            f"`{priv['dp_centroids_published']}` coarse DP centroids for `{priv['shareable_engrams']}` shareable cells "
+            f"(`max_cos_to_LocalOnly = {priv['max_centroid_cosine_to_local_only']:.3f}`, `mean_DP_L2 = {priv['mean_dp_perturbation_l2']:.3f}`).",
+        )
+    )
+    checks.append(
+        (
+            "Byzantine FL bullet",
+            f"**Byzantine FL Poisoning Defense (`Multi-Krum` / `TrimmedMean`):** "
+            f"`{fl['attacker_rounds_rejected']}/{fl['rounds_tested']}` attacker rounds rejected "
+            f"(`{100.0 * fl['attacker_rounds_rejected'] / fl['rounds_tested']:.0f}%`; "
+            f"cold-start bid margin `{fl['cold_start_margin_before']:.4f} → {fl['cold_start_margin_after']:.4f}`).",
+        )
+    )
+    checks.append(
+        (
+            "Digital Immune bullet",
+            f"**Digital Immune System:** Canary dry-run `passed={'true' if imm['dry_run_passed'] else 'false'}` "
+            f"(`{imm['benign_false_positives']}` benign false positives, `{imm['rules_added']}` rule added) · "
+            f"`{imm['first_contact_blocked']}/{imm['first_contact_attacks']}` first-contact peer injection blocked · "
+            f"scrubbed `STIX {imm['stix_spec_version']}` (`{imm['stix_object_count']}` objects) + `OSV {imm['osv_schema_version']}` verified.",
+        )
+    )
+
+    return checks
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Verify README.md matches benchmarks/evidence-vX.Y.Z.json verbatim")
+    parser.add_argument("evidence", help="Path to benchmarks/evidence-vX.Y.Z.json")
+    parser.add_argument("readme", nargs="?", default="README.md", help="Path to README.md")
+    parser.add_argument("--print-expected", action="store_true", help="Print expected formatted snippets")
+    args = parser.parse_args()
+
+    with open(args.evidence, "r", encoding="utf-8") as f:
+        data = json.load(f)
+
+    checks = build_expected_snippets(data)
+    if args.print_expected:
+        for label, snippet in checks:
+            print(f"=== {label} ===\n{snippet}\n")
+        return
+
+    with open(args.readme, "r", encoding="utf-8") as f:
+        readme_text = f.read()
+
+    failures = []
+    for label, snippet in checks:
+        if snippet not in readme_text:
+            failures.append((label, snippet))
+
+    if failures:
+        print(f"FAIL: {len(failures)}/{len(checks)} README.md reconciliation checks mismatched {args.evidence}:", file=sys.stderr)
+        for label, snippet in failures:
+            print(f"  - [{label}] expected verbatim snippet not found in {args.readme}:\n      {snippet}", file=sys.stderr)
+        sys.exit(1)
+
+    print(
+        f"PASS: README.md reconciled verbatim against {os.path.basename(args.evidence)} "
+        f"({len(checks)}/{len(checks)} headline metrics, tables, lifts & audit figures matched)"
+    )
+
+
+if __name__ == "__main__":
+    main()
