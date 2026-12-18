@@ -29,7 +29,8 @@ pub fn contains_credential_or_private_key(text: &str) -> bool {
 }
 
 /// Sanitizes single-line header/frontmatter metadata values so embedded newlines,
-/// quotes, or bracket/pipe delimiters cannot inject forged keys on export (CP3D NEW-1).
+/// quotes, `===MDC_BOUNDARY===` markers, or bracket/pipe delimiters cannot inject
+/// forged keys or split blocks on export (CP3D/CP3E NEW-1).
 fn sanitize_single_line_meta(val: &str, strip_brackets_pipes: bool) -> (String, bool) {
     let mut out = String::with_capacity(val.len());
     for ch in val.chars() {
@@ -40,19 +41,23 @@ fn sanitize_single_line_meta(val: &str, strip_brackets_pipes: bool) -> (String, 
             _ => out.push(ch),
         }
     }
-    let clean = out.trim().to_string();
+    let mut clean = out.trim().to_string();
+    while clean.contains("===MDC_BOUNDARY===") {
+        clean = clean.replace("===MDC_BOUNDARY===", "[MDC_BOUNDARY]");
+    }
     let changed = clean != val;
     (clean, changed)
 }
 
 /// Neutralizes block-boundary markers inside exported body text so raw content cannot
-/// split into forged sections or YAML frontmatter blocks on re-import (CP3D NEW-1).
+/// split into forged sections or YAML frontmatter blocks on re-import (CP3D/CP3E NEW-1).
 fn sanitize_export_body(body: &str, format: MigrationFormat) -> (String, bool) {
     match format {
         MigrationFormat::ClaudeCode => {
-            let mut changed = false;
-            let lines: Vec<String> = body
-                .lines()
+            let normalized = body.replace("\r\n", "\n").replace('\r', "\n");
+            let mut changed = normalized != body;
+            let lines: Vec<String> = normalized
+                .split('\n')
                 .map(|line| {
                     if line.trim_start().starts_with("## ") {
                         changed = true;
@@ -66,7 +71,11 @@ fn sanitize_export_body(body: &str, format: MigrationFormat) -> (String, bool) {
         }
         MigrationFormat::CursorRules => {
             if body.contains("===MDC_BOUNDARY===") {
-                (body.replace("===MDC_BOUNDARY===", "[MDC_BOUNDARY]"), true)
+                let mut clean = body.to_string();
+                while clean.contains("===MDC_BOUNDARY===") {
+                    clean = clean.replace("===MDC_BOUNDARY===", "[MDC_BOUNDARY]");
+                }
+                (clean, true)
             } else {
                 (body.to_string(), false)
             }
@@ -716,8 +725,19 @@ pub fn parse_migration_payload(
                     continue;
                 }
                 let mut fm: HashMap<String, String> = HashMap::new();
-                let body = if let Some(after_start) = trimmed.strip_prefix("---") {
-                    if let Some(end_idx) = after_start.find("\n---") {
+                let body = if let Some(after_start) = trimmed
+                    .strip_prefix("---\n")
+                    .or_else(|| trimmed.strip_prefix("---\r\n"))
+                {
+                    let closing = after_start.match_indices("\n---").find_map(|(pos, _)| {
+                        let rest = &after_start[pos + 4..];
+                        if rest.is_empty() || rest.starts_with('\n') || rest.starts_with("\r\n") {
+                            Some(pos)
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(end_idx) = closing {
                         let header = &after_start[..end_idx];
                         for line in header.lines() {
                             if let Some((k, v)) = line.split_once(':') {

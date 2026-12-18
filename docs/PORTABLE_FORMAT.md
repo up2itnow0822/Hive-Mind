@@ -46,7 +46,7 @@ Any excluded revoked/deleted/credential-bearing records or privacy-ceiling downg
 | Field | Type | Preserved on Round-Trip | Notes |
 |---|---|---:|---|
 | `id` | `string` | 100% | Unique non-empty identifier (UUID or deterministic external ID) |
-| `kind` | `episodic \| semantic \| procedural \| fact \| event \| insight` | 100% | Memory taxonomy |
+| `kind` | `episodic \| semantic \| procedural \| fact \| event \| insight \| preference \| task \| relationship` | 100% | Memory taxonomy |
 | `tier` | `temp \| short \| medium \| long \| perm \| archived` | 100% | Lifecycle tier |
 | `tier_locked` | `bool` | 100% | Preserves operator `Perm` / `Temp` pin locks |
 | `privacy_tier` | `local_only \| abstract_only \| federated_skill` | Clamped <= ceiling | Never widened |
@@ -58,7 +58,7 @@ Any excluded revoked/deleted/credential-bearing records or privacy-ceiling downg
 | `access_count`, `corroboration_count` | `u32` | 100% | Usage & corroboration counters |
 | `quarantined`, `is_active`, `deleted_at`, `superseded_by` | `bool` / `i64?` / `string?` | 100% | Safety, lifecycle & contradiction state |
 | `created_at`, `last_activated_at`, `last_tier_change_at` | `i64` | 100% | Unix epoch timestamps (seconds) |
-| `provenance` | `MemoryProvenance?` | 100% | `source_id`, `source_type`, `source_uri`, `location`, `content_digest`, `acquired_at`, `author_agent`, `derived_from_ids`, `verification_status: "recorded_origin_unverified_truth"` |
+| `provenance` | `MemoryProvenance` | 100% | `source_id`, `source_type`, `source_uri`, `location`, `content_digest`, `acquired_at`, `author_agent`, `derived_from_ids`, `verification_status: "recorded_origin_unverified_truth"` |
 | `edges` | `EngramEdge[]` | 100% | Directed typed graph edges (`target_id`, `edge_type`, `weight` in `[0.0, 2.0]`, `updated_at`), restored verbatim including weak `< 0.08` weights and historical timestamps |
 | `reinforcement_history` | `ReinforcementRecord[]` | 100% | Reward/Q trajectory |
 | `tier_history` | `TierHistoryEntry[]` | 100% | Autonomous & operator tier transitions |
@@ -78,7 +78,7 @@ Any excluded revoked/deleted/credential-bearing records or privacy-ceiling downg
 
 ## 4. Verification & Benchmark Evidence
 
-The release benchmark suite (`crates/hive-bench/src/commercial_bench.rs` -> `migration_audit` in `benchmarks/evidence-v1.2.5.json`) verifies the defined fixture contract (establishing bit-exact parity and rollback isolation on the evaluated fixtures, not exhaustive proof across every possible user workload):
+The release benchmark suite (`crates/hive-bench/src/commercial_bench.rs` -> `migration_audit` in `benchmarks/evidence-v1.2.6.json`) verifies the defined fixture contract (establishing bit-exact parity and rollback isolation on the evaluated fixtures, not exhaustive proof across every possible user workload):
 - **`10,002`-memory bit-exact canonical fixture round-trip** across `hive-portable-v1` comparing EVERY portable field (`f32::to_bits()` for `q_value` and edge weights, proven sensitive to 1-ULP mutations), all `143` directed edges covering all **7** `EdgeType` variants (`Associates`, `Causes`, `Refines`, `DerivedFrom`, `Contradicts`, `CoUseful`, `Shortcut` — including weak `< 0.08` weights, historical `updated_at` timestamps, and 70 cross-chunk forward references), and full contradiction records (`100.00%` bit-exact canonical parity on the evaluated fixture).
 - **Positive and negative credential controls:** `6/6` synthetic credential canaries planted across all transferable fields blocked on export (`secrets_blocked_on_export == 6`) with `0` canary substrings in serialized JSON (`canary_serialized_scan_leaks == 0`), plus `0` privacy widenings across all 3 privacy ceilings (`local_only`, `abstract_only`, `federated_skill`), `0` silent losses, and `0` duplicate records on idempotent re-import.
 - **Cross-job ownership isolation, bound resume & ownership-safe rollback:** Rejects fresh nonzero offsets, rejects legacy jobs lacking a valid 64-hex `payload_sha256`, rejects tampered resume payloads, preserves complete persisted `id_mappings` AND durable `migration_id_reservations` across true cold restarts (`Weak::strong_count == 0`), isolates interleaved competing migrations (forward rollback of Job A preserves Job B's actual content & indexes across cold restart; reverse-order rollback of Job B preserves Job A's actual content & indexes; partial `in_progress` rollback releases reservations; out-of-band occupancy on resume and foreign-owned rollback attempts both fail closed), and exhaustively verifies **all `10,002` imported IDs** (zero sampling) are absent across RAM, SQLite `engrams`, `engrams_fts`, `HnswIndex`, and `DiscriminativeTokenIndex` — while surviving baseline inbound edges and `superseded_by` references are cleaned — live and after cold restart.
