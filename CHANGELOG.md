@@ -4,9 +4,27 @@ All notable changes to **HIVE MIND** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.2.4] - 2026-12-18 — Checkpoint #3C Security & Validator Closure (`F1`–`F5`, `C3`)
+## [1.2.5] - 2026-12-18 — Checkpoint #3D Security, Parser & Validator Closure (`F5-OPEN`, `NEW-1`–`NEW-4`)
 
-Surgical corrective release closing all 6 verified findings uncovered by Independent Dual-Critic Checkpoint #3C (`F1`–`F5` Security Auditor + `C3` Code Critic) on published immutable Release `v1.2.3` (`2767763b`, PR #37, ID `480843222`, preserved unmodified; Code Critic `86/100` LGTM; published-binary harness `4/4` live interleaved migration scenarios & `8/8` immutable releases PASS):
+Surgical corrective release closing all 5 verified findings from Independent Dual-Critic Checkpoint #3D (`F5-OPEN`, `NEW-1`–`NEW-4`) plus the Code Critic's `docs/PORTABLE_FORMAT.md` prose field-name polish on published immutable Release `v1.2.4` (`53473403`, PR #38, ID `488537777`, preserved unmodified; Code Critic `92/100` GO; published-binary harness `4/4` PASS):
+
+### Fixed & Hardened
+- **`F5-OPEN` — Canonical Recursive Case-Insensitive `peer:` Normalization (`crates/hive-core/src/{commercial,node}.rs`):**
+  - Replaced single-strip alias matching with `canonical_revocation_bare` (loop-trimming and stripping any number of case-insensitive `"peer:"` prefixes and lowercasing) applied symmetrically across `revoke_source`, `is_source_or_peer_revoked`, `reconcile_revoked_sources`, and legacy `revoked_sources` DB rows — blocking `peer:peer:<id>`, `peer: <id>`, `PEER:<id>`, and `<ID>` casing bypasses.
+  - Updated `resolve_ingest_provenance` (`node.rs`) to trim and strip duplicate `peer:` prefixes before formatting `peer:<bare>`, preventing accidental `peer:peer:` creation.
+- **`NEW-1` (`C3`) & `NEW-2` — Export Delimiter/Frontmatter Sanitization, Strictest-Wins Duplicate Privacy Keys & `ClaudeCode` Parser Panic Fix (`crates/hive-core/src/migrate.rs`):**
+  - Sanitized single-line metadata values (`\r`/`\n`/`\t`/`"`/`|`/`[`/`]`) and block-boundary body markers (`## ` in `ClaudeCode`, `===MDC_BOUNDARY===` in `CursorRules`) on export with explicit `lossy_mappings`, preventing metadata/frontmatter injection from widening `LocalOnly` on re-import.
+  - Hardened `ClaudeCode` and `CursorRules` import parsers with strictest-tier-wins (`PrivacyTier::min`) on duplicate `privacy`/`privacy_tier` keys, first-key-wins `.entry(...).or_insert(...)` on other metadata fields, `if lb < rb` guard eliminating the reversed-bracket slice panic (`## Fix ]broken[`), and `.filter(|s| !s.is_empty())` on empty `id:` metadata.
+  - Added permanent unit test `v125_cp3d_revocation_canonicalization_export_injection_and_claude_parser_safety` covering all three Rust fixes.
+- **`NEW-3` & `NEW-4` — ROI Sample-Size Reconciliation & Residual Validator Overflow/Str-Digits/Traversal Hardening (`scripts/{validate-evidence.py,test-evidence-validator.py}`):**
+  - Reconciled `overall_no_memory`/`overall_flat_rag`/`overall_hive_mind.tasks_evaluated == roi_benchmark.matched_tasks_per_arm`.
+  - Converted lift-mean arm comparisons through `to_finite_float` with finiteness guard (closing `10**308 - (-10**308)` `OverflowError`), gated `rsc * mgd` and `mtpa * 3` on `is_bounded_int` (closing `4*10**4299` `int_max_str_digits` `ValueError`), and replaced `lstrip("./")` with explicit `while norm.startswith("./")` in `normalize_manifest_key`.
+  - Expanded `scripts/test-evidence-validator.py` to **`171` fixture checks** (`1` valid `v1.2.5` + `v1.1.8`–`v1.2.4` compat + `170` malformed) + `127` property checks.
+- **Docs Polish (`docs/PORTABLE_FORMAT.md`):** Aligned `MigrationExportResponse`, `MigrationImportReport`, `MigrationLossyMapping`, and `MemoryProvenance` prose field names verbatim with `crates/hive-core/src/types.rs`.
+
+## [1.2.4] - 2026-12-18 — Checkpoint #3C Security & Validator Closure (Published Immutable Release ID `488537777`; Checkpoint #3D: Code Critic 92/100 GO, Security Auditor 5 Findings Closed in `v1.2.5`)
+
+Published immutable release (`53473403`, PR #38, exact-commit `main` CI `50398748728`, `Release Binaries` `50399425390`, `id=488537777`, `immutable: true`, preserved unmodified). Audited at Dual-Critic Checkpoint #3D (`eval_v1_2_4.md`: Code Critic `92/100` GO; published-binary harness `4/4` PASS; Security Auditor uncovered `F5-OPEN` + `NEW-1`–`NEW-4`, all closed in `v1.2.5`):
 
 ### Fixed & Hardened
 - **`F1` & `F2`/`C2` — ROI Arithmetic Overflow/Zero-Division, Baseline Operating Cost, Missing-Field & Manifest-Key Hardening (`scripts/{validate-evidence.py,test-evidence-validator.py}`, `crates/hive-bench/src/commercial_bench.rs`):**
