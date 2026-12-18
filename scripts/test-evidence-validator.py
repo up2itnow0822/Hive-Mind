@@ -748,6 +748,12 @@ def run_all_adversarial_mutations(valid_data: dict, ver: str, manifest: dict, co
             add("CP3C C2a: omitted total_cached_input_tokens on ROI arm (no missing-as-zero)", lambda d: d["roi_benchmark"]["summary"]["overall_no_memory"].pop("total_cached_input_tokens", None))
             add("CP3C C2b: omitted total_embedding_tokens on ROI arm (no missing-as-zero)", lambda d: d["roi_benchmark"]["summary"]["overall_no_memory"].pop("total_embedding_tokens", None))
             add("CP3C C2c: spoofed contradiction_audit.corpus_path prefix /evil/conflicts_v1.2.0.json", lambda d: d["contradiction_audit"].__setitem__("corpus_path", "/evil/conflicts_v1.2.0.json"))
+            # --- ALL Checkpoint #3D Independent Security Auditor Regressions (NEW-3, NEW-4) ---
+            add("CP3D NEW-3: inflated roi_benchmark.matched_tasks_per_arm=3000 & total_telemetry_records=9000 vs 30 evaluated tasks", lambda d: (d["roi_benchmark"].__setitem__("matched_tasks_per_arm", 3000), d["roi_benchmark"]["summary"].__setitem__("total_telemetry_records", 9000)))
+            add("CP3D NEW-4a: blind.overall_hive_text_only.mrr_at_5=10**308 & flat=-10**308 (must reject without OverflowError)", lambda d: (d["blind"]["overall_hive_text_only"].__setitem__("mrr_at_5", 10**308), d["blind"]["overall_flat_text_only"].__setitem__("mrr_at_5", -(10**308))))
+            add("CP3D NEW-4b: provenance_audit.revoked_sources_count=4*10**4299 (must reject without int_max_str_digits ValueError)", lambda d: d["provenance_audit"].__setitem__("revoked_sources_count", 4 * (10**4299)))
+            add("CP3D NEW-4c: roi_benchmark.matched_tasks_per_arm=5*10**4299 (must reject without int_max_str_digits ValueError)", lambda d: d["roi_benchmark"].__setitem__("matched_tasks_per_arm", 5 * (10**4299)))
+            add("CP3D NEW-4d: traversal prefix ../../../corpus/conflicts_v1.2.0.json rejected cleanly", lambda d: d["contradiction_audit"].__setitem__("corpus_path", "../../../corpus/conflicts_v1.2.0.json"))
 
     results = []
     for name, mutated in cases:
@@ -894,16 +900,16 @@ def main():
     benchmarks_dir = os.path.join(REPO_ROOT, "benchmarks")
     manifest = mod.load_manifest(os.path.join(benchmarks_dir, "MANIFEST.sha256"))
     corpus_specs = mod.load_corpus_specs(benchmarks_dir, manifest)
-    base = make_valid_fixture(manifest, corpus_specs, "1.2.4")
+    base = make_valid_fixture(manifest, corpus_specs, "1.2.5")
 
-    results = run_all_adversarial_mutations(base, "1.2.4", manifest, corpus_specs)
+    results = run_all_adversarial_mutations(base, "1.2.5", manifest, corpus_specs)
     total_checks = 1 + len(results)
-    errs = mod.validate_evidence(base, "1.2.4", manifest, 100_000, corpus_specs=corpus_specs, expected_queries=200)
-    assert errs == [], f"Valid v1.2.4 fixture failed: {errs}"
-    print(f"[1/{total_checks} PASS] Valid complete consistent v1.2.4 fixture accepted (31 canonical gates)")
+    errs = mod.validate_evidence(base, "1.2.5", manifest, 100_000, corpus_specs=corpus_specs, expected_queries=200)
+    assert errs == [], f"Valid v1.2.5 fixture failed: {errs}"
+    print(f"[1/{total_checks} PASS] Valid complete consistent v1.2.5 fixture accepted (31 canonical gates)")
 
-    # Confirm backward-compatibility with historical v1.1.8 (22 gates), v1.2.0–v1.2.3 (31 gates) formats
-    for hist_ver in ("1.1.8", "1.2.0", "1.2.1", "1.2.2", "1.2.3"):
+    # Confirm backward-compatibility with historical v1.1.8 (22 gates), v1.2.0–v1.2.4 (31 gates) formats
+    for hist_ver in ("1.1.8", "1.2.0", "1.2.1", "1.2.2", "1.2.3", "1.2.4"):
         hist_base = make_valid_fixture(manifest, corpus_specs, hist_ver)
         hist_errs = mod.validate_evidence(hist_base, hist_ver, manifest, 100_000, corpus_specs=corpus_specs, expected_queries=200)
         assert hist_errs == [], f"Backward-compatible v{hist_ver} fixture failed: {hist_errs}"
@@ -912,9 +918,9 @@ def main():
         assert len(mut_errs) > 0, f"Malformed fixture #{idx-1} ('{name}') WAS INCORRECTLY ACCEPTED!"
         print(f"[{idx}/{total_checks} PASS] Malformed #{idx-1}: {name} rejected ({len(mut_errs)} err)")
 
-    prop_count = run_invariant_property_tests(base, "1.2.4", manifest, corpus_specs)
+    prop_count = run_invariant_property_tests(base, "1.2.5", manifest, corpus_specs)
     print(
-        f"ALL {total_checks} FIXTURE CHECKS (1 valid v1.2.4 + v1.1.8-v1.2.3 compat + {len(results)} malformed) + "
+        f"ALL {total_checks} FIXTURE CHECKS (1 valid v1.2.5 + v1.1.8-v1.2.4 compat + {len(results)} malformed) + "
         f"{prop_count} INVARIANT/BOUNDARY/TYPE-SAFETY PROPERTY CHECKS PASSED!"
     )
 

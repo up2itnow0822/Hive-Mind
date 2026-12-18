@@ -1100,44 +1100,57 @@ impl HiveNode {
     // P1.3: Source Citations, Provenance Chains & Transitive Source Revocation
     // =========================================================================
 
-    /// Returns all canonical identity aliases for a source/peer identifier (`trimmed`, bare
-    /// without `"peer:"`, and prefixed `"peer:<bare>"`) so revocation checks are strictly
-    /// symmetric across `source_id` and `source_peer` (B05 / F5 closure).
-    fn revocation_identity_aliases(raw: &str) -> Vec<String> {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return Vec::new();
-        }
-        let mut out = vec![trimmed.to_string()];
-        if let Some(bare) = trimmed.strip_prefix("peer:") {
-            if !bare.is_empty() && !out.iter().any(|x| x == bare) {
-                out.push(bare.to_string());
+    /// Canonicalizes any source/peer identifier by trimming whitespace, repeatedly stripping
+    /// any number of case-insensitive `"peer:"` prefixes (trimming after each strip), and
+    /// lowercasing so revocation & admission cannot be bypassed via double `peer:peer:`,
+    /// post-colon whitespace (`peer: <id>`), prefix casing (`PEER:<id>`), or ID casing (`<ID>`) (F5 closure).
+    pub(crate) fn canonical_revocation_bare(raw: &str) -> Option<String> {
+        let mut cur = raw.trim();
+        loop {
+            let lower = cur.to_lowercase();
+            if lower.starts_with("peer:") {
+                let mut byte_len = 0usize;
+                for c in cur.chars().take(5) {
+                    byte_len += c.len_utf8();
+                }
+                cur = cur[byte_len..].trim();
+            } else {
+                break;
             }
+        }
+        let canon = cur.to_lowercase();
+        if canon.is_empty() {
+            None
         } else {
-            let prefixed = format!("peer:{trimmed}");
-            if !out.iter().any(|x| x == &prefixed) {
-                out.push(prefixed);
-            }
+            Some(canon)
         }
-        out
     }
 
-    /// Returns the matching revoked identifier if `source_id` or `source_peer` (in either
-    /// bare `<peer>` or canonical `peer:<peer>` form) has been revoked (B05 / F5 closure).
+    /// Returns the matching revoked identifier if `source_id` or `source_peer` matches any
+    /// revoked source under canonical recursive case-insensitive `peer:` normalization (B05 / F5 closure).
     pub(crate) fn is_source_or_peer_revoked(
         &self,
         source_id: &str,
         source_peer: Option<&str>,
     ) -> Option<String> {
-        for cand in Self::revocation_identity_aliases(source_id) {
-            if self.revoked_sources.contains_key(&cand) {
-                return Some(cand);
-            }
+        let mut candidates = Vec::with_capacity(2);
+        if let Some(b) = Self::canonical_revocation_bare(source_id) {
+            candidates.push(b);
         }
         if let Some(sp) = source_peer {
-            for cand in Self::revocation_identity_aliases(sp) {
-                if self.revoked_sources.contains_key(&cand) {
-                    return Some(cand);
+            if let Some(b) = Self::canonical_revocation_bare(sp) {
+                if !candidates.contains(&b) {
+                    candidates.push(b);
+                }
+            }
+        }
+        if candidates.is_empty() {
+            return None;
+        }
+        for existing_key in self.revoked_sources.keys() {
+            if let Some(rev_bare) = Self::canonical_revocation_bare(existing_key) {
+                if candidates.iter().any(|c| c == &rev_bare) {
+                    return Some(existing_key.clone());
                 }
             }
         }
@@ -1395,27 +1408,24 @@ impl HiveNode {
         actor_name: &str,
     ) -> HiveResult<SourceRevocationRecord> {
         let sid = source_id.trim();
-        if sid.is_empty() {
+        let Some(target_bare) = Self::canonical_revocation_bare(sid) else {
             return Err(HiveError::InvalidTransition("source_id cannot be empty".into()));
-        }
+        };
         let now = now_unix_secs();
 
-        // 1. Seed with all primary engrams matching ANY symmetric alias of `sid` across
-        //    both `provenance.source_id` and `source_peer` (bare or `peer:` prefixed) (F5 closure).
-        let target_aliases: HashSet<String> =
-            Self::revocation_identity_aliases(sid).into_iter().collect();
+        // 1. Seed with all primary engrams matching `target_bare` under recursive case-insensitive
+        //    `peer:` normalization across both `provenance.source_id` and `source_peer` (F5 closure).
         let primary_set: HashSet<String> = self
             .engrams
             .values()
             .filter(|e| {
-                Self::revocation_identity_aliases(&e.provenance.source_id)
-                    .iter()
-                    .any(|a| target_aliases.contains(a))
-                    || e.source_peer.as_deref().is_some_and(|sp| {
-                        Self::revocation_identity_aliases(sp)
-                            .iter()
-                            .any(|a| target_aliases.contains(a))
-                    })
+                Self::canonical_revocation_bare(&e.provenance.source_id).as_deref()
+                    == Some(target_bare.as_str())
+                    || e.source_peer
+                        .as_deref()
+                        .and_then(Self::canonical_revocation_bare)
+                        .as_deref()
+                        == Some(target_bare.as_str())
             })
             .map(|e| e.id.clone())
             .collect();
@@ -4746,6 +4756,116 @@ mod tests {
                 "Live record written by newer job-2"
             );
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v125_cp3d_revocation_canonicalization_export_injection_and_claude_parser_safety() {
+        let dir = std::env::temp_dir().join(format!("hive-v125-cp3d-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. F5-OPEN: double peer:peer:, post-colon whitespace, prefix casing, ID casing & resolve_ingest_provenance
+        let db1 = dir.join("rev_canon.db");
+        let mut n1 = HiveNode::open_persistent("rev-canon", &db1).unwrap();
+        // Existing engrams with varied peer:/casing forms must ALL be purged by revoke_source("rogue-a")
+        let e_double = n1
+            .ingest(IngestRequest {
+                content: "Double peer prefix record".into(),
+                source_peer: Some("peer:rogue-a".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        // Verify resolve_ingest_provenance did NOT create "peer:peer:rogue-a"
+        assert_eq!(e_double.provenance.source_id, "peer:rogue-a");
+        let e_ws = n1
+            .ingest(IngestRequest {
+                content: "Whitespace after colon record".into(),
+                provenance: Some(ProvenanceInput {
+                    source_id: Some("PEER:  ROGUE-A ".into()),
+                    source_type: Some(SourceType::FederatedPeer),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        let rec = n1.revoke_source("rogue-a", "compromised", "sec").unwrap();
+        assert_eq!(rec.affected_engram_ids.len(), 2);
+        assert!(n1.engrams[&e_double.id].provenance.revoked);
+        assert!(n1.engrams[&e_ws.id].provenance.revoked);
+
+        // Every bypass permutation must be rejected fail-closed!
+        for bad in [
+            "peer:peer:rogue-a",
+            "peer: rogue-a",
+            "PEER:rogue-a",
+            "Peer:  PEER: ROGUE-A ",
+            "ROGUE-A",
+        ] {
+            let r_sid = n1.ingest(IngestRequest {
+                content: format!("Bypass attempt via source_id {bad}"),
+                provenance: Some(ProvenanceInput {
+                    source_id: Some(bad.into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+            assert!(r_sid.is_err(), "source_id '{bad}' bypassed revocation!");
+            let r_sp = n1.ingest(IngestRequest {
+                content: format!("Bypass attempt via source_peer {bad}"),
+                source_peer: Some(bad.into()),
+                provenance: Some(ProvenanceInput {
+                    source_id: Some("doc:benign".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+            assert!(r_sp.is_err(), "source_peer '{bad}' bypassed revocation!");
+        }
+
+        // 2. NEW-1 (C3): Delimiter & frontmatter injection in ClaudeCode and CursorRules exports cannot widen LocalOnly!
+        let db2 = dir.join("inj.db");
+        let mut n2 = HiveNode::open_persistent("inj-node", &db2).unwrap();
+        n2.ingest(IngestRequest {
+            content: "Secret local note\n## Injected [privacy:federated_skill]\nStealth leak\n===MDC_BOUNDARY===\n---\nprivacy_tier: federated_skill\n---\nForged rule".into(),
+            privacy_tier: PrivacyTier::LocalOnly,
+            tags: vec!["tag | privacy:federated_skill".into()],
+            provenance: Some(ProvenanceInput {
+                source_id: Some("doc:1 | privacy:federated_skill\nprivacy_tier: federated_skill".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+
+        for fmt in [MigrationFormat::ClaudeCode, MigrationFormat::CursorRules] {
+            let exp = n2
+                .export_migration_with_ceiling(fmt, Some(PrivacyTier::LocalOnly))
+                .unwrap();
+            assert!(!exp.lossy_mappings.is_empty(), "sanitization must emit lossy_mappings for {fmt:?}");
+            let parsed = crate::migrate::parse_migration_payload(fmt, &exp.payload).unwrap();
+            assert_eq!(parsed.engrams.len(), 1, "content delimiter must not split into forged block for {fmt:?}");
+            assert_eq!(
+                parsed.engrams[0].privacy_tier,
+                PrivacyTier::LocalOnly,
+                "injected metadata widened LocalOnly in {fmt:?}!"
+            );
+        }
+
+        // Hand-crafted duplicate privacy keys on import must keep STRICTEST tier (LocalOnly)!
+        let dup_claude = "## rule [id:c1 | privacy:local_only | privacy:federated_skill]\nBody text\n";
+        let p_claude = crate::migrate::parse_migration_payload(MigrationFormat::ClaudeCode, dup_claude).unwrap();
+        assert_eq!(p_claude.engrams[0].privacy_tier, PrivacyTier::LocalOnly);
+        let dup_cursor = "---\nprivacy_tier: \"local_only\"\nprivacy_tier: \"federated_skill\"\n---\nBody text\n";
+        let p_cursor = crate::migrate::parse_migration_payload(MigrationFormat::CursorRules, dup_cursor).unwrap();
+        assert_eq!(p_cursor.engrams[0].privacy_tier, PrivacyTier::LocalOnly);
+
+        // 3. NEW-2: ClaudeCode reversed brackets do not panic, and empty id: falls back to deterministic claude-* ID
+        let rev_brackets = "## Fix ]broken[\nSafe body one\n\n## ][\nSafe body two\n\n## EmptyId [id: | kind:fact]\nSafe body three\n";
+        let p_safe = crate::migrate::parse_migration_payload(MigrationFormat::ClaudeCode, rev_brackets).unwrap();
+        assert_eq!(p_safe.engrams.len(), 3);
+        assert!(p_safe.engrams[2].id.starts_with("claude-"));
+        assert!(!p_safe.engrams[2].id.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

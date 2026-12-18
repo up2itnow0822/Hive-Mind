@@ -138,7 +138,9 @@ def is_quantized_fraction(prob: float, count: int, tol: float = 1e-6) -> bool:
 
 
 def normalize_manifest_key(path_str: str) -> str:
-    norm = path_str.replace("\\", "/").lstrip("./")
+    norm = path_str.replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
     if norm.startswith("benchmarks/"):
         norm = norm[len("benchmarks/"):]
     return norm
@@ -505,24 +507,21 @@ def validate_corpus_section(
         else:
             validate_ci(sec.get(ci_key), f"{name}.{ci_key}", errors)
 
-    # Cross-check every lift mean against overall arm metrics
+    # Cross-check every lift mean against overall arm metrics (overflow-safe)
     for ci_key, a_key, b_key, metric in LIFT_ARM_PAIRS:
         ci_obj = sec.get(ci_key)
         a_obj = sec.get(a_key)
         b_obj = sec.get(b_key)
-        if (
-            isinstance(ci_obj, dict)
-            and is_finite_number(ci_obj.get("mean"))
-            and isinstance(a_obj, dict)
-            and isinstance(b_obj, dict)
-            and is_finite_number(a_obj.get(metric))
-            and is_finite_number(b_obj.get(metric))
-        ):
-            expected_mean = a_obj[metric] - b_obj[metric]
-            if abs(ci_obj["mean"] - expected_mean) > 1e-6:
-                errors.append(
-                    f"{name}.{ci_key}.mean ({ci_obj['mean']}) disagrees with {a_key}.{metric} - {b_key}.{metric} ({expected_mean})"
-                )
+        if isinstance(ci_obj, dict) and isinstance(a_obj, dict) and isinstance(b_obj, dict):
+            cm = to_finite_float(ci_obj.get("mean"))
+            am = to_finite_float(a_obj.get(metric))
+            bm = to_finite_float(b_obj.get(metric))
+            if None not in (cm, am, bm):
+                expected_mean = am - bm
+                if not math.isfinite(expected_mean) or not math.isfinite(cm - expected_mean) or abs(cm - expected_mean) > 1e-6:
+                    errors.append(
+                        f"{name}.{ci_key}.mean ({cm}) disagrees with {a_key}.{metric} - {b_key}.{metric} ({expected_mean})"
+                    )
 
     # Validate unique, complete category coverage & per-category arms + counts
     cats = sec.get("categories")
@@ -1550,7 +1549,7 @@ def validate_commercial_sections(
                 errors.append(f"provenance_audit.canonical_verification_enforced_on_import must be true, got {safe_repr(cie)}")
             if not is_bounded_int(mgd, 3, 64):
                 errors.append(f"provenance_audit.multigen_depth must be in [3, 64], got {safe_repr(mgd)}")
-            elif is_exact_int(rsc) and is_exact_int(rdc):
+            elif is_bounded_int(rsc, 3, MAX_SCENARIO_COUNT) and is_bounded_int(rdc, 0, MAX_SCENARIO_COUNT * 100):
                 if strict_v123 and rdc != rsc * mgd:
                     errors.append(
                         f"provenance_audit.revoked_derived_count ({rdc}) must equal revoked_sources_count*multigen_depth ({rsc}*{mgd}={rsc * mgd}) in fixture"
@@ -1676,11 +1675,11 @@ def validate_commercial_sections(
                         errors.append("roi_benchmark.summary.pricing.cached_input_usd_per_1m_tokens cannot exceed input_usd_per_1m_tokens")
                     pricing_rates = parsed_rates
 
-            # 2. Verify total_telemetry_records == matched_tasks_per_arm * 3 >= 90 (Mutation #5)
+            # 2. Verify total_telemetry_records == matched_tasks_per_arm * 3 >= 90 (Mutation #5 & CP3D NEW-4)
             trc = summ.get("total_telemetry_records")
             if not is_bounded_int(trc, 90, MAX_SCENARIO_COUNT * 10):
                 errors.append(f"roi_benchmark.summary.total_telemetry_records must be >= 90, got {safe_repr(trc)}")
-            elif is_exact_int(mtpa) and trc != mtpa * 3:
+            elif is_bounded_int(mtpa, 30, MAX_SCENARIO_COUNT) and trc != mtpa * 3:
                 errors.append(f"roi_benchmark.summary.total_telemetry_records ({trc}) != matched_tasks_per_arm*3 ({mtpa * 3})")
 
             def check_arm_agg(arm_obj, label: str, min_tasks: int, expected_arm: str):
@@ -1790,6 +1789,12 @@ def validate_commercial_sections(
             ov_nm = check_arm_agg(summ.get("overall_no_memory"), "roi.overall_no_memory", 30, "no_memory")
             ov_fr = check_arm_agg(summ.get("overall_flat_rag"), "roi.overall_flat_rag", 30, "flat_rag")
             ov_hm = check_arm_agg(summ.get("overall_hive_mind"), "roi.overall_hive_mind", 30, "hive_mind")
+            if is_bounded_int(mtpa, 30, MAX_SCENARIO_COUNT):
+                for arm_label, arm_agg in (("overall_no_memory", ov_nm), ("overall_flat_rag", ov_fr), ("overall_hive_mind", ov_hm)):
+                    if arm_agg is not None and arm_agg["tasks"] != mtpa:
+                        errors.append(
+                            f"roi_benchmark.summary.{arm_label}.tasks_evaluated ({arm_agg['tasks']}) != roi_benchmark.matched_tasks_per_arm ({mtpa})"
+                        )
 
             # 4. Verify non-empty distinct required workflows & reconstruct overall sums + weighted latency!
             REQUIRED_ROI_WORKFLOWS = {

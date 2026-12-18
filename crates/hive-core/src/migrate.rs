@@ -28,6 +28,53 @@ pub fn contains_credential_or_private_key(text: &str) -> bool {
     credential_re().is_match(text)
 }
 
+/// Sanitizes single-line header/frontmatter metadata values so embedded newlines,
+/// quotes, or bracket/pipe delimiters cannot inject forged keys on export (CP3D NEW-1).
+fn sanitize_single_line_meta(val: &str, strip_brackets_pipes: bool) -> (String, bool) {
+    let mut out = String::with_capacity(val.len());
+    for ch in val.chars() {
+        match ch {
+            '\r' | '\n' | '\t' => out.push(' '),
+            '"' => out.push('\''),
+            '|' | '[' | ']' if strip_brackets_pipes => out.push('_'),
+            _ => out.push(ch),
+        }
+    }
+    let clean = out.trim().to_string();
+    let changed = clean != val;
+    (clean, changed)
+}
+
+/// Neutralizes block-boundary markers inside exported body text so raw content cannot
+/// split into forged sections or YAML frontmatter blocks on re-import (CP3D NEW-1).
+fn sanitize_export_body(body: &str, format: MigrationFormat) -> (String, bool) {
+    match format {
+        MigrationFormat::ClaudeCode => {
+            let mut changed = false;
+            let lines: Vec<String> = body
+                .lines()
+                .map(|line| {
+                    if line.trim_start().starts_with("## ") {
+                        changed = true;
+                        format!("> {line}")
+                    } else {
+                        line.to_string()
+                    }
+                })
+                .collect();
+            (lines.join("\n"), changed)
+        }
+        MigrationFormat::CursorRules => {
+            if body.contains("===MDC_BOUNDARY===") {
+                (body.replace("===MDC_BOUNDARY===", "[MDC_BOUNDARY]"), true)
+            } else {
+                (body.to_string(), false)
+            }
+        }
+        _ => (body.to_string(), false),
+    }
+}
+
 /// Scans the ENTIRE canonical serialized JSON of a `PortableEngramV1` (all textual fields,
 /// abstract_form, tags, provenance URI/location/author/source_id, edges, histories) for credentials.
 pub fn portable_engram_contains_credential(item: &PortableEngramV1) -> HiveResult<bool> {
@@ -303,16 +350,35 @@ pub fn export_memories_with_ceiling(
                         reason: "Claude Code markdown cannot retain per-event MemRL Q-value history".into(),
                     });
                 }
+                let (tag_clean, tag_ch) =
+                    sanitize_single_line_meta(e.tags.first().map(|s| s.as_str()).unwrap_or("memory"), true);
+                let (id_clean, id_ch) = sanitize_single_line_meta(&e.id, true);
+                let (src_clean, src_ch) = sanitize_single_line_meta(&e.provenance.source_id, true);
+                let (body_clean, body_ch) = sanitize_export_body(&e.content, MigrationFormat::ClaudeCode);
+                if tag_ch || id_ch || src_ch {
+                    lossy.push(MigrationLossyMapping {
+                        source_ref: e.id.clone(),
+                        field: "metadata_escaping".into(),
+                        reason: "Sanitized newlines/delimiters in Claude Code header metadata to prevent delimiter injection".into(),
+                    });
+                }
+                if body_ch {
+                    lossy.push(MigrationLossyMapping {
+                        source_ref: e.id.clone(),
+                        field: "content_delimiter_escaping".into(),
+                        reason: "Escaped embedded '## ' heading lines in Claude Code export body to prevent section-split injection".into(),
+                    });
+                }
                 out.push_str(&format!(
                     "## {} [id:{} | kind:{} | tier:{} | privacy:{} | importance:{} | source:{}]\n{}\n\n",
-                    e.tags.first().map(|s| s.as_str()).unwrap_or("memory"),
-                    e.id,
+                    tag_clean,
+                    id_clean,
                     e.kind.as_str(),
                     e.tier.as_str(),
                     p.privacy_tier.as_str(),
                     e.importance,
-                    e.provenance.source_id,
-                    e.content
+                    src_clean,
+                    body_clean
                 ));
             }
             out
@@ -343,16 +409,38 @@ pub fn export_memories_with_ceiling(
                 } else {
                     e.tags.join(", ")
                 };
+                let (desc_clean, desc_ch) = sanitize_single_line_meta(
+                    e.tags.first().map(|s| s.as_str()).unwrap_or("hive-rule"),
+                    false,
+                );
+                let (globs_clean, globs_ch) = sanitize_single_line_meta(&globs, false);
+                let (id_clean, id_ch) = sanitize_single_line_meta(&e.id, false);
+                let (src_clean, src_ch) = sanitize_single_line_meta(&e.provenance.source_id, false);
+                let (body_clean, body_ch) = sanitize_export_body(&e.content, MigrationFormat::CursorRules);
+                if desc_ch || globs_ch || id_ch || src_ch {
+                    lossy.push(MigrationLossyMapping {
+                        source_ref: e.id.clone(),
+                        field: "metadata_escaping".into(),
+                        reason: "Sanitized newlines/quotes in Cursor .mdc frontmatter metadata to prevent frontmatter injection".into(),
+                    });
+                }
+                if body_ch {
+                    lossy.push(MigrationLossyMapping {
+                        source_ref: e.id.clone(),
+                        field: "content_delimiter_escaping".into(),
+                        reason: "Neutralized embedded '===MDC_BOUNDARY===' marker in Cursor .mdc export body to prevent rule-split injection".into(),
+                    });
+                }
                 docs.push(format!(
                     "---\ndescription: \"{}\"\nglobs: \"{}\"\nalwaysApply: {}\nhive_id: \"{}\"\nkind: \"{}\"\nprivacy_tier: \"{}\"\nsource_id: \"{}\"\n---\n{}\n",
-                    e.tags.first().map(|s| s.as_str()).unwrap_or("hive-rule").replace('"', "'"),
-                    globs.replace('"', "'"),
+                    desc_clean,
+                    globs_clean,
                     always_apply,
-                    e.id,
+                    id_clean,
                     e.kind.as_str(),
                     p.privacy_tier.as_str(),
-                    e.provenance.source_id.replace('"', "'"),
-                    e.content
+                    src_clean,
+                    body_clean
                 ));
             }
             docs.join("\n===MDC_BOUNDARY===\n")
@@ -474,7 +562,8 @@ pub fn parse_migration_payload(
                 let digest = sha256_hex_str(&text);
                 let id = meta
                     .get("id")
-                    .cloned()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| format!("claude-{}", &digest[..16]));
                 let kind = meta
                     .get("kind")
@@ -567,12 +656,28 @@ pub fn parse_migration_payload(
                     current_body.clear();
                     current_meta.clear();
                     if let (Some(lb), Some(rb)) = (rest.find('['), rest.rfind(']')) {
-                        current_heading = rest[..lb].trim().to_string();
-                        for part in rest[lb + 1..rb].split('|') {
-                            if let Some((k, v)) = part.split_once(':') {
-                                current_meta
-                                    .insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                        if lb < rb {
+                            current_heading = rest[..lb].trim().to_string();
+                            for part in rest[lb + 1..rb].split('|') {
+                                if let Some((k, v)) = part.split_once(':') {
+                                    let key = k.trim().to_ascii_lowercase();
+                                    let val = v.trim().to_string();
+                                    if key == "privacy" {
+                                        current_meta
+                                            .entry(key)
+                                            .and_modify(|prev| {
+                                                let strictest = PrivacyTier::from_str_lossy(prev)
+                                                    .min(PrivacyTier::from_str_lossy(&val));
+                                                *prev = strictest.as_str().to_string();
+                                            })
+                                            .or_insert(val);
+                                    } else {
+                                        current_meta.entry(key).or_insert(val);
+                                    }
+                                }
                             }
+                        } else {
+                            current_heading = rest.trim().to_string();
                         }
                     } else {
                         current_heading = rest.trim().to_string();
@@ -616,10 +721,19 @@ pub fn parse_migration_payload(
                         let header = &after_start[..end_idx];
                         for line in header.lines() {
                             if let Some((k, v)) = line.split_once(':') {
-                                fm.insert(
-                                    k.trim().to_ascii_lowercase(),
-                                    v.trim().trim_matches('"').trim_matches('\'').to_string(),
-                                );
+                                let key = k.trim().to_ascii_lowercase();
+                                let val = v.trim().trim_matches('"').trim_matches('\'').to_string();
+                                if key == "privacy_tier" {
+                                    fm.entry(key)
+                                        .and_modify(|prev| {
+                                            let strictest = PrivacyTier::from_str_lossy(prev)
+                                                .min(PrivacyTier::from_str_lossy(&val));
+                                            *prev = strictest.as_str().to_string();
+                                        })
+                                        .or_insert(val);
+                                } else {
+                                    fm.entry(key).or_insert(val);
+                                }
                             }
                         }
                         after_start[end_idx + 4..].trim().to_string()
