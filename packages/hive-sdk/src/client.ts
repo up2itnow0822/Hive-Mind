@@ -28,6 +28,7 @@ import {
   MigrationImportRequest,
   NodeStatus,
   NodeStatusSchema,
+  PrivacyTier,
   RecallCoalition,
   RecallCoalitionSchema,
   ResolveContradictionRequest,
@@ -249,10 +250,16 @@ export class HiveClient {
     });
   }
 
-  async exportMigration(format: MigrationFormat = "hive_portable_v1"): Promise<Record<string, unknown>> {
+  async exportMigration(
+    format: MigrationFormat = "hive_portable_v1",
+    maxPrivacyTier?: PrivacyTier
+  ): Promise<Record<string, unknown>> {
     return this.requestJson("/v1/migrate/export", {
       method: "POST",
-      body: JSON.stringify({ format }),
+      body: JSON.stringify({
+        format,
+        ...(maxPrivacyTier ? { max_privacy_tier: maxPrivacyTier } : {}),
+      }),
     });
   }
 

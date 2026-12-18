@@ -1032,7 +1032,8 @@ async function main(): Promise<void> {
         console.log(JSON.stringify(await client.listMigrationJobs(), null, 2));
       } else if (sub === "export") {
         const format = (parsed.flags.get("--format") as MigrationFormat | undefined) ?? "hive_portable_v1";
-        const res = await client.exportMigration(format);
+        const ceiling = parsed.flags.get("--privacy-ceiling") as PrivacyTier | undefined;
+        const res = await client.exportMigration(format, ceiling);
         const outPath = parsed.flags.get("--out");
         if (outPath) {
           fs.writeFileSync(outPath, String(res.payload ?? ""), "utf8");
@@ -1082,7 +1083,7 @@ async function main(): Promise<void> {
     default: {
       console.log(
         [
-          "HIVE MIND CLI (v1.2.3)",
+          "HIVE MIND CLI (v1.2.4)",
           "Commands:",
           "  init [--port 7701] [--no-mcp]                  Start local-only hived & auto-wire AI clients (Claude/Grok/Cursor)",
           "  tour [--auto]                                  Run 60-second interactive first-run walkthrough",

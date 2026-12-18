@@ -1215,6 +1215,7 @@ def validate_commercial_sections(
     strict_v121 = ver_parts >= (1, 2, 1)
     strict_v122 = ver_parts >= (1, 2, 2)
     strict_v123 = ver_parts >= (1, 2, 3)
+    strict_v124 = ver_parts >= (1, 2, 4)
 
     # P1.1: Live 100k Server-Side Memory Inspection
     insp = data.get("inspection_100k")
@@ -1324,8 +1325,10 @@ def validate_commercial_sections(
         nc_corr = ca.get("no_conflict_correct")
         nc_spec = to_finite_float(ca.get("no_conflict_specificity"))
 
-        if not is_nonempty_str(cpath) or not cpath.endswith("conflicts_v1.2.0.json"):
-            errors.append(f"contradiction_audit.corpus_path must end with conflicts_v1.2.0.json, got {safe_repr(cpath)}")
+        if not is_nonempty_str(cpath) or normalize_manifest_key(cpath) != EXPECTED_CONFLICTS_KEY:
+            errors.append(
+                f"contradiction_audit.corpus_path must normalize to {EXPECTED_CONFLICTS_KEY!r}, got {safe_repr(cpath)}"
+            )
         if cmv is not True:
             errors.append("contradiction_audit.corpus_manifest_verified must be true")
         if not isinstance(csha, str) or len(csha) != 64:
@@ -1663,8 +1666,8 @@ def validate_commercial_sections(
                     "hive_infra_usd_per_1k_ops",
                 ):
                     pv = to_finite_float(pricing.get(pk))
-                    if pv is None or pv <= 0.0 or pv > 1000.0:
-                        errors.append(f"roi_benchmark.summary.pricing.{pk} must be in (0, 1000], got {safe_repr(pricing.get(pk))}")
+                    if pv is None or pv < 1e-9 or pv > 1000.0:
+                        errors.append(f"roi_benchmark.summary.pricing.{pk} must be in [1e-9, 1000], got {safe_repr(pricing.get(pk))}")
                         rates_ok = False
                     else:
                         parsed_rates[pk] = pv
@@ -1702,9 +1705,9 @@ def validate_commercial_sections(
                 cpst = to_finite_float(arm_obj.get("cost_per_successful_task_usd"))
                 tret = arm_obj.get("total_retries")
                 tin = arm_obj.get("total_input_tokens")
-                tcin = arm_obj.get("total_cached_input_tokens", 0)
+                tcin = arm_obj.get("total_cached_input_tokens")
                 tout = arm_obj.get("total_output_tokens")
-                temb = arm_obj.get("total_embedding_tokens", 0)
+                temb = arm_obj.get("total_embedding_tokens")
                 if (
                     None in (llm_c, op_c, tot_c, sr, lat_ms, cpst)
                     or not is_bounded_int(tret, 0, MAX_SCENARIO_COUNT * 100)
@@ -1713,20 +1716,33 @@ def validate_commercial_sections(
                     or not is_bounded_int(tout, 1, MAX_U64)
                     or not is_bounded_int(temb, 0, MAX_U64)
                 ):
-                    errors.append(f"{label} has missing/invalid numeric fields (including mean_latency_ms/total_retries/cost_per_successful_task_usd)")
+                    errors.append(f"{label} has missing/invalid numeric fields (including cached/embedding tokens, mean_latency_ms, total_retries, cost_per_successful_task_usd)")
                     return None
                 if llm_c < 0.0 or op_c < 0.0 or tot_c <= 0.0 or cpst < 0.0 or not (0.0 <= sr <= 1.0):
                     errors.append(f"{label} has out-of-range cost or success_rate")
+                    return None
+                if expected_arm == "no_memory" and op_c != 0.0:
+                    errors.append(f"{label}.hive_operating_cost_usd must be 0.0 for baseline arm 'no_memory', got {op_c}")
+                    return None
+                if expected_arm == "flat_rag":
+                    if strict_v124 and op_c != 0.0:
+                        errors.append(f"{label}.hive_operating_cost_usd must be 0.0 for baseline arm 'flat_rag', got {op_c}")
+                        return None
+                    if not strict_v124 and op_c > te * 0.0002 + 1e-9:
+                        errors.append(f"{label}.hive_operating_cost_usd ({op_c}) exceeds legacy flat_rag cap ({te * 0.0002})")
+                        return None
+                if expected_arm == "hive_mind" and op_c <= 0.0:
+                    errors.append(f"{label}.hive_operating_cost_usd must be > 0.0 for 'hive_mind' arm, got {op_c}")
                     return None
                 if not (0.0 < lat_ms <= 600_000.0):
                     errors.append(f"{label}.mean_latency_ms must be finite in (0, 600000], got {lat_ms}")
                     return None
                 if abs(sr - (ts / te)) > 1e-6:
                     errors.append(f"{label}.success_rate ({sr}) != tasks_succeeded/tasks_evaluated ({ts}/{te})")
-                if abs((llm_c + op_c) - tot_c) > 1e-4:
+                if not math.isfinite(llm_c + op_c) or abs((llm_c + op_c) - tot_c) > 1e-4:
                     errors.append(f"{label}.total_cost_usd ({tot_c}) != llm_cost_usd ({llm_c}) + hive_operating_cost_usd ({op_c})")
                 exp_cpst = (tot_c / ts) if ts > 0 else tot_c
-                if abs(cpst - exp_cpst) > 1e-4:
+                if not math.isfinite(exp_cpst) or abs(cpst - exp_cpst) > 1e-4:
                     errors.append(f"{label}.cost_per_successful_task_usd ({cpst}) != total_cost_usd/tasks_succeeded ({exp_cpst})")
                 if pricing_rates is not None:
                     exp_llm = (
@@ -1735,14 +1751,25 @@ def validate_commercial_sections(
                         + tout * pricing_rates["output_usd_per_1m_tokens"]
                         + temb * pricing_rates["embedding_usd_per_1m_tokens"]
                     ) / 1_000_000.0
-                    if abs(llm_c - exp_llm) > 1e-4:
+                    if not math.isfinite(exp_llm) or abs(llm_c - exp_llm) > 1e-4:
                         errors.append(f"{label}.llm_cost_usd ({llm_c}) disagrees with token×pricing recomputation ({exp_llm})")
-                    if expected_arm == "hive_mind" and op_c > 0.0:
-                        unit_op = pricing_rates["hive_infra_usd_per_1k_ops"] / 1000.0
-                        implied_ops = op_c / unit_op
-                        if implied_ops < te - 1e-6 or abs(implied_ops - round(implied_ops)) > 1e-3:
+                    if expected_arm == "hive_mind":
+                        try:
+                            unit_op = pricing_rates["hive_infra_usd_per_1k_ops"] / 1000.0
+                            if not math.isfinite(unit_op) or unit_op <= 0.0:
+                                raise ZeroDivisionError("unit_op underflowed to zero")
+                            implied_ops = op_c / unit_op
+                            if not math.isfinite(implied_ops) or implied_ops < te - 1e-6 or implied_ops > float(MAX_U64):
+                                errors.append(
+                                    f"{label}.hive_operating_cost_usd ({op_c}) yields invalid/out-of-range implied_ops ({implied_ops}) over {te} tasks"
+                                )
+                            elif abs(implied_ops - round(implied_ops)) > 1e-3:
+                                errors.append(
+                                    f"{label}.hive_operating_cost_usd ({op_c}) inconsistent with pricing.hive_infra_usd_per_1k_ops ({pricing_rates['hive_infra_usd_per_1k_ops']}) over {te} tasks (implied_ops={implied_ops:.4f})"
+                                )
+                        except (ZeroDivisionError, OverflowError, ValueError) as exc:
                             errors.append(
-                                f"{label}.hive_operating_cost_usd ({op_c}) inconsistent with pricing.hive_infra_usd_per_1k_ops ({pricing_rates['hive_infra_usd_per_1k_ops']}) over {te} tasks (implied_ops={implied_ops:.4f})"
+                                f"{label}.hive_operating_cost_usd ({op_c}) arithmetic overflow/underflow against hive_infra_usd_per_1k_ops ({pricing_rates['hive_infra_usd_per_1k_ops']}): {exc}"
                             )
                 return {
                     "tasks": te,
@@ -1805,7 +1832,7 @@ def validate_commercial_sections(
                     wf_red = to_finite_float(wf.get("net_cost_reduction_vs_no_memory_pct"))
                     wf_red_fr = to_finite_float(wf.get("net_cost_reduction_vs_flat_rag_pct"))
                     wf_qd = to_finite_float(wf.get("quality_delta_vs_no_memory_pp"))
-                    exp_wf_gross = wnm["tot"] - whm["llm"]
+                    exp_wf_gross = wnm["llm"] - whm["llm"]
                     exp_wf_net = wnm["tot"] - whm["tot"]
                     exp_wf_red = (exp_wf_net / wnm["tot"]) * 100.0 if wnm["tot"] > 0 else 0.0
                     exp_wf_red_fr = ((wfr["tot"] - whm["tot"]) / wfr["tot"]) * 100.0 if wfr["tot"] > 0 else 0.0
@@ -1869,12 +1896,12 @@ def validate_commercial_sections(
             if op_usd is None or op_usd <= 0.0:
                 errors.append(f"roi_benchmark hive_operating_cost_usd must be > 0, got {op_usd}")
             if ov_nm and ov_hm:
-                exp_gross = ov_nm["tot"] - ov_hm["llm"]
+                exp_gross = ov_nm["llm"] - ov_hm["llm"]
                 exp_net = ov_nm["tot"] - ov_hm["tot"]
                 exp_red = (exp_net / ov_nm["tot"]) * 100.0 if ov_nm["tot"] > 0 else 0.0
                 exp_qd = (ov_hm["sr"] - ov_nm["sr"]) * 100.0
                 if gross_sav is None or abs(gross_sav - exp_gross) > 1e-4:
-                    errors.append(f"roi.overall_gross_savings_usd ({gross_sav}) disagrees with no_mem.total - hive.llm ({exp_gross})")
+                    errors.append(f"roi.overall_gross_savings_usd ({gross_sav}) disagrees with no_mem.llm - hive.llm ({exp_gross})")
                 if net_sav is None or abs(net_sav - exp_net) > 1e-4:
                     errors.append(f"roi.overall_net_savings_usd ({net_sav}) disagrees with no_mem.total - hive.total ({exp_net})")
                 if gross_sav is not None and net_sav is not None and not (net_sav < gross_sav):

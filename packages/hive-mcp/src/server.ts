@@ -353,7 +353,7 @@ export class HiveMcpServer {
               },
               serverInfo: {
                 name: "hive-mind-mcp",
-                version: "1.2.3",
+                version: "1.2.4",
               },
             },
           };
@@ -655,7 +655,10 @@ export class HiveMcpServer {
         const action = String(args.action ?? "jobs");
         if (action === "jobs") return this.client.listMigrationJobs();
         if (action === "export") {
-          return this.client.exportMigration((args.format as MigrationFormat | undefined) ?? "hive_portable_v1");
+          return this.client.exportMigration(
+            (args.format as MigrationFormat | undefined) ?? "hive_portable_v1",
+            args.max_privacy_tier as PrivacyTier | undefined
+          );
         }
         if (action === "import") {
           return this.client.importMigration({

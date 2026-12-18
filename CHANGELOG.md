@@ -4,9 +4,28 @@ All notable changes to **HIVE MIND** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.2.3] - 2026-12-13 — Cross-Job Migration Ownership & Evidence Validator Closure (`B10`, `B01`, `B12`)
+## [1.2.4] - 2026-12-18 — Checkpoint #3C Security & Validator Closure (`F1`–`F5`, `C3`)
 
-Narrowly scoped corrective release addressing the 3 remaining Independent Evaluator Checkpoint #3B findings (`B10` cross-job migration data loss, `B01` commercial evidence false acceptances & malformed-type exception, and `B12` honest scope wording) while preserving all 7 historical immutable Releases (`v1.1.5`–`v1.2.2`, including `v1.2.2` ID `480711216`) untouched and keeping `v2.0.0` P2/Enterprise work on hold until Checkpoint #3C GO:
+Surgical corrective release closing all 6 verified findings uncovered by Independent Dual-Critic Checkpoint #3C (`F1`–`F5` Security Auditor + `C3` Code Critic) on published immutable Release `v1.2.3` (`2767763b`, PR #37, ID `480843222`, preserved unmodified; Code Critic `86/100` LGTM; published-binary harness `4/4` live interleaved migration scenarios & `8/8` immutable releases PASS):
+
+### Fixed & Hardened
+- **`F1` & `F2`/`C2` — ROI Arithmetic Overflow/Zero-Division, Baseline Operating Cost, Missing-Field & Manifest-Key Hardening (`scripts/{validate-evidence.py,test-evidence-validator.py}`, `crates/hive-bench/src/commercial_bench.rs`):**
+  - Eliminated uncaught `ZeroDivisionError` (`hive_infra_usd_per_1k_ops = 5e-324`) and `OverflowError` (`hive_operating_cost_usd = 1.7e308` -> `round(inf)`) in `validate-evidence.py` via bounded `[1e-9, 1000.0]` pricing ranges, finite `implied_ops <= MAX_U64`, and guarded arithmetic.
+  - Set `flat_rag` `hive_operating_cost_usd` to conservative `0.0` in `commercial_bench.rs` (preserving legacy `v1.2.0`–`v1.2.3` backward compatibility in `validate-evidence.py`), enforced `hive_operating_cost_usd == 0.0` on baseline arms (`no_memory` and `v1.2.4+` `flat_rag`), enforced strictly positive `hive_operating_cost_usd > 0.0` on EVERY individual `hive_mind` workflow arm (not only overall), fixed gross savings validation to `no_memory.llm_cost_usd - hive_mind.llm_cost_usd`, required explicit `total_cached_input_tokens` and `total_embedding_tokens` (no missing-as-zero), and enforced exact normalized manifest key `benchmarks/corpus/conflicts_v1.2.0.json` on `contradiction_audit.corpus_path`.
+  - Expanded `scripts/test-evidence-validator.py` to **`166` fixture checks** (`1` valid `v1.2.4` + `v1.1.8`–`v1.2.3` compat + `165` malformed permanently locking in all CP3C findings) + `127` property checks.
+- **`F3`/`C1` & `F4` — Canonical Trimmed Migration IDs & Ambiguity-Safe Legacy Backfill (`crates/hive-core/src/{migrate,store,commercial}.rs`):**
+  - Rejected untrimmed `engram.id` and `edge.target_id` in `validate_portable_bundle`, trimmed external importer IDs (`CursorRules`, `Mem0Jsonl`), and normalized `raw_id = item.id.trim()` across the entire `import_migration` loop with fail-closed `ok_or_else` instead of `.unwrap_or_else`, preventing whitespace-padded IDs from bypassing `migration_id_reservations` or breaking resume.
+  - Hardened `store.rs` `migration_ownership_v1` legacy backfill to fail closed on corrupt `migration_jobs.payload_json` and count ALL non-rolled-back job claimants per `eid`, only assigning `owner_migration_job_id` when a single unambiguous claimant exists (`owners.len() == 1`).
+- **`F5` — Symmetric `peer:` / Raw Source Revocation & Admission (`crates/hive-core/src/commercial.rs`):**
+  - Unified `revocation_identity_aliases(raw)` across both `is_source_or_peer_revoked` and `revoke_source` so revoking either `peer:<id>` or raw `<id>` symmetrically revokes and blocks matching `provenance.source_id` and `source_peer` in both forms.
+- **`C3` — End-to-End Export `--privacy-ceiling` & Portable Schema Doc Parity (`crates/hive-core/src/{migrate,commercial}.rs`, `crates/hive-node/src/api.rs`, `packages/hive-{sdk,cli,mcp}`, `docs/PORTABLE_FORMAT.md`):**
+  - Implemented `export_memories_with_ceiling` and `export_migration_with_ceiling` across all 4 export formats (`hive_portable_v1`, `claude_code`, `cursor_rules`, `mem0_jsonl`) wired through `POST /v1/migrate/export` (`max_privacy_tier` / `privacy_ceiling`), TypeScript SDK `exportMigration`, CLI `hive migrate export --privacy-ceiling`, and MCP `hive_migrate`, clamping exported `privacy_tier` downward with explicit `lossy_mappings`.
+  - Bounded portable edge weights to `[0.0, 2.0]` matching `link_engrams` and updated `docs/PORTABLE_FORMAT.md` schema snippet to match `PortableBundleV1` verbatim.
+  - Added permanent Rust unit (`v124_cp3c_whitespace_ids_ambiguous_legacy_backfill_symmetric_revocation_and_export_ceiling`) and authenticated HTTP regression coverage.
+
+## [1.2.3] - 2026-12-13 — Cross-Job Migration Ownership & Evidence Validator Closure (Published Immutable Release ID `480843222`; Checkpoint #3C: Code Critic 86/100 GO, Security Auditor 5 Findings Closed in `v1.2.4`)
+
+Published immutable release (`2767763b`, PR #37, exact-commit `main` CI `49167876836`, `Release Binaries` `49168268578`, `id=480843222`, `immutable: true`, preserved unmodified). Independently audited at Dual-Critic Checkpoint #3C (`eval_v1_2_3.md`: Code Critic `86/100` LGTM; published-binary harness `4/4` interleaved migration/rollback/cold-restart scenarios + `8/8` immutable releases + `18/18` probes PASS; Security Auditor uncovered 5 verified findings `F1`–`F5` + Code Critic `C3`, all closed in `v1.2.4`):
 
 ### Fixed & Hardened
 - **`B10` — Durable Cross-Job Migration Ownership Isolation, Insert-Only Persistence & Ownership-Safe Rollback (`crates/hive-core/src/{engram,store,node,commercial}.rs`, `crates/hive-node/src/api.rs`, `crates/hive-bench/src/{commercial_bench,main}.rs`):**

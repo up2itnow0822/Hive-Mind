@@ -1661,7 +1661,7 @@ pub fn bench_p1_4_roi_benchmark(quiet: bool) -> RoiBenchmarkReport {
             latency_ms: 2850.0 + (flat_retries as f64) * 1650.0,
             task_succeeded: flat_succeeded,
             llm_cost_usd: 0.0,
-            hive_operating_cost_usd: 0.00015,
+            hive_operating_cost_usd: 0.0,
             total_cost_usd: 0.0,
         })
         .unwrap();

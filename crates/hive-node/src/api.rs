@@ -815,6 +815,8 @@ async fn record_roi_telemetry(
 struct MigrateExportReq {
     #[serde(default = "default_portable_format")]
     format: MigrationFormat,
+    #[serde(default, alias = "privacy_ceiling")]
+    max_privacy_tier: Option<hive_core::PrivacyTier>,
 }
 
 fn default_portable_format() -> MigrationFormat {
@@ -827,7 +829,7 @@ async fn migrate_export(
 ) -> Result<Json<MigrationExportResponse>, (StatusCode, String)> {
     let node = state.node.read().await;
     let res = node
-        .export_migration(req.format)
+        .export_migration_with_ceiling(req.format, req.max_privacy_tier)
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     Ok(Json(res))
 }
@@ -3727,6 +3729,28 @@ mod tests {
             .unwrap();
         assert_eq!(fts_after["total_matching"].as_u64(), Some(1));
         assert_eq!(fts_after["items"][0]["id"].as_str(), Some(b_id.as_str()));
+
+        // Verify v1.2.4 HTTP export privacy_ceiling alias & max_privacy_tier clamp downward!
+        let exp_clamped: serde_json::Value = client
+            .post(format!("{base3}/v1/migrate/export"))
+            .header(header::AUTHORIZATION, &auth)
+            .json(&serde_json::json!({
+                "format": "hive_portable_v1",
+                "privacy_ceiling": "local_only"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let exp_bundle: hive_core::PortableBundleV1 =
+            serde_json::from_str(exp_clamped["payload"].as_str().unwrap()).unwrap();
+        assert!(!exp_bundle.engrams.is_empty());
+        assert!(exp_bundle
+            .engrams
+            .iter()
+            .all(|e| e.privacy_tier == hive_core::PrivacyTier::LocalOnly));
 
         srv3.abort();
         let _ = std::fs::remove_dir_all(&dir);

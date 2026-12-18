@@ -615,7 +615,12 @@ impl HiveStore {
             .map_err(|e| HiveError::Storage(e.to_string()))?;
         }
 
-        // Idempotent v1.2.3 migration ownership & durable ID reservation backfill.
+        // Idempotent v1.2.3/v1.2.4 migration ownership & durable ID reservation backfill (F4 closure):
+        // - Fails closed on corrupt/unparseable `migration_jobs.payload_json` rows.
+        // - Counts ALL non-rolled-back claimants per engram ID before updating `engrams`:
+        //   ONLY backfills `owner_migration_job_id` when an engram has a UNIQUE claimant (leaving
+        //   multi-claimant legacy rows `NULL` so an older superseded job can NEVER steal ownership
+        //   of a newer job's live engram and delete it on rollback).
         let mig_own_ver: i64 = tx2
             .query_row(
                 "SELECT version FROM schema_migrations WHERE name = 'migration_ownership_v1'",
@@ -628,31 +633,47 @@ impl HiveStore {
         if mig_own_ver < 1 {
             let legacy_jobs: Vec<MigrationJobRecord> = {
                 let mut stmt = tx2
-                    .prepare("SELECT payload_json FROM migration_jobs ORDER BY updated_at ASC")
+                    .prepare("SELECT job_id, payload_json FROM migration_jobs ORDER BY updated_at ASC")
                     .map_err(|e| HiveError::Storage(e.to_string()))?;
                 let iter = stmt
-                    .query_map([], |r| r.get::<_, String>(0))
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
                     .map_err(|e| HiveError::Storage(e.to_string()))?;
                 let mut out = Vec::new();
-                for raw in iter {
-                    let s = raw.map_err(|e| HiveError::Storage(e.to_string()))?;
-                    if let Ok(j) = serde_json::from_str::<MigrationJobRecord>(&s) {
-                        out.push(j);
-                    }
+                for row in iter {
+                    let (jid, s) = row.map_err(|e| HiveError::Storage(e.to_string()))?;
+                    let j: MigrationJobRecord = serde_json::from_str(&s).map_err(|e| {
+                        HiveError::Storage(format!(
+                            "corrupt/malformed historical migration_jobs JSON for job_id '{jid}': {e}"
+                        ))
+                    })?;
+                    out.push(j);
                 }
                 out
             };
+            let mut claimants: std::collections::HashMap<String, std::collections::HashSet<String>> =
+                std::collections::HashMap::new();
             for job in &legacy_jobs {
                 if job.status == "in_progress" || job.status == "completed" {
                     for eid in &job.imported_engram_ids {
-                        tx2.execute(
-                            "UPDATE engrams SET owner_migration_job_id = ?1
-                             WHERE id = ?2 AND owner_migration_job_id IS NULL",
-                            params![job.job_id, eid],
-                        )
-                        .map_err(|e| HiveError::Storage(e.to_string()))?;
+                        claimants
+                            .entry(eid.clone())
+                            .or_default()
+                            .insert(job.job_id.clone());
                     }
                 }
+            }
+            for (eid, owners) in &claimants {
+                if owners.len() == 1 {
+                    let unique_job_id = owners.iter().next().unwrap();
+                    tx2.execute(
+                        "UPDATE engrams SET owner_migration_job_id = ?1
+                         WHERE id = ?2 AND owner_migration_job_id IS NULL",
+                        params![unique_job_id, eid],
+                    )
+                    .map_err(|e| HiveError::Storage(e.to_string()))?;
+                }
+            }
+            for job in &legacy_jobs {
                 if job.status == "in_progress" {
                     for assigned_id in job.id_mappings.values() {
                         let foreign_owner: Option<Option<String>> = tx2
