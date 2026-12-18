@@ -120,6 +120,12 @@ pub fn validate_portable_bundle(bundle: &PortableBundleV1) -> HiveResult<()> {
                 "portable engram missing required id or content".into(),
             ));
         }
+        if e.id != e.id.trim() {
+            return Err(HiveError::InvalidTransition(format!(
+                "portable engram id '{}' must not have leading or trailing whitespace",
+                e.id
+            )));
+        }
         if !seen_ids.insert(e.id.as_str()) {
             return Err(HiveError::InvalidTransition(format!(
                 "duplicate engram id '{}' inside portable bundle",
@@ -145,7 +151,11 @@ pub fn validate_portable_bundle(bundle: &PortableBundleV1) -> HiveResult<()> {
             )));
         }
         for ed in &e.edges {
-            if ed.target_id.trim().is_empty() || !ed.weight.is_finite() || ed.weight < 0.0 {
+            if ed.target_id.trim().is_empty()
+                || ed.target_id != ed.target_id.trim()
+                || !ed.weight.is_finite()
+                || !(0.0..=2.0).contains(&ed.weight)
+            {
                 return Err(HiveError::InvalidTransition(format!(
                     "engram '{}' carries invalid edge to '{}' (weight={})",
                     e.id, ed.target_id, ed.weight
@@ -179,6 +189,18 @@ pub fn export_memories(
     contradictions: &[ContradictionResolution],
     format: MigrationFormat,
 ) -> HiveResult<MigrationExportResponse> {
+    export_memories_with_ceiling(node_id, engrams, contradictions, format, None)
+}
+
+/// Exports eligible memories while optionally enforcing a non-widening `max_privacy_tier`
+/// ceiling (clamping broader tiers downward and recording explicit `lossy_mappings`).
+pub fn export_memories_with_ceiling(
+    node_id: &str,
+    engrams: &[&EngramActor],
+    contradictions: &[ContradictionResolution],
+    format: MigrationFormat,
+    max_privacy_tier: Option<PrivacyTier>,
+) -> HiveResult<MigrationExportResponse> {
     let mut eligible: Vec<(&EngramActor, PortableEngramV1)> = Vec::new();
     let mut excluded = 0usize;
     let mut lossy = Vec::new();
@@ -188,7 +210,21 @@ pub fn export_memories(
             excluded += 1;
             continue;
         }
-        let portable = engram_to_portable(e);
+        let mut portable = engram_to_portable(e);
+        if let Some(ceiling) = max_privacy_tier {
+            if portable.privacy_tier > ceiling {
+                lossy.push(MigrationLossyMapping {
+                    source_ref: e.id.clone(),
+                    field: "privacy_tier".into(),
+                    reason: format!(
+                        "clamped exported privacy_tier from '{}' down to ceiling '{}' (non-widening)",
+                        portable.privacy_tier.as_str(),
+                        ceiling.as_str()
+                    ),
+                });
+                portable.privacy_tier = ceiling;
+            }
+        }
         if portable_engram_contains_credential(&portable)? {
             excluded += 1;
             lossy.push(MigrationLossyMapping {
@@ -252,7 +288,7 @@ pub fn export_memories(
                 });
             }
             let mut out = String::from("# CLAUDE.md — Exported HIVE MIND Project Memory\n\n");
-            for (e, _) in &eligible {
+            for (e, p) in &eligible {
                 if !e.edges.is_empty() {
                     lossy.push(MigrationLossyMapping {
                         source_ref: e.id.clone(),
@@ -273,7 +309,7 @@ pub fn export_memories(
                     e.id,
                     e.kind.as_str(),
                     e.tier.as_str(),
-                    e.privacy_tier.as_str(),
+                    p.privacy_tier.as_str(),
                     e.importance,
                     e.provenance.source_id,
                     e.content
@@ -293,7 +329,7 @@ pub fn export_memories(
                 });
             }
             let mut docs = Vec::with_capacity(eligible.len());
-            for (e, _) in &eligible {
+            for (e, p) in &eligible {
                 if !e.edges.is_empty() {
                     lossy.push(MigrationLossyMapping {
                         source_ref: e.id.clone(),
@@ -314,7 +350,7 @@ pub fn export_memories(
                     always_apply,
                     e.id,
                     e.kind.as_str(),
-                    e.privacy_tier.as_str(),
+                    p.privacy_tier.as_str(),
                     e.provenance.source_id.replace('"', "'"),
                     e.content
                 ));
@@ -333,7 +369,7 @@ pub fn export_memories(
                 });
             }
             let mut lines = Vec::with_capacity(eligible.len());
-            for (e, _) in &eligible {
+            for (e, p) in &eligible {
                 if !e.edges.is_empty() {
                     lossy.push(MigrationLossyMapping {
                         source_ref: e.id.clone(),
@@ -351,7 +387,7 @@ pub fn export_memories(
                     "metadata": {
                         "kind": e.kind.as_str(),
                         "tier": e.tier.as_str(),
-                        "privacy_tier": e.privacy_tier.as_str(),
+                        "privacy_tier": p.privacy_tier.as_str(),
                         "importance": e.importance,
                         "source_id": e.provenance.source_id,
                         "content_digest": e.provenance.content_digest,
@@ -600,7 +636,8 @@ pub fn parse_migration_payload(
                 let digest = sha256_hex_str(&body);
                 let id = fm
                     .get("hive_id")
-                    .cloned()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| format!("cursor-{}", &digest[..16]));
                 let always_apply = fm
                     .get("alwaysapply")
@@ -740,7 +777,8 @@ pub fn parse_migration_payload(
                 let src_id = row
                     .get("id")
                     .and_then(|v| v.as_str())
-                    .map(|s| s.to_string())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| format!("mem0-{}", &digest[..16]));
                 let meta = row.get("metadata").and_then(|v| v.as_object());
                 let kind = meta

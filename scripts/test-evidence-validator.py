@@ -738,6 +738,16 @@ def run_all_adversarial_mutations(valid_data: dict, ver: str, manifest: dict, co
             add("v1.2.3 P1.5: interleaved_cross_job_isolated = False", lambda d: d["migration_audit"].__setitem__("interleaved_cross_job_isolated", False))
             add("v1.2.3 P1.5: interleaved_reverse_rollback_verified = False", lambda d: d["migration_audit"].__setitem__("interleaved_reverse_rollback_verified", False))
             add("v1.2.3 P1.5: out_of_band_conflict_rejected = False", lambda d: d["migration_audit"].__setitem__("out_of_band_conflict_rejected", False))
+            # --- ALL Checkpoint #3C Independent Security & Code Critic Regressions (F1, F2, C2) ---
+            add("CP3C F1a: pricing.hive_infra_usd_per_1k_ops = 5e-324 (must reject without ZeroDivisionError)", lambda d: d["roi_benchmark"]["summary"]["pricing"].__setitem__("hive_infra_usd_per_1k_ops", 5e-324))
+            add("CP3C F1b: overall_hive_mind.hive_operating_cost_usd = 1.7e308 (must reject without OverflowError)", lambda d: d["roi_benchmark"]["summary"]["overall_hive_mind"].__setitem__("hive_operating_cost_usd", 1.7e308))
+            add("CP3C F1c: paired pricing=1e-300 + op_c=1e100 overflow (must reject cleanly)", lambda d: (d["roi_benchmark"]["summary"]["pricing"].__setitem__("hive_infra_usd_per_1k_ops", 1e-300), d["roi_benchmark"]["summary"]["workflows"][0]["hive_mind"].__setitem__("hive_operating_cost_usd", 1e100)))
+            add("CP3C F2a: fabricated non-zero no_memory.hive_operating_cost_usd", lambda d: (d["roi_benchmark"]["summary"]["overall_no_memory"].__setitem__("hive_operating_cost_usd", 30.0), d["roi_benchmark"]["summary"]["overall_no_memory"].__setitem__("total_cost_usd", d["roi_benchmark"]["summary"]["overall_no_memory"]["llm_cost_usd"] + 30.0)))
+            add("CP3C F2b: fabricated non-zero flat_rag.hive_operating_cost_usd", lambda d: d["roi_benchmark"]["summary"]["workflows"][0]["flat_rag"].__setitem__("hive_operating_cost_usd", 1.0))
+            add("CP3C F2c: zero hive_operating_cost_usd on individual hive_mind workflow", lambda d: d["roi_benchmark"]["summary"]["workflows"][0]["hive_mind"].__setitem__("hive_operating_cost_usd", 0.0))
+            add("CP3C C2a: omitted total_cached_input_tokens on ROI arm (no missing-as-zero)", lambda d: d["roi_benchmark"]["summary"]["overall_no_memory"].pop("total_cached_input_tokens", None))
+            add("CP3C C2b: omitted total_embedding_tokens on ROI arm (no missing-as-zero)", lambda d: d["roi_benchmark"]["summary"]["overall_no_memory"].pop("total_embedding_tokens", None))
+            add("CP3C C2c: spoofed contradiction_audit.corpus_path prefix /evil/conflicts_v1.2.0.json", lambda d: d["contradiction_audit"].__setitem__("corpus_path", "/evil/conflicts_v1.2.0.json"))
 
     results = []
     for name, mutated in cases:
@@ -884,16 +894,16 @@ def main():
     benchmarks_dir = os.path.join(REPO_ROOT, "benchmarks")
     manifest = mod.load_manifest(os.path.join(benchmarks_dir, "MANIFEST.sha256"))
     corpus_specs = mod.load_corpus_specs(benchmarks_dir, manifest)
-    base = make_valid_fixture(manifest, corpus_specs, "1.2.3")
+    base = make_valid_fixture(manifest, corpus_specs, "1.2.4")
 
-    results = run_all_adversarial_mutations(base, "1.2.3", manifest, corpus_specs)
+    results = run_all_adversarial_mutations(base, "1.2.4", manifest, corpus_specs)
     total_checks = 1 + len(results)
-    errs = mod.validate_evidence(base, "1.2.3", manifest, 100_000, corpus_specs=corpus_specs, expected_queries=200)
-    assert errs == [], f"Valid v1.2.3 fixture failed: {errs}"
-    print(f"[1/{total_checks} PASS] Valid complete consistent v1.2.3 fixture accepted (31 canonical gates)")
+    errs = mod.validate_evidence(base, "1.2.4", manifest, 100_000, corpus_specs=corpus_specs, expected_queries=200)
+    assert errs == [], f"Valid v1.2.4 fixture failed: {errs}"
+    print(f"[1/{total_checks} PASS] Valid complete consistent v1.2.4 fixture accepted (31 canonical gates)")
 
-    # Confirm backward-compatibility with historical v1.1.8 (22 gates), v1.2.0, v1.2.1 & v1.2.2 (31 gates) formats
-    for hist_ver in ("1.1.8", "1.2.0", "1.2.1", "1.2.2"):
+    # Confirm backward-compatibility with historical v1.1.8 (22 gates), v1.2.0–v1.2.3 (31 gates) formats
+    for hist_ver in ("1.1.8", "1.2.0", "1.2.1", "1.2.2", "1.2.3"):
         hist_base = make_valid_fixture(manifest, corpus_specs, hist_ver)
         hist_errs = mod.validate_evidence(hist_base, hist_ver, manifest, 100_000, corpus_specs=corpus_specs, expected_queries=200)
         assert hist_errs == [], f"Backward-compatible v{hist_ver} fixture failed: {hist_errs}"
@@ -902,9 +912,9 @@ def main():
         assert len(mut_errs) > 0, f"Malformed fixture #{idx-1} ('{name}') WAS INCORRECTLY ACCEPTED!"
         print(f"[{idx}/{total_checks} PASS] Malformed #{idx-1}: {name} rejected ({len(mut_errs)} err)")
 
-    prop_count = run_invariant_property_tests(base, "1.2.3", manifest, corpus_specs)
+    prop_count = run_invariant_property_tests(base, "1.2.4", manifest, corpus_specs)
     print(
-        f"ALL {total_checks} FIXTURE CHECKS (1 valid v1.2.3 + v1.1.8/v1.2.0/v1.2.1/v1.2.2 compat + {len(results)} malformed) + "
+        f"ALL {total_checks} FIXTURE CHECKS (1 valid v1.2.4 + v1.1.8-v1.2.3 compat + {len(results)} malformed) + "
         f"{prop_count} INVARIANT/BOUNDARY/TYPE-SAFETY PROPERTY CHECKS PASSED!"
     )
 

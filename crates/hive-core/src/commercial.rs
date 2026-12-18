@@ -5,7 +5,7 @@ use crate::contradiction::{classify_conflict_pair, ConflictAssessment};
 use crate::embeddings::{cosine_f32, QuantizedVec};
 use crate::engram::{sha256_hex_str, EngramActor};
 use crate::migrate::{
-    contradiction_contains_credential, export_memories, parse_migration_payload,
+    contradiction_contains_credential, parse_migration_payload,
     portable_engram_contains_credential,
 };
 use crate::node::{HiveNode, IngestRequest};
@@ -1100,35 +1100,45 @@ impl HiveNode {
     // P1.3: Source Citations, Provenance Chains & Transitive Source Revocation
     // =========================================================================
 
+    /// Returns all canonical identity aliases for a source/peer identifier (`trimmed`, bare
+    /// without `"peer:"`, and prefixed `"peer:<bare>"`) so revocation checks are strictly
+    /// symmetric across `source_id` and `source_peer` (B05 / F5 closure).
+    fn revocation_identity_aliases(raw: &str) -> Vec<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Vec::new();
+        }
+        let mut out = vec![trimmed.to_string()];
+        if let Some(bare) = trimmed.strip_prefix("peer:") {
+            if !bare.is_empty() && !out.iter().any(|x| x == bare) {
+                out.push(bare.to_string());
+            }
+        } else {
+            let prefixed = format!("peer:{trimmed}");
+            if !out.iter().any(|x| x == &prefixed) {
+                out.push(prefixed);
+            }
+        }
+        out
+    }
+
     /// Returns the matching revoked identifier if `source_id` or `source_peer` (in either
-    /// bare `<peer>` or canonical `peer:<peer>` form) has been revoked (B05 closure).
+    /// bare `<peer>` or canonical `peer:<peer>` form) has been revoked (B05 / F5 closure).
     pub(crate) fn is_source_or_peer_revoked(
         &self,
         source_id: &str,
         source_peer: Option<&str>,
     ) -> Option<String> {
-        let sid = source_id.trim();
-        if !sid.is_empty() {
-            if self.revoked_sources.contains_key(sid) {
-                return Some(sid.to_string());
-            }
-            if let Some(bare) = sid.strip_prefix("peer:") {
-                if self.revoked_sources.contains_key(bare) {
-                    return Some(bare.to_string());
-                }
+        for cand in Self::revocation_identity_aliases(source_id) {
+            if self.revoked_sources.contains_key(&cand) {
+                return Some(cand);
             }
         }
-        if let Some(sp) = source_peer.map(str::trim).filter(|s| !s.is_empty()) {
-            if self.revoked_sources.contains_key(sp) {
-                return Some(sp.to_string());
-            }
-            let prefixed = if sp.starts_with("peer:") {
-                sp.to_string()
-            } else {
-                format!("peer:{sp}")
-            };
-            if self.revoked_sources.contains_key(&prefixed) {
-                return Some(prefixed);
+        if let Some(sp) = source_peer {
+            for cand in Self::revocation_identity_aliases(sp) {
+                if self.revoked_sources.contains_key(&cand) {
+                    return Some(cand);
+                }
             }
         }
         None
@@ -1390,24 +1400,22 @@ impl HiveNode {
         }
         let now = now_unix_secs();
 
-        // 1. Seed with all primary engrams matching this source_id OR peer identity (bare or peer: prefixed)
-        let sid_bare = sid.strip_prefix("peer:").unwrap_or(sid);
-        let sid_prefixed = format!("peer:{sid_bare}");
+        // 1. Seed with all primary engrams matching ANY symmetric alias of `sid` across
+        //    both `provenance.source_id` and `source_peer` (bare or `peer:` prefixed) (F5 closure).
+        let target_aliases: HashSet<String> =
+            Self::revocation_identity_aliases(sid).into_iter().collect();
         let primary_set: HashSet<String> = self
             .engrams
             .values()
             .filter(|e| {
-                e.provenance.source_id == sid
-                    || e.provenance.source_id == sid_prefixed
-                    || (sid.starts_with("peer:") && e.provenance.source_id == sid_bare)
-                    || e.source_peer
-                        .as_deref()
-                        .map(str::trim)
-                        .is_some_and(|sp| {
-                            sp == sid
-                                || sp == sid_bare
-                                || format!("peer:{sp}") == sid
-                        })
+                Self::revocation_identity_aliases(&e.provenance.source_id)
+                    .iter()
+                    .any(|a| target_aliases.contains(a))
+                    || e.source_peer.as_deref().is_some_and(|sp| {
+                        Self::revocation_identity_aliases(sp)
+                            .iter()
+                            .any(|a| target_aliases.contains(a))
+                    })
             })
             .map(|e| e.id.clone())
             .collect();
@@ -1775,10 +1783,24 @@ impl HiveNode {
     // =========================================================================
 
     pub fn export_migration(&self, format: MigrationFormat) -> HiveResult<MigrationExportResponse> {
+        self.export_migration_with_ceiling(format, None)
+    }
+
+    pub fn export_migration_with_ceiling(
+        &self,
+        format: MigrationFormat,
+        max_privacy_tier: Option<PrivacyTier>,
+    ) -> HiveResult<MigrationExportResponse> {
         let all_engrams: Vec<&EngramActor> = self.engrams.values().collect();
         let all_contradictions: Vec<ContradictionResolution> =
             self.contradictions.values().cloned().collect();
-        export_memories(&self.node_id, &all_engrams, &all_contradictions, format)
+        crate::migrate::export_memories_with_ceiling(
+            &self.node_id,
+            &all_engrams,
+            &all_contradictions,
+            format,
+            max_privacy_tier,
+        )
     }
 
     pub fn import_migration(&mut self, req: MigrationImportRequest) -> HiveResult<MigrationJobRecord> {
@@ -2124,26 +2146,27 @@ impl HiveNode {
                 }
             }
 
-            // 5. Duplicate detection & idempotent re-import
+            // 5. Duplicate detection & idempotent re-import (consistently trimmed raw_id — F3/C1 closure)
+            let raw_id = item.id.trim().to_string();
             let digest = if item.provenance.content_digest.is_empty() {
                 sha256_hex_str(&item.content)
             } else {
                 item.provenance.content_digest.clone()
             };
             let dup_key = (digest.clone(), item.provenance.source_id.clone());
-            let exact_id_dup = !item.id.trim().is_empty()
+            let exact_id_dup = !raw_id.is_empty()
                 && self
                     .engrams
-                    .get(&item.id)
+                    .get(&raw_id)
                     .is_some_and(|ex| ex.deleted_at.is_none() && ex.provenance.content_digest == digest);
             let external_dup = req.format != MigrationFormat::HivePortableV1
                 && existing_digest_keys.contains(&dup_key);
             if exact_id_dup || external_dup {
                 job.skipped_duplicates += 1;
-                if !item.id.trim().is_empty() {
+                if !raw_id.is_empty() {
                     job.id_mappings
-                        .entry(item.id.clone())
-                        .or_insert_with(|| item.id.clone());
+                        .entry(raw_id.clone())
+                        .or_insert_with(|| raw_id.clone());
                 }
                 continue;
             }
@@ -2151,11 +2174,12 @@ impl HiveNode {
                 existing_digest_keys.insert(dup_key);
             }
 
-            let assigned_id = if !item.id.trim().is_empty() {
-                complete_id_map
-                    .get(&item.id)
-                    .cloned()
-                    .unwrap_or_else(|| item.id.clone())
+            let assigned_id = if !raw_id.is_empty() {
+                complete_id_map.get(&raw_id).cloned().ok_or_else(|| {
+                    HiveError::Security(format!(
+                        "migration job '{job_id}' missing immutable destination binding for record #{idx} ('{raw_id}')"
+                    ))
+                })?
             } else {
                 loop {
                     let cand = format!("mig-{}", uuid::Uuid::new_v4());
@@ -2189,8 +2213,8 @@ impl HiveNode {
                     "migration job '{job_id}' encountered duplicate conflicting destination engram ID '{assigned_id}' within the same batch"
                 )));
             }
-            if !item.id.trim().is_empty() {
-                job.id_mappings.insert(item.id.clone(), assigned_id.clone());
+            if !raw_id.is_empty() {
+                job.id_mappings.insert(raw_id, assigned_id.clone());
             }
 
             job.imported_count += 1;
@@ -4558,6 +4582,170 @@ mod tests {
                 .any(|e| e.target_id == a.id)
         );
         assert_eq!(reopened.engrams[&base_sup_owner.id].superseded_by, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v124_cp3c_whitespace_ids_ambiguous_legacy_backfill_symmetric_revocation_and_export_ceiling() {
+        let dir = std::env::temp_dir().join(format!("hive-v124-cp3c-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. F3/C1: Whitespace-padded Mem0 IDs trim cleanly, obey active reservations, and resume cleanly
+        let db1 = dir.join("ws.db");
+        let mut n1 = HiveNode::open_persistent("ws-node", &db1).unwrap();
+        let pa = concat!(
+            "{\"id\":\"probe-first\",\"memory\":\"A1 trees\",\"categories\":[\"a\"]}\n",
+            "{\"id\":\" probe-next \",\"memory\":\"A2 routes\",\"categories\":[\"a\"]}"
+        );
+        let pb = "{\"id\":\" probe-next \",\"memory\":\"B2 ocean\",\"categories\":[\"b\"]}";
+        let ja1 = n1
+            .import_migration(MigrationImportRequest {
+                format: MigrationFormat::Mem0Jsonl,
+                payload: pa.into(),
+                dry_run: false,
+                max_privacy_tier: None,
+                resume_job_id: Some("ws-a".into()),
+                resume_offset: Some(0),
+                max_items_per_batch: Some(1),
+                actor: Some("tester".into()),
+            })
+            .unwrap();
+        assert_eq!(ja1.status, "in_progress");
+        assert_eq!(n1.migration_reservations.get("probe-next").map(String::as_str), Some("ws-a"));
+
+        let jb = n1
+            .import_migration(MigrationImportRequest {
+                format: MigrationFormat::Mem0Jsonl,
+                payload: pb.into(),
+                dry_run: false,
+                max_privacy_tier: None,
+                resume_job_id: Some("ws-b".into()),
+                resume_offset: Some(0),
+                max_items_per_batch: Some(1),
+                actor: Some("tester".into()),
+            })
+            .unwrap();
+        let b_id = jb.id_mappings["probe-next"].clone();
+        assert_ne!(b_id, "probe-next", "competing job must remap away from trimmed reservation");
+        assert!(!n1.engrams.contains_key(" probe-next "), "untrimmed ID must never bypass reservation");
+
+        let ja2 = n1
+            .import_migration(MigrationImportRequest {
+                format: MigrationFormat::Mem0Jsonl,
+                payload: pa.into(),
+                dry_run: false,
+                max_privacy_tier: None,
+                resume_job_id: Some("ws-a".into()),
+                resume_offset: Some(1),
+                max_items_per_batch: Some(1),
+                actor: Some("tester".into()),
+            })
+            .unwrap();
+        assert_eq!(ja2.status, "completed");
+        assert_eq!(n1.engrams["probe-next"].content, "A2 routes");
+        assert_eq!(n1.engrams[&b_id].content, "B2 ocean");
+
+        // 2. F5: Symmetric peer/source revocation in BOTH directions!
+        let db2 = dir.join("sym.db");
+        let mut n2 = HiveNode::open_persistent("sym-node", &db2).unwrap();
+        n2.revoke_source("peer:rogue-a", "compromised", "sec").unwrap();
+        // Bare source_id matching revoked "peer:rogue-a" MUST be rejected!
+        let rej_bare_sid = n2.ingest(IngestRequest {
+            content: "Attempt via bare source_id".into(),
+            provenance: Some(ProvenanceInput {
+                source_id: Some("rogue-a".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        assert!(rej_bare_sid.is_err(), "bare source_id must match revoked peer:rogue-a");
+
+        n2.revoke_source("rogue-b", "compromised", "sec").unwrap();
+        // Prefixed source_peer "peer:rogue-b" matching revoked bare "rogue-b" MUST be rejected!
+        let rej_pref_sp = n2.ingest(IngestRequest {
+            content: "Attempt via prefixed source_peer".into(),
+            source_peer: Some("peer:rogue-b".into()),
+            provenance: Some(ProvenanceInput {
+                source_id: Some("doc:benign".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        assert!(rej_pref_sp.is_err(), "peer:rogue-b source_peer must match revoked bare rogue-b");
+
+        // 3. C3: export_migration_with_ceiling clamps privacy_tier downward & logs lossy_mappings!
+        let db3 = dir.join("ceil.db");
+        let mut n3 = HiveNode::open_persistent("ceil-node", &db3).unwrap();
+        n3.ingest(IngestRequest {
+            content: "Shareable architecture note".into(),
+            tier: MemoryTier::Long,
+            privacy_tier: PrivacyTier::FederatedSkill,
+            ..Default::default()
+        })
+        .unwrap();
+        let exp = n3
+            .export_migration_with_ceiling(MigrationFormat::HivePortableV1, Some(PrivacyTier::LocalOnly))
+            .unwrap();
+        let parsed: crate::types::PortableBundleV1 = serde_json::from_str(&exp.payload).unwrap();
+        assert_eq!(parsed.engrams[0].privacy_tier, PrivacyTier::LocalOnly);
+        assert!(exp.lossy_mappings.iter().any(|m| m.field == "privacy_tier"));
+
+        // 4. F4: Ambiguous legacy multi-claimant migration_ownership_v1 backfill leaves owner NULL so old job cannot delete newer job's live row!
+        let db4 = dir.join("legacy.db");
+        {
+            let mut n4 = HiveNode::open_persistent("legacy-node", &db4).unwrap();
+            let e = n4
+                .ingest(IngestRequest {
+                    content: "Live record written by newer job-2".into(),
+                    ..Default::default()
+                })
+                .unwrap();
+            let shared_id = e.id.clone();
+            let mk_job = |jid: &str, ts: i64| MigrationJobRecord {
+                job_id: jid.into(),
+                format: MigrationFormat::Mem0Jsonl,
+                direction: "import".into(),
+                status: "completed".into(),
+                created_at: ts,
+                updated_at: ts,
+                payload_sha256: "a".repeat(64),
+                total_records: 1,
+                processed_records: 1,
+                imported_count: 1,
+                skipped_duplicates: 0,
+                rejected_secrets_or_revoked: 0,
+                contradiction_count: 0,
+                imported_engram_ids: vec![shared_id.clone()],
+                imported_contradiction_ids: Vec::new(),
+                id_mappings: HashMap::new(),
+                lossy_mappings: Vec::new(),
+                privacy_widening_blocked: 0,
+            };
+            n4.store_ref().unwrap().upsert_migration_job(&mk_job("old-job-1", 100)).unwrap();
+            n4.store_ref().unwrap().upsert_migration_job(&mk_job("new-job-2", 200)).unwrap();
+            drop(n4);
+
+            // Reset migration_ownership_v1 marker + owner column to simulate upgrading a v1.2.2 DB!
+            let raw_conn = rusqlite::Connection::open(&db4).unwrap();
+            raw_conn.execute("DELETE FROM schema_migrations WHERE name = 'migration_ownership_v1'", []).unwrap();
+            raw_conn.execute("UPDATE engrams SET owner_migration_job_id = NULL", []).unwrap();
+            drop(raw_conn);
+
+            let mut upgraded = HiveNode::open_persistent("legacy-node", &db4).unwrap();
+            assert_eq!(
+                upgraded.engrams[&shared_id].owner_migration_job_id, None,
+                "ambiguous multi-claimant legacy ID must stay NULL rather than being assigned to older job"
+            );
+            assert!(
+                upgraded.rollback_migration_job("old-job-1", "tester").is_err(),
+                "older superseded legacy job must fail closed rather than deleting newer live row"
+            );
+            assert_eq!(
+                upgraded.engrams[&shared_id].content,
+                "Live record written by newer job-2"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
