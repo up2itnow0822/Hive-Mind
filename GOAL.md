@@ -1,11 +1,11 @@
 <!-- ue:goal v1 -->
-# Goal: HIVE MIND Commercial & Enterprise Readiness (v1.1.8 → v1.2.0–v1.2.5 → v2.0.0)
+# Goal: HIVE MIND Commercial & Enterprise Readiness (v1.1.8 → v1.2.0–v1.2.6 → v2.0.0)
 
 **Status:** active
 **Phase:** iterating
-**Current version:** v1.2.5 (Surgical closure for Dual-Critic Checkpoint #3D findings F5-OPEN canonical recursive case-insensitive peer: revocation, NEW-1 export delimiter/frontmatter sanitization & strictest-wins duplicate privacy keys, NEW-2 ClaudeCode reversed-bracket panic + empty id: fix, NEW-3 ROI matched_tasks_per_arm reconciliation, and NEW-4 residual validator overflow/int_max_str_digits/traversal guards; evidence-v1.2.5.json verified 31/31 with 171 fixture + 127 property checks)
+**Current version:** v1.2.6 (Surgical closure of the single residual Checkpoint #3E Security Auditor finding in CursorRules frontmatter metadata boundary neutralization & strict line-delimited YAML frontmatter parsing; Code Critic already scored 96/100 GO on v1.2.5 and Security Auditor confirmed F5-OPEN, NEW-2, NEW-3, NEW-4 cleanly closed)
 **Empty review rounds:** 0
-**Next review:** Independent Dual-Critic Checkpoint #3E on published immutable Release v1.2.5 (confirming unanimous GO -> immediately build, verify, ship & Final Sign-Off v2.0.0 Enterprise Release)
+**Next review:** Independent Dual-Critic Checkpoint #3F on published immutable Release v1.2.6 (unanimous GO -> immediately build, verify, ship & Final Sign-Off v2.0.0 Enterprise Release)
 **Schedule reviews:** per release checkpoint
 **Set:** 2026-12-12
 

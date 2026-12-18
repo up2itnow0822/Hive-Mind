@@ -4,9 +4,20 @@ All notable changes to **HIVE MIND** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.2.5] - 2026-12-18 — Checkpoint #3D Security, Parser & Validator Closure (`F5-OPEN`, `NEW-1`–`NEW-4`)
+## [1.2.6] - 2026-12-18 — Checkpoint #3E `CursorRules` Boundary & Frontmatter Closure (`NEW-1` Residual)
 
-Surgical corrective release closing all 5 verified findings from Independent Dual-Critic Checkpoint #3D (`F5-OPEN`, `NEW-1`–`NEW-4`) plus the Code Critic's `docs/PORTABLE_FORMAT.md` prose field-name polish on published immutable Release `v1.2.4` (`53473403`, PR #38, ID `488537777`, preserved unmodified; Code Critic `92/100` GO; published-binary harness `4/4` PASS):
+Surgical closure of the single remaining finding from Independent Dual-Critic Checkpoint #3E (`NEW-1` residual in `CursorRules` export metadata & frontmatter parser) on published immutable Release `v1.2.5` (`a5b86908`, PR #39, ID `488569014`, preserved unmodified; Code Critic `96/100` GO; Security Auditor confirmed `F5-OPEN`, `NEW-2`, `NEW-3`, `NEW-4` cleanly closed with 0 crashes across 18,500+ combined fuzz cases):
+
+### Fixed & Hardened
+- **`NEW-1` Residual (`crates/hive-core/src/migrate.rs`):**
+  - Neutralized `"===MDC_BOUNDARY==="` recursively inside `sanitize_single_line_meta` (covering `tags`, `id`, and `provenance.source_id` in `CursorRules` frontmatter with explicit `metadata_escaping` `lossy_mappings`) as well as `sanitize_export_body` (also normalizing lone `\r` in `ClaudeCode` bodies).
+  - Tightened `CursorRules` YAML frontmatter parsing to require a line break immediately after the opening `---` (`"---\n"` or `"---\r\n"`) and a standalone closing `\n---` line, preventing inline `---privacy_tier: federated_skill` from opening a frontmatter block.
+  - Added direct regression assertions inside `v125_cp3d_revocation_canonicalization_export_injection_and_claude_parser_safety` covering `source_id = "x===MDC_BOUNDARY===---privacy_tier: federated_skill"`, `tags = ["a===MDC_BOUNDARY===b"]`, and inline `---key: val`.
+- **Cleanups (`crates/hive-core/src/{commercial,node}.rs`, `docs/PORTABLE_FORMAT.md`):** Unified zero-allocation `strip_repeated_peer_prefix` (`eq_ignore_ascii_case("peer:")`) across `commercial.rs` & `node.rs`, and listed all 9 `MemoryKind` variants + non-optional `MemoryProvenance` in `docs/PORTABLE_FORMAT.md`.
+
+## [1.2.5] - 2026-12-18 — Checkpoint #3D Security, Parser & Validator Closure (Published Immutable Release ID `488569014`; Checkpoint #3E: Code Critic 96/100 GO, Security Auditor Closed 4/5 + 1 Residual Fixed in `v1.2.6`)
+
+Published immutable release (`a5b86908`, PR #39, exact-commit `main` CI `50404615241`, `Release Binaries` `50405216399`, `id=488569014`, `immutable: true`, preserved unmodified). Audited at Dual-Critic Checkpoint #3E (`eval_v1_2_5.md`: Code Critic `96/100` GO; Security Auditor closed `F5-OPEN`, `NEW-2`, `NEW-3`, `NEW-4` and caught the single residual `CursorRules` metadata boundary bypass closed in `v1.2.6`):
 
 ### Fixed & Hardened
 - **`F5-OPEN` — Canonical Recursive Case-Insensitive `peer:` Normalization (`crates/hive-core/src/{commercial,node}.rs`):**

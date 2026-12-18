@@ -768,18 +768,7 @@ impl HiveNode {
                         (sp.to_string(), SourceType::Derived, sp.to_string())
                     }
                     Some(sp) if !sp.trim().is_empty() => {
-                        let mut bare = sp.trim();
-                        loop {
-                            if bare.to_lowercase().starts_with("peer:") {
-                                let mut byte_len = 0usize;
-                                for c in bare.chars().take(5) {
-                                    byte_len += c.len_utf8();
-                                }
-                                bare = bare[byte_len..].trim();
-                            } else {
-                                break;
-                            }
-                        }
+                        let bare = Self::strip_repeated_peer_prefix(sp);
                         if bare.is_empty() {
                             (
                                 "manual:unknown".to_string(),

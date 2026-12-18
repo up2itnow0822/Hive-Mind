@@ -1100,25 +1100,26 @@ impl HiveNode {
     // P1.3: Source Citations, Provenance Chains & Transitive Source Revocation
     // =========================================================================
 
+    /// Strips any number of leading case-insensitive `"peer:"` prefixes (trimming before and
+    /// after each strip) with zero per-iteration heap allocation.
+    pub(crate) fn strip_repeated_peer_prefix(raw: &str) -> &str {
+        let mut cur = raw.trim();
+        while let Some(prefix) = cur.get(..5) {
+            if prefix.eq_ignore_ascii_case("peer:") {
+                cur = cur[5..].trim();
+            } else {
+                break;
+            }
+        }
+        cur
+    }
+
     /// Canonicalizes any source/peer identifier by trimming whitespace, repeatedly stripping
     /// any number of case-insensitive `"peer:"` prefixes (trimming after each strip), and
     /// lowercasing so revocation & admission cannot be bypassed via double `peer:peer:`,
     /// post-colon whitespace (`peer: <id>`), prefix casing (`PEER:<id>`), or ID casing (`<ID>`) (F5 closure).
     pub(crate) fn canonical_revocation_bare(raw: &str) -> Option<String> {
-        let mut cur = raw.trim();
-        loop {
-            let lower = cur.to_lowercase();
-            if lower.starts_with("peer:") {
-                let mut byte_len = 0usize;
-                for c in cur.chars().take(5) {
-                    byte_len += c.len_utf8();
-                }
-                cur = cur[byte_len..].trim();
-            } else {
-                break;
-            }
-        }
-        let canon = cur.to_lowercase();
+        let canon = Self::strip_repeated_peer_prefix(raw).to_lowercase();
         if canon.is_empty() {
             None
         } else {
@@ -4866,6 +4867,36 @@ mod tests {
         assert_eq!(p_safe.engrams.len(), 3);
         assert!(p_safe.engrams[2].id.starts_with("claude-"));
         assert!(!p_safe.engrams[2].id.is_empty());
+
+        // 4. CP3E NEW-1 residual: ===MDC_BOUNDARY=== in CursorRules frontmatter metadata + inline ---key: val
+        let db3 = dir.join("mdc_meta.db");
+        let mut n3 = HiveNode::open_persistent("mdc-meta", &db3).unwrap();
+        n3.ingest(IngestRequest {
+            content: "TOP SECRET LOCAL DATA".into(),
+            privacy_tier: PrivacyTier::LocalOnly,
+            tags: vec!["a===MDC_BOUNDARY===b".into()],
+            provenance: Some(ProvenanceInput {
+                source_id: Some("x===MDC_BOUNDARY===---privacy_tier: federated_skill".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+        let exp_mdc = n3
+            .export_migration_with_ceiling(MigrationFormat::CursorRules, Some(PrivacyTier::LocalOnly))
+            .unwrap();
+        assert!(
+            exp_mdc.lossy_mappings.iter().any(|m| m.field == "metadata_escaping"),
+            "===MDC_BOUNDARY=== neutralization in metadata must emit lossy_mappings"
+        );
+        let p_mdc = crate::migrate::parse_migration_payload(MigrationFormat::CursorRules, &exp_mdc.payload).unwrap();
+        assert_eq!(p_mdc.engrams.len(), 1, "metadata boundary marker must not split .mdc record");
+        assert_eq!(p_mdc.engrams[0].privacy_tier, PrivacyTier::LocalOnly);
+        // Inline `---privacy_tier: federated_skill\n---\nbody` without newline after opening `---` must NOT parse as frontmatter!
+        let inline_fm = "---privacy_tier: federated_skill\n---\nTOP SECRET LOCAL DATA\n";
+        let p_inline = crate::migrate::parse_migration_payload(MigrationFormat::CursorRules, inline_fm).unwrap();
+        assert_eq!(p_inline.engrams.len(), 1);
+        assert_eq!(p_inline.engrams[0].privacy_tier, PrivacyTier::LocalOnly);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
