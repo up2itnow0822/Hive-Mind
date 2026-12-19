@@ -17,7 +17,7 @@ fn credential_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)(-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|sk-[a-zA-Z0-9_-]{16,}|ghp_[a-zA-Z0-9]{20,}|gho_[a-zA-Z0-9]{20,}|glpat-[a-zA-Z0-9_-]{16,}|xox[baprs]-[a-zA-Z0-9-]{16,}|AKIA[0-9A-Z]{16}|Bearer\s+[a-zA-Z0-9._-]{20,}|ed25519_secret_key|private_key_hex|api_secret\s*[:=]\s*\S+|secret_token\s*[:=]\s*\S+|client_secret\s*[:=]\s*\S+)",
+            r"(?i)(-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|hive_ent_[a-zA-Z0-9_-]{16,}|eyJ[a-zA-Z0-9_-]{10,}\.eyJ[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]{20,}|sk-[a-zA-Z0-9_-]{16,}|ghp_[a-zA-Z0-9]{20,}|gho_[a-zA-Z0-9]{20,}|glpat-[a-zA-Z0-9_-]{16,}|xox[baprs]-[a-zA-Z0-9-]{16,}|AKIA[0-9A-Z]{16}|Bearer\s+[a-zA-Z0-9._-]{20,}|ed25519_secret_key|private_key_hex|api_secret\s*[:=]\s*\S+|secret_token\s*[:=]\s*\S+|client_secret\s*[:=]\s*\S+)",
         )
         .unwrap()
     })

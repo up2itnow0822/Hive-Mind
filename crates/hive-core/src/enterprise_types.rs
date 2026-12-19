@@ -134,8 +134,6 @@ impl EnterpriseRole {
                     | AnalyticsRead
                     | EgressRead
                     | KeyManage
-                    | BackupManage
-                    | FederationManage
                     | MarketplaceRead
             ),
             Self::FleetAdmin => true,
@@ -218,6 +216,12 @@ pub struct EnterprisePrincipal {
     pub tenant_id: String,
     pub role: EnterpriseRole,
     pub auth_method: String,
+    /// OIDC JWT `jti` claim when authenticated via EdDSA JWT (for live WebSocket revocation checks).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_jti: Option<String>,
+    /// Credential expiration timestamp (unix seconds) when bounded (API key TTL or JWT `exp`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
 }
 
 impl EnterprisePrincipal {
@@ -228,6 +232,8 @@ impl EnterprisePrincipal {
             tenant_id: DEFAULT_TENANT_ID.into(),
             role: EnterpriseRole::FleetAdmin,
             auth_method: "local_unauth".into(),
+            token_jti: None,
+            expires_at: None,
         }
     }
 }
@@ -358,7 +364,7 @@ pub struct FleetEnrollRequest {
     pub tenant_id: String,
     pub pubkey_hex: String,
     pub enrolled_at: i64,
-    /// Hex Ed25519 signature over `hive-fleet-enroll-v2|node_id|tenant_id|pubkey_hex|enrolled_at`.
+    /// Hex Ed25519 signature over canonical JSON array `["hive-fleet-enroll-v2", node_id, tenant_id, pubkey_hex, enrolled_at]`.
     pub enrollment_sig_hex: String,
 }
 
@@ -370,6 +376,10 @@ pub struct FleetHeartbeatRequest {
     pub engram_count: u64,
     #[serde(default)]
     pub timestamp: Option<i64>,
+    /// Optional (required on authenticated HTTP heartbeat) hex Ed25519 signature by the enrolled node's pinned pubkey
+    /// over canonical JSON array `["hive-fleet-heartbeat-v2", node_id, applied_policy_version, applied_policy_sha256, engram_count, timestamp]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heartbeat_sig_hex: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -491,6 +501,9 @@ pub struct EnterpriseState {
     pub api_keys_by_hash: HashMap<String, String>,
     pub revoked_tokens: HashMap<String, RevokedTokenRecord>,
     pub oidc_issuer_pubkey_hex: Option<String>,
+    pub oidc_expected_iss: Option<String>,
+    pub oidc_expected_aud: Option<String>,
+    pub marketplace_publisher_pubkey_hex: Option<String>,
     pub audit_chain_cache: Vec<EnterpriseAuditEntry>,
     pub audit_checkpoints: Vec<EnterpriseAuditCheckpoint>,
     pub fleet_nodes: HashMap<String, FleetNodeRecord>,
@@ -502,4 +515,6 @@ pub struct EnterpriseState {
     pub revoked_sources_by_tenant: HashMap<String, HashSet<String>>,
     pub total_recall_requests: u64,
     pub recent_recall_latencies_ms: Vec<f64>,
+    pub tenant_recall_requests: HashMap<String, u64>,
+    pub tenant_recall_latencies_ms: HashMap<String, Vec<f64>>,
 }

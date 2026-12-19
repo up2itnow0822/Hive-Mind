@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use axum::http::StatusCode;
 use hive_core::{
-    extract_wire_json_fields, now_unix_secs, validate_outbound_url, EgressAuditEntry,
-    FederationPolicy, HiveNode,
+    extract_wire_json_fields, now_unix_secs, resolve_and_validate_outbound_url,
+    validate_outbound_url, EgressAuditEntry, FederationPolicy, HiveNode,
 };
 use tokio::sync::{watch, RwLock};
 
@@ -130,7 +130,6 @@ type PreSendHook = Arc<dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Out
 /// 6. Explicit post-send `outcome` + `http_status` + `confirmed_bytes_sent` reconciliation (zero silent discards).
 #[derive(Clone)]
 pub struct GovernedHttpClient {
-    client: reqwest::Client,
     dispatch_gate: Arc<RwLock<()>>,
     consent_epoch: Arc<AtomicU64>,
     revoke_tx: Arc<watch::Sender<u64>>,
@@ -141,14 +140,8 @@ pub struct GovernedHttpClient {
 
 impl GovernedHttpClient {
     pub fn new() -> Self {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_millis(2500))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .expect("governed http client builds");
         let (revoke_tx, revoke_rx) = watch::channel(0u64);
         Self {
-            client,
             dispatch_gate: Arc::new(RwLock::new(())),
             consent_epoch: Arc::new(AtomicU64::new(0)),
             revoke_tx: Arc::new(revoke_tx),
@@ -156,6 +149,15 @@ impl GovernedHttpClient {
             #[cfg(test)]
             pre_send_hook: Arc::new(std::sync::Mutex::new(None)),
         }
+    }
+
+    fn pinned_client(host: &str, addrs: &[std::net::SocketAddr]) -> Result<reqwest::Client, EgressError> {
+        reqwest::Client::builder()
+            .timeout(Duration::from_millis(2500))
+            .redirect(reqwest::redirect::Policy::none())
+            .resolve_to_addrs(host, addrs)
+            .build()
+            .map_err(|e| EgressError::Network(e.to_string()))
     }
 
     #[cfg(test)]
@@ -327,6 +329,7 @@ impl GovernedHttpClient {
                     outcome: "blocked".into(),
                     http_status: None,
                     reason: Some(reason.clone()),
+                    tenant_id: None,
                 });
                 drop(node);
                 state.flush_events().await;
@@ -338,28 +341,37 @@ impl GovernedHttpClient {
                 }
                 return Err(EgressError::ConsentDenied(reason));
             }
-
-            node.record_egress_durable(EgressAuditEntry {
-                id: uuid::Uuid::new_v4().to_string(),
-                timestamp: now_unix_secs(),
-                direction: "outbound".into(),
-                kind: kind.to_string(),
-                target_peer: target_peer.to_string(),
-                endpoint: url.to_string(),
-                bytes_sent: url.len(),
-                fields_sent: vec!["http_get_url".into()],
-                payload_preview: payload_preview.to_string(),
-                metadata_stripped: true,
-                allowed: true,
-                outcome: "pending".into(),
-                http_status: None,
-                reason: None,
-            })
-            .map_err(|e| EgressError::AuditUnavailable(e.to_string()))?
+            drop(node);
+            // Fail-closed DNS resolution & IP pinning eliminates DNS-rebinding TOCTOU (M-04)
+            let (pinned_host, pinned_addrs) =
+                resolve_and_validate_outbound_url(url, allow_private).map_err(EgressError::InvalidUrl)?;
+            let mut node = state.node.write().await;
+            let audit_id = node
+                .record_egress_durable(EgressAuditEntry {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    timestamp: now_unix_secs(),
+                    direction: "outbound".into(),
+                    kind: kind.to_string(),
+                    target_peer: target_peer.to_string(),
+                    endpoint: url.to_string(),
+                    bytes_sent: url.len(),
+                    fields_sent: vec!["http_get_url".into()],
+                    payload_preview: payload_preview.to_string(),
+                    metadata_stripped: true,
+                    allowed: true,
+                    outcome: "pending".into(),
+                    http_status: None,
+                    reason: None,
+                    tenant_id: None,
+                })
+                .map_err(|e| EgressError::AuditUnavailable(e.to_string()))?;
+            (audit_id, pinned_host, pinned_addrs)
         };
+        let (audit_id, pinned_host, pinned_addrs) = audit_id;
         state.flush_events().await;
 
-        let req = self.client.get(url);
+        let pinned_client = Self::pinned_client(&pinned_host, &pinned_addrs)?;
+        let req = pinned_client.get(url);
         self.execute_with_revocation_guard(state, &audit_id, admitted_epoch, &mut revoke_rx, req.send())
             .await
     }
@@ -396,7 +408,11 @@ impl GovernedHttpClient {
         let mut revoke_rx = self.revoke_tx.subscribe();
         let admitted_epoch = *revoke_rx.borrow_and_update();
 
-        let (audit_id, node_id, pub_key, sig) = {
+        let payload_tenant_id = wire_val
+            .get("tenant_id")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let (audit_id, node_id, pub_key, sig, pinned_host, pinned_addrs) = {
             let mut node = state.node.write().await;
             if let Err(reason) = gate.check(&node.federation_policy) {
                 let audit_res = node.record_egress_blocked(EgressAuditEntry {
@@ -414,6 +430,7 @@ impl GovernedHttpClient {
                     outcome: "blocked".into(),
                     http_status: None,
                     reason: Some(reason.clone()),
+                    tenant_id: payload_tenant_id.clone(),
                 });
                 drop(node);
                 state.flush_events().await;
@@ -425,6 +442,11 @@ impl GovernedHttpClient {
                 }
                 return Err(EgressError::ConsentDenied(reason));
             }
+            drop(node);
+            // Fail-closed DNS resolution & IP pinning eliminates DNS-rebinding TOCTOU (M-04)
+            let (pinned_host, pinned_addrs) =
+                resolve_and_validate_outbound_url(&url, allow_private).map_err(EgressError::InvalidUrl)?;
+            let mut node = state.node.write().await;
 
             let audit_id = node
                 .record_egress_durable(EgressAuditEntry {
@@ -442,6 +464,7 @@ impl GovernedHttpClient {
                     outcome: "pending".into(),
                     http_status: None,
                     reason: None,
+                    tenant_id: payload_tenant_id,
                 })
                 .map_err(|e| EgressError::AuditUnavailable(e.to_string()))?;
 
@@ -453,12 +476,14 @@ impl GovernedHttpClient {
                 node.node_id.clone(),
                 node.signer.public_key_hex().to_string(),
                 s,
+                pinned_host,
+                pinned_addrs,
             )
         };
         state.flush_events().await;
 
-        let req = self
-            .client
+        let pinned_client = Self::pinned_client(&pinned_host, &pinned_addrs)?;
+        let req = pinned_client
             .post(&url)
             .header("content-type", "application/json")
             .header("x-hive-node-id", node_id)
@@ -501,7 +526,7 @@ impl GovernedHttpClient {
         let mut revoke_rx = self.revoke_tx.subscribe();
         let admitted_epoch = *revoke_rx.borrow_and_update();
 
-        let audit_id = {
+        let (audit_id, pinned_host, pinned_addrs) = {
             let mut node = state.node.write().await;
             if let Err(reason) = gate.check(&node.federation_policy) {
                 let audit_res = node.record_egress_blocked(EgressAuditEntry {
@@ -519,6 +544,7 @@ impl GovernedHttpClient {
                     outcome: "blocked".into(),
                     http_status: None,
                     reason: Some(reason.clone()),
+                    tenant_id: None,
                 });
                 drop(node);
                 state.flush_events().await;
@@ -530,28 +556,37 @@ impl GovernedHttpClient {
                 }
                 return Err(EgressError::ConsentDenied(reason));
             }
+            drop(node);
+            // Fail-closed DNS resolution & IP pinning eliminates DNS-rebinding TOCTOU (M-04)
+            let (pinned_host, pinned_addrs) =
+                resolve_and_validate_outbound_url(url, allow_private).map_err(EgressError::InvalidUrl)?;
+            let mut node = state.node.write().await;
 
-            node.record_egress_durable(EgressAuditEntry {
-                id: uuid::Uuid::new_v4().to_string(),
-                timestamp: now_unix_secs(),
-                direction: "outbound".into(),
-                kind: kind.to_string(),
-                target_peer: target_peer.to_string(),
-                endpoint: url.to_string(),
-                bytes_sent: body_bytes.len(),
-                fields_sent,
-                payload_preview: payload_preview.to_string(),
-                metadata_stripped: true,
-                allowed: true,
-                outcome: "pending".into(),
-                http_status: None,
-                reason: None,
-            })
-            .map_err(|e| EgressError::AuditUnavailable(e.to_string()))?
+            let audit_id = node
+                .record_egress_durable(EgressAuditEntry {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    timestamp: now_unix_secs(),
+                    direction: "outbound".into(),
+                    kind: kind.to_string(),
+                    target_peer: target_peer.to_string(),
+                    endpoint: url.to_string(),
+                    bytes_sent: body_bytes.len(),
+                    fields_sent,
+                    payload_preview: payload_preview.to_string(),
+                    metadata_stripped: true,
+                    allowed: true,
+                    outcome: "pending".into(),
+                    http_status: None,
+                    reason: None,
+                    tenant_id: None,
+                })
+                .map_err(|e| EgressError::AuditUnavailable(e.to_string()))?;
+            (audit_id, pinned_host, pinned_addrs)
         };
         state.flush_events().await;
 
-        let mut req = self.client.post(url).body(body_bytes);
+        let pinned_client = Self::pinned_client(&pinned_host, &pinned_addrs)?;
+        let mut req = pinned_client.post(url).body(body_bytes);
         for (k, v) in extra_headers {
             req = req.header(k, v);
         }

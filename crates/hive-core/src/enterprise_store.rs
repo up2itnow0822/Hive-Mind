@@ -10,15 +10,17 @@ use crate::store::HiveStore;
 use crate::types::{now_unix_secs, HiveError, HiveResult};
 
 impl HiveStore {
-    /// Idempotent `enterprise_v2_0` SQLite migration adding multi-tenant partitioning,
-    /// hashed RBAC API keys, instant token revocation, append-only hash-chained audit logs
-    /// (enforced by SQLite `BEFORE UPDATE` / `BEFORE DELETE` triggers), fleet administration,
-    /// and signed marketplace persistence.
+    /// Idempotent atomic `enterprise_v2_0` (v2) SQLite migration adding multi-tenant partitioning,
+    /// composite-PK tenant-safe `revoked_sources`/`usage_telemetry`, hashed RBAC API keys, instant
+    /// token revocation, append-only hash-chained audit logs & checkpoints (enforced by SQLite
+    /// `BEFORE UPDATE` / `BEFORE DELETE` triggers on both tables), durable `enterprise_kv` state,
+    /// fleet administration, and signed marketplace persistence.
     pub(crate) fn init_enterprise_schema(&self) -> HiveResult<()> {
         let mut conn = self.lock_conn()?;
         let now = now_unix_secs();
+        let tx = conn.transaction()?;
 
-        // 1. Add tenant_id column idempotently to core & commercial tables
+        // 1. Add tenant_id column idempotently to core & commercial tables (fail-closed PRAGMA)
         for (tbl, idx_sql) in [
             (
                 "engrams",
@@ -42,27 +44,155 @@ impl HiveStore {
             ),
         ] {
             let has_col: bool = {
-                let mut stmt = conn.prepare(&format!("PRAGMA table_info({tbl})"))?;
+                let mut stmt = tx.prepare(&format!("PRAGMA table_info({tbl})"))?;
                 let cols: Vec<String> = stmt
                     .query_map([], |r| r.get::<_, String>(1))?
-                    .filter_map(|r| r.ok())
-                    .collect();
+                    .collect::<Result<Vec<_>, _>>()?;
                 cols.iter().any(|c| c == "tenant_id")
             };
             if !has_col {
-                conn.execute(
+                tx.execute(
                     &format!(
                         "ALTER TABLE {tbl} ADD COLUMN tenant_id TEXT NOT NULL DEFAULT '{DEFAULT_TENANT_ID}'"
                     ),
                     [],
                 )?;
             }
-            conn.execute(idx_sql, [])?;
+            tx.execute(idx_sql, [])?;
         }
 
-        // 2. Enterprise control-plane tables + append-only triggers
-        conn.execute_batch(
+        // 1b. Migrate `revoked_sources` to collision-free composite PK (tenant_id, source_id) (H3/H-05)
+        let rev_pk_count: usize = {
+            let mut stmt = tx.prepare("PRAGMA table_info(revoked_sources)")?;
+            let pks: Vec<i64> = stmt
+                .query_map([], |r| r.get::<_, i64>(5))?
+                .collect::<Result<Vec<_>, _>>()?;
+            pks.into_iter().filter(|&pk| pk > 0).count()
+        };
+        if rev_pk_count < 2 {
+            tx.execute_batch(
+                "
+                CREATE TABLE revoked_sources_v201 (
+                    tenant_id TEXT NOT NULL DEFAULT 'default',
+                    source_id TEXT NOT NULL,
+                    revoked_at INTEGER NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    PRIMARY KEY (tenant_id, source_id)
+                );
+                ",
+            )?;
+            let legacy_rows: Vec<(String, i64, String, String)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT source_id, revoked_at, payload_json, tenant_id FROM revoked_sources",
+                )?;
+                let rows = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                })?;
+                rows.collect::<Result<Vec<_>, _>>()?
+            };
+            for (raw_key, revoked_at, payload_json, col_tid) in legacy_rows {
+                let (tid, clean_source_id) =
+                    if let Ok(rec) = serde_json::from_str::<crate::types::SourceRevocationRecord>(&payload_json) {
+                        (rec.tenant_id, rec.source_id)
+                    } else {
+                        let prefix = format!("tenant:{col_tid}::");
+                        let sid = raw_key.strip_prefix(&prefix).unwrap_or(&raw_key).to_string();
+                        (col_tid, sid)
+                    };
+                tx.execute(
+                    "INSERT INTO revoked_sources_v201 (tenant_id, source_id, revoked_at, payload_json)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(tenant_id, source_id) DO UPDATE SET
+                       revoked_at = excluded.revoked_at,
+                       payload_json = excluded.payload_json",
+                    params![tid, clean_source_id, revoked_at, payload_json],
+                )?;
+            }
+            tx.execute_batch(
+                "
+                DROP TABLE revoked_sources;
+                ALTER TABLE revoked_sources_v201 RENAME TO revoked_sources;
+                CREATE INDEX IF NOT EXISTS idx_revoked_sources_tenant ON revoked_sources(tenant_id);
+                ",
+            )?;
+        }
+
+        // 1c. Migrate `usage_telemetry` to collision-free composite PK (tenant_id, task_id, arm) (H3/H-05)
+        let tel_pk_count: usize = {
+            let mut stmt = tx.prepare("PRAGMA table_info(usage_telemetry)")?;
+            let pks: Vec<i64> = stmt
+                .query_map([], |r| r.get::<_, i64>(5))?
+                .collect::<Result<Vec<_>, _>>()?;
+            pks.into_iter().filter(|&pk| pk > 0).count()
+        };
+        if tel_pk_count < 3 {
+            tx.execute_batch(
+                "
+                CREATE TABLE usage_telemetry_v201 (
+                    tenant_id TEXT NOT NULL DEFAULT 'default',
+                    task_id TEXT NOT NULL,
+                    arm TEXT NOT NULL,
+                    timestamp INTEGER NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    PRIMARY KEY (tenant_id, task_id, arm)
+                );
+                ",
+            )?;
+            let legacy_rows: Vec<(String, String, i64, String, String)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT task_id, arm, timestamp, payload_json, tenant_id FROM usage_telemetry",
+                )?;
+                let rows = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                    ))
+                })?;
+                rows.collect::<Result<Vec<_>, _>>()?
+            };
+            for (raw_task, arm, ts, payload_json, col_tid) in legacy_rows {
+                let (tid, clean_task_id) =
+                    if let Ok(rec) = serde_json::from_str::<crate::types::UsageTelemetryRecord>(&payload_json) {
+                        (rec.tenant_id, rec.task_id)
+                    } else {
+                        let prefix = format!("tenant:{col_tid}::");
+                        let tid_clean = raw_task.strip_prefix(&prefix).unwrap_or(&raw_task).to_string();
+                        (col_tid, tid_clean)
+                    };
+                tx.execute(
+                    "INSERT INTO usage_telemetry_v201 (tenant_id, task_id, arm, timestamp, payload_json)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT(tenant_id, task_id, arm) DO UPDATE SET
+                       timestamp = excluded.timestamp,
+                       payload_json = excluded.payload_json",
+                    params![tid, clean_task_id, arm, ts, payload_json],
+                )?;
+            }
+            tx.execute_batch(
+                "
+                DROP TABLE usage_telemetry;
+                ALTER TABLE usage_telemetry_v201 RENAME TO usage_telemetry;
+                CREATE INDEX IF NOT EXISTS idx_usage_telemetry_tenant ON usage_telemetry(tenant_id);
+                ",
+            )?;
+        }
+
+        // 2. Enterprise control-plane tables + append-only triggers (on BOTH audit chain AND checkpoints!)
+        tx.execute_batch(
             "
+            CREATE TABLE IF NOT EXISTS enterprise_kv (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS enterprise_tenants (
                 tenant_id TEXT PRIMARY KEY,
                 display_name TEXT NOT NULL,
@@ -128,6 +258,18 @@ impl HiveStore {
                 ed25519_sig TEXT NOT NULL
             );
 
+            CREATE TRIGGER IF NOT EXISTS trg_enterprise_audit_cp_no_update
+            BEFORE UPDATE ON enterprise_audit_checkpoints
+            BEGIN
+                SELECT RAISE(ABORT, 'enterprise_audit_checkpoints is strictly append-only (UPDATE forbidden)');
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS trg_enterprise_audit_cp_no_delete
+            BEFORE DELETE ON enterprise_audit_checkpoints
+            BEGIN
+                SELECT RAISE(ABORT, 'enterprise_audit_checkpoints is strictly append-only (DELETE forbidden)');
+            END;
+
             CREATE TABLE IF NOT EXISTS fleet_nodes (
                 node_id TEXT PRIMARY KEY,
                 tenant_id TEXT NOT NULL,
@@ -161,16 +303,15 @@ impl HiveStore {
             ",
         )?;
 
-        // Seed default tenant idempotently
-        conn.execute(
+        // Seed default tenant idempotently inside the same atomic transaction
+        tx.execute(
             "INSERT OR IGNORE INTO enterprise_tenants (tenant_id, display_name, created_at, active)
              VALUES (?1, 'Default Workspace', ?2, 1)",
             params![DEFAULT_TENANT_ID, now],
         )?;
 
-        let tx = conn.transaction()?;
         tx.execute(
-            "INSERT INTO schema_migrations (name, version) VALUES ('enterprise_v2_0', 1)
+            "INSERT INTO schema_migrations (name, version) VALUES ('enterprise_v2_0', 2)
              ON CONFLICT(name) DO UPDATE SET version = excluded.version",
             [],
         )?;
@@ -607,7 +748,36 @@ impl HiveStore {
         Ok(())
     }
 
-    /// Helper used by tests/benchmarks to prove SQLite `BEFORE UPDATE` / `BEFORE DELETE` triggers block mutation.
+    pub fn save_enterprise_kv(&self, key: &str, value: &str) -> HiveResult<()> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO enterprise_kv (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_enterprise_kv(&self, key: &str) -> HiveResult<Option<String>> {
+        let conn = self.lock_conn()?;
+        let val = conn
+            .query_row(
+                "SELECT value FROM enterprise_kv WHERE key = ?1",
+                params![key],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(val)
+    }
+
+    pub fn delete_enterprise_kv(&self, key: &str) -> HiveResult<()> {
+        let conn = self.lock_conn()?;
+        conn.execute("DELETE FROM enterprise_kv WHERE key = ?1", params![key])?;
+        Ok(())
+    }
+
+    /// Helper used by tests/benchmarks to prove SQLite `BEFORE UPDATE` / `BEFORE DELETE` triggers block mutation
+    /// on BOTH `enterprise_audit_chain` and `enterprise_audit_checkpoints`.
     pub fn probe_audit_chain_sql_immutability(&self) -> (bool, bool) {
         let Ok(conn) = self.lock_conn() else {
             return (false, false);
@@ -620,6 +790,22 @@ impl HiveStore {
             .is_err();
         let del_blocked = conn
             .execute("DELETE FROM enterprise_audit_chain WHERE seq = 1", [])
+            .is_err();
+        (upd_blocked, del_blocked)
+    }
+
+    pub fn probe_audit_checkpoints_sql_immutability(&self) -> (bool, bool) {
+        let Ok(conn) = self.lock_conn() else {
+            return (false, false);
+        };
+        let upd_blocked = conn
+            .execute(
+                "UPDATE enterprise_audit_checkpoints SET tip_hash = 'tampered'",
+                [],
+            )
+            .is_err();
+        let del_blocked = conn
+            .execute("DELETE FROM enterprise_audit_checkpoints", [])
             .is_err();
         (upd_blocked, del_blocked)
     }

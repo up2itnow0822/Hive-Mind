@@ -50,6 +50,23 @@ if command -v tailscale >/dev/null 2>&1; then
   fi
 fi
 
+AUTH_ARGS=(--require-peer-auth)
+if [[ "$ADVERTISE_HOST" != "127.0.0.1" ]]; then
+  TOKEN_FILE="${DATA_DIR}/${NODE_ID}.api_token"
+  if [[ -n "${HIVE_API_TOKEN:-}" ]]; then
+    API_TOKEN="$HIVE_API_TOKEN"
+  elif [[ -f "$TOKEN_FILE" ]]; then
+    API_TOKEN="$(cat "$TOKEN_FILE")"
+  else
+    API_TOKEN="$(openssl rand -hex 32 2>/dev/null || python3 -c 'import secrets; print(secrets.token_hex(32))')"
+    umask 077
+    printf '%s\n' "$API_TOKEN" > "$TOKEN_FILE"
+    chmod 600 "$TOKEN_FILE"
+    echo "[hive-install] Generated 0600 API bearer token for non-loopback host at ${TOKEN_FILE}"
+  fi
+  AUTH_ARGS+=(--api-token "$API_TOKEN")
+fi
+
 echo "[hive-install] Starting hived ($NODE_ID) bound to ${ADVERTISE_HOST}:${PORT} (UI: http://${ADVERTISE_HOST}:${PORT}/ui)"
 exec "${INSTALL_DIR}/target/release/hived" \
   --node-id "$NODE_ID" \
@@ -60,4 +77,4 @@ exec "${INSTALL_DIR}/target/release/hived" \
   --embedder "$EMBEDDER" \
   --consolidator "$CONSOLIDATOR" \
   --peers "$PEERS" \
-  --require-peer-auth
+  "${AUTH_ARGS[@]}"

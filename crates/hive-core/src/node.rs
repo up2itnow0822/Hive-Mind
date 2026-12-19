@@ -835,6 +835,16 @@ impl HiveNode {
     /// Ingests a new memory as a signed virtual `EngramActor`, auto-linking semantic neighbors,
     /// recording structured provenance, and flagging contradictions explicitly without silent deletion.
     pub fn ingest(&mut self, req: IngestRequest) -> HiveResult<EngramActor> {
+        self.ingest_with_actor(req, None)
+    }
+
+    /// Ingests a memory while binding an immutable server-authenticated `ingested_by` principal subject
+    /// (used by privacy-preserving k>=5 learning analytics to defeat caller-spoofed `author_agent`, M-03).
+    pub fn ingest_with_actor(
+        &mut self,
+        req: IngestRequest,
+        ingested_by: Option<String>,
+    ) -> HiveResult<EngramActor> {
         if req.content.trim().is_empty() {
             return Err(HiveError::InvalidTransition("content cannot be empty".into()));
         }
@@ -884,6 +894,7 @@ impl HiveNode {
         actor.source_peer = req.source_peer;
         actor.provenance = provenance;
         actor.tenant_id = tenant_id.clone();
+        actor.ingested_by = ingested_by.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
 
         let max_deg = self.controller.profile.max_out_degree;
         for parent_id in actor.provenance.derived_from_ids.clone() {
@@ -1613,6 +1624,7 @@ impl HiveNode {
                 outcome: "blocked".into(),
                 http_status: None,
                 reason: Some(reason.clone()),
+                tenant_id: query.tenant_id.clone(),
             }) {
                 local_res.federation_blocked_reason = Some(format!(
                     "{reason} (WARNING: egress audit write failed: {audit_err})"
@@ -1652,7 +1664,7 @@ impl HiveNode {
             sla: query.sla,
             top_k: query.top_k,
             include_peers: false,
-            tenant_id: None,
+            tenant_id: query.tenant_id.clone(),
         };
         let outbound_val = serde_json::to_value(&remote_query).unwrap_or(serde_json::Value::Null);
         let outbound_bytes = serde_json::to_vec(&outbound_val).map(|v| v.len()).unwrap_or(0);
@@ -1685,6 +1697,7 @@ impl HiveNode {
                 outcome: "pending".into(),
                 http_status: None,
                 reason: None,
+                tenant_id: query.tenant_id.clone(),
             }) {
                 Ok(id) => id,
                 Err(audit_err) => {
@@ -1780,6 +1793,25 @@ impl HiveNode {
         }
 
         let max_deg = self.controller.profile.max_out_degree;
+        let actor_tenant = self
+            .engrams
+            .get(&ev.engram_id)
+            .ok_or_else(|| HiveError::NotFound(ev.engram_id.clone()))?
+            .tenant_id
+            .clone();
+        // Enforce strict same-tenant boundary on every co_recalled_id before creating any edge (C2/C-01)
+        let allowed_co_ids: Vec<String> = ev
+            .co_recalled_ids
+            .iter()
+            .filter(|co_id| {
+                *co_id != &ev.engram_id
+                    && self
+                        .engrams
+                        .get(*co_id)
+                        .is_some_and(|target| target.tenant_id == actor_tenant)
+            })
+            .cloned()
+            .collect();
         let actor = self
             .engrams
             .get_mut(&ev.engram_id)
@@ -1818,20 +1850,18 @@ impl HiveNode {
 
         let tags_copy = actor.tags.clone();
 
-        // Hebbian edge strengthening & small-world shortcut synthesis on positive reward
+        // Hebbian edge strengthening & small-world shortcut synthesis on positive reward (strictly same-tenant)
         if ev.reward > 0.2 {
-            for co_id in &ev.co_recalled_ids {
-                if co_id != &ev.engram_id {
-                    let already_linked = actor.edges.iter().any(|e| &e.target_id == co_id);
-                    let etype = if already_linked {
-                        EdgeType::CoUseful
-                    } else {
-                        EdgeType::Shortcut
-                    };
-                    actor.upsert_edge(co_id.clone(), etype, 0.25 * ev.reward, max_deg);
-                    self.stigmergy
-                        .deposit_edge(&ev.engram_id, co_id, 0.45 * ev.reward);
-                }
+            for co_id in &allowed_co_ids {
+                let already_linked = actor.edges.iter().any(|e| &e.target_id == co_id);
+                let etype = if already_linked {
+                    EdgeType::CoUseful
+                } else {
+                    EdgeType::Shortcut
+                };
+                actor.upsert_edge(co_id.clone(), etype, 0.25 * ev.reward, max_deg);
+                self.stigmergy
+                    .deposit_edge(&ev.engram_id, co_id, 0.45 * ev.reward);
             }
             for tag in &tags_copy {
                 self.stigmergy.deposit_topic(tag, 0.35 * ev.reward);
@@ -1924,6 +1954,21 @@ impl HiveNode {
         &mut self,
         candidates: &[ForageCandidate],
     ) -> HiveResult<ForageAdmissionReport> {
+        self.admit_forage_batch_for_tenant(candidates, None, None)
+    }
+
+    /// Tenant-scoped forage batch admission: deduplicates strictly within `target_tenant`
+    /// and files admitted memories exclusively into `target_tenant` (H-01 closure).
+    pub fn admit_forage_batch_for_tenant(
+        &mut self,
+        candidates: &[ForageCandidate],
+        tenant_id: Option<&str>,
+        ingested_by: Option<String>,
+    ) -> HiveResult<ForageAdmissionReport> {
+        let target_tid = match tenant_id {
+            Some(t) => self.ensure_tenant_active(t)?,
+            None => crate::enterprise_types::default_tenant_id(),
+        };
         // Group similar claims across domains for corroboration triangulation
         let mut claim_domains: HashMap<String, HashSet<String>> = HashMap::new();
         for c in candidates {
@@ -1967,7 +2012,7 @@ impl HiveNode {
                 continue;
             }
 
-            // 2. Deduplication within batch & against resident hive
+            // 2. Deduplication within batch & against resident hive (strictly scoped to target_tid!)
             let key = normalize_claim_key(&c.claim);
             if !admitted_keys.insert(key.clone()) {
                 deduplicated += 1;
@@ -1988,7 +2033,12 @@ impl HiveNode {
             let existing_dup = self
                 .engrams
                 .values()
-                .find(|e| e.is_active && cosine_f32(&e.embedding, &c_vec) > 0.92)
+                .find(|e| {
+                    e.tenant_id == target_tid
+                        && e.is_active
+                        && e.deleted_at.is_none()
+                        && cosine_f32(&e.embedding, &c_vec) > 0.92
+                })
                 .map(|e| e.id.clone());
             if let Some(dup_id) = existing_dup {
                 deduplicated += 1;
@@ -2021,35 +2071,38 @@ impl HiveNode {
             let mut tags = c.tags.clone();
             tags.push(format!("source:{}", c.source_domain));
 
-            let mut actor = self.ingest(IngestRequest {
-                content: c.claim.clone(),
-                abstract_form: None,
-                kind: c.kind,
-                tier,
-                privacy_tier: PrivacyTier::LocalOnly,
-                tags,
-                importance: if corrob >= 2 { 6 } else { 4 },
-                source_peer: Some(format!("forager:{}", c.source_domain)),
-                provenance: Some(ProvenanceInput {
-                    source_id: Some(format!("forager:{}", c.source_domain)),
-                    source_type: Some(SourceType::Url),
-                    source_uri: if c.source_url.trim().is_empty() {
-                        None
-                    } else {
-                        Some(c.source_url.clone())
-                    },
-                    revision: None,
-                    location: if c.source_url.trim().is_empty() {
-                        None
-                    } else {
-                        Some(c.source_url.clone())
-                    },
-                    author_agent: Some("forager-bee".into()),
-                    derived_from_ids: Vec::new(),
-                    is_inferred: false,
-                }),
-                tenant_id: None,
-            })?;
+            let mut actor = self.ingest_with_actor(
+                IngestRequest {
+                    content: c.claim.clone(),
+                    abstract_form: None,
+                    kind: c.kind,
+                    tier,
+                    privacy_tier: PrivacyTier::LocalOnly,
+                    tags,
+                    importance: if corrob >= 2 { 6 } else { 4 },
+                    source_peer: Some(format!("forager:{}", c.source_domain)),
+                    provenance: Some(ProvenanceInput {
+                        source_id: Some(format!("forager:{}", c.source_domain)),
+                        source_type: Some(SourceType::Url),
+                        source_uri: if c.source_url.trim().is_empty() {
+                            None
+                        } else {
+                            Some(c.source_url.clone())
+                        },
+                        revision: None,
+                        location: if c.source_url.trim().is_empty() {
+                            None
+                        } else {
+                            Some(c.source_url.clone())
+                        },
+                        author_agent: Some("forager-bee".into()),
+                        derived_from_ids: Vec::new(),
+                        is_inferred: false,
+                    }),
+                    tenant_id: Some(target_tid.clone()),
+                },
+                ingested_by.clone(),
+            )?;
             actor.corroboration_count = corrob as u32;
             actor.provenance_trust = if corrob >= 2 { 0.80 } else { 0.55 };
             if let Some(stored) = self.engrams.get_mut(&actor.id) {
@@ -2090,11 +2143,27 @@ impl HiveNode {
     /// Periodic offline maintenance ("Nurse Bees"): tier evolution, apoptosis/autophagy,
     /// trophallaxis context passing, pheromone evaporation, synaptic pruning, and mitosis check.
     pub fn run_sleep_cycle(&mut self, now: i64) -> HiveResult<SleepCycleReport> {
+        self.run_sleep_cycle_for_tenant(now, None)
+    }
+
+    /// Tenant-scoped sleep cycle (H2/C-03): when `tenant_filter` is `Some(tid)`, strictly evolves,
+    /// consolidates, and reports ONLY engrams belonging to `tid`; autophagy and trophallaxis
+    /// enforce same-tenant boundaries unconditionally.
+    pub fn run_sleep_cycle_for_tenant(
+        &mut self,
+        now: i64,
+        tenant_filter: Option<&str>,
+    ) -> HiveResult<SleepCycleReport> {
         let mut transitions = Vec::new();
         let mut autophagy_plans = Vec::new();
         let max_deg = self.controller.profile.max_out_degree;
 
-        let ids: Vec<String> = self.engrams.keys().cloned().collect();
+        let ids: Vec<String> = self
+            .engrams
+            .values()
+            .filter(|e| tenant_filter.is_none_or(|tid| e.tenant_id == tid))
+            .map(|e| e.id.clone())
+            .collect();
         for id in &ids {
             let mut archived = false;
             if let Some(actor) = self.engrams.get_mut(id) {
@@ -2105,7 +2174,7 @@ impl HiveNode {
                         if let Some(nutrients) =
                             plan_autophagy(&actor.id, &actor.tags, &actor.edges)
                         {
-                            autophagy_plans.push(nutrients);
+                            autophagy_plans.push((actor.tenant_id.clone(), nutrients));
                         }
                     }
                     transitions.push(tr);
@@ -2117,23 +2186,39 @@ impl HiveNode {
             }
         }
 
-        // Autophagy: recycle useful tags & edges from archived cells into their strongest survivor
+        // Autophagy: recycle useful tags & edges strictly within the same tenant
         let mut archived_with_autophagy = 0usize;
-        for plan in autophagy_plans {
+        for (donor_tenant, plan) in autophagy_plans {
+            let safe_edges: Vec<crate::types::EngramEdge> = plan
+                .donated_edges
+                .into_iter()
+                .filter(|edge| {
+                    self.engrams
+                        .get(&edge.target_id)
+                        .is_some_and(|t| t.tenant_id == donor_tenant)
+                })
+                .collect();
             if let Some(recipient) = self.engrams.get_mut(&plan.recipient_id) {
-                recipient.trophallaxis_absorb(&plan.donated_tags);
-                for edge in plan.donated_edges {
-                    recipient.upsert_edge(edge.target_id, edge.edge_type, edge.weight * 0.8, max_deg);
+                if recipient.tenant_id == donor_tenant {
+                    recipient.trophallaxis_absorb(&plan.donated_tags);
+                    for edge in safe_edges {
+                        recipient.upsert_edge(edge.target_id, edge.edge_type, edge.weight * 0.8, max_deg);
+                    }
+                    archived_with_autophagy += 1;
                 }
-                archived_with_autophagy += 1;
             }
         }
 
-        // Trophallaxis: high-utility Medium/Long cells share contextual tags with linked neighbors
-        let donor_tags: Vec<(Vec<String>, Vec<String>)> = self
+        // Trophallaxis: high-utility Medium/Long cells share contextual tags strictly with same-tenant neighbors (C-01)
+        let donor_tags: Vec<(String, Vec<String>, Vec<String>)> = self
             .engrams
             .values()
-            .filter(|e| e.is_active && e.q_value >= 0.72 && !e.edges.is_empty())
+            .filter(|e| {
+                tenant_filter.is_none_or(|tid| e.tenant_id == tid)
+                    && e.is_active
+                    && e.q_value >= 0.72
+                    && !e.edges.is_empty()
+            })
             .map(|e| {
                 let targets = e
                     .edges
@@ -2141,36 +2226,42 @@ impl HiveNode {
                     .filter(|ed| ed.edge_type != EdgeType::Contradicts && ed.weight >= 0.45)
                     .map(|ed| ed.target_id.clone())
                     .collect();
-                (targets, e.tags.clone())
+                (e.tenant_id.clone(), targets, e.tags.clone())
             })
             .collect();
 
         let mut trophallaxis_enrichments = 0usize;
-        for (targets, tags) in donor_tags {
-            for tid in targets {
-                if let Some(n) = self.engrams.get_mut(&tid) {
-                    if n.is_active {
+        for (donor_tenant, targets, tags) in donor_tags {
+            for target_id in targets {
+                if let Some(n) = self.engrams.get_mut(&target_id) {
+                    if n.is_active && n.tenant_id == donor_tenant {
                         trophallaxis_enrichments += n.trophallaxis_absorb(&tags);
                     }
                 }
             }
         }
 
-        // Evaporate obsolete pheromone trails
-        self.stigmergy.evaporate(0.12);
+        // Evaporate obsolete pheromone trails when running global sleep
+        if tenant_filter.is_none() {
+            self.stigmergy.evaporate(0.12);
+        }
 
-        // Nurse-Bee Consolidation: cluster >= 3 similar Short/Medium episodes into a distilled Long Procedural cell
-        let consolidated_procedural_cells = self.consolidate_episodic_clusters()?;
+        // Nurse-Bee Consolidation: cluster >= 3 similar Short/Medium episodes strictly within same tenant
+        let consolidated_procedural_cells = self.consolidate_episodic_clusters_for_tenant(tenant_filter)?;
 
-        // Persist updated states in a single SQLite transaction (engrams + stigmergy pheromones)
+        // Persist updated states in a single SQLite transaction
         if let Some(store) = &self.store {
-            let all_refs: Vec<&EngramActor> = self.engrams.values().collect();
-            store.upsert_engrams_batch(&all_refs)?;
+            let scoped_refs: Vec<&EngramActor> = self
+                .engrams
+                .values()
+                .filter(|e| tenant_filter.is_none_or(|tid| e.tenant_id == tid))
+                .collect();
+            store.upsert_engrams_batch(&scoped_refs)?;
             store.save_stigmergy(&self.stigmergy)?;
         }
         self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
 
-        let mitosis_proposal = self.check_mitosis_candidate();
+        let mitosis_proposal = self.check_mitosis_candidate_for_tenant(tenant_filter);
         Ok(SleepCycleReport {
             tier_transitions: transitions,
             archived_with_autophagy,
@@ -2180,12 +2271,13 @@ impl HiveNode {
         })
     }
 
-    fn consolidate_episodic_clusters(&mut self) -> HiveResult<usize> {
+    fn consolidate_episodic_clusters_for_tenant(&mut self, tenant_filter: Option<&str>) -> HiveResult<usize> {
         let candidates: Vec<(String, String, Vec<f32>, Vec<String>, PrivacyTier, String)> = self
             .engrams
             .values()
             .filter(|e| {
-                e.is_active
+                tenant_filter.is_none_or(|tid| e.tenant_id == tid)
+                    && e.is_active
                     && !e.quarantined
                     && (e.tier == MemoryTier::Short || e.tier == MemoryTier::Medium)
                     && matches!(e.kind, MemoryKind::Episodic | MemoryKind::Event | MemoryKind::Fact | MemoryKind::Insight)
@@ -2310,8 +2402,21 @@ impl HiveNode {
 
     /// Executes Live Mitosis, partitioning active engrams into two orthogonal domain child exports.
     pub fn execute_mitosis_split(&self) -> HiveResult<MitosisSplitResult> {
+        self.execute_mitosis_split_for_tenant(None)
+    }
+
+    /// Tenant-scoped Live Mitosis (C2/C-01): partitions strictly engrams matching `tenant_filter`.
+    pub fn execute_mitosis_split_for_tenant(
+        &self,
+        tenant_filter: Option<&str>,
+    ) -> HiveResult<MitosisSplitResult> {
         let mut tag_counts: HashMap<String, usize> = HashMap::new();
-        for e in self.engrams.values().filter(|e| e.is_active && !e.quarantined) {
+        for e in self.engrams.values().filter(|e| {
+            tenant_filter.is_none_or(|tid| e.tenant_id == tid)
+                && e.is_active
+                && !e.quarantined
+                && e.deleted_at.is_none()
+        }) {
             for t in &e.tags {
                 if !t.starts_with("source:") && !t.starts_with("consolidated:") {
                     *tag_counts.entry(t.clone()).or_insert(0) += 1;
@@ -2329,7 +2434,12 @@ impl HiveNode {
         let dom_b = ranked[1].1.clone();
         let mut ids_a = Vec::new();
         let mut ids_b = Vec::new();
-        for e in self.engrams.values().filter(|e| e.is_active && !e.quarantined) {
+        for e in self.engrams.values().filter(|e| {
+            tenant_filter.is_none_or(|tid| e.tenant_id == tid)
+                && e.is_active
+                && !e.quarantined
+                && e.deleted_at.is_none()
+        }) {
             let in_a = e.tags.iter().any(|t| t == &dom_a);
             let in_b = e.tags.iter().any(|t| t == &dom_b);
             if in_a && !in_b {
@@ -2353,13 +2463,30 @@ impl HiveNode {
         })
     }
 
-    fn check_mitosis_candidate(&self) -> Option<MitosisProposal> {
-        let active = self.active_count();
+    fn check_mitosis_candidate_for_tenant(
+        &self,
+        tenant_filter: Option<&str>,
+    ) -> Option<MitosisProposal> {
+        let active = self
+            .engrams
+            .values()
+            .filter(|e| {
+                tenant_filter.is_none_or(|tid| e.tenant_id == tid)
+                    && e.is_active
+                    && !e.quarantined
+                    && e.deleted_at.is_none()
+                    && !e.provenance.revoked
+            })
+            .count();
         if active < 200 {
             return None;
         }
         let mut tag_counts: HashMap<String, usize> = HashMap::new();
-        for e in self.engrams.values().filter(|e| e.is_active) {
+        for e in self
+            .engrams
+            .values()
+            .filter(|e| tenant_filter.is_none_or(|tid| e.tenant_id == tid) && e.is_active)
+        {
             for t in &e.tags {
                 *tag_counts.entry(t.clone()).or_insert(0) += 1;
             }
@@ -2776,6 +2903,24 @@ impl HiveNode {
         Ok(added)
     }
 
+    /// Strictly checks that `origin_node` has a pinned Ed25519 key when `require_pinned_peer` is true (C-02).
+    pub fn receive_federated_antibody_checked(
+        &mut self,
+        antibody: DefensiveAntibody,
+        require_pinned_peer: bool,
+    ) -> HiveResult<bool> {
+        if require_pinned_peer
+            && antibody.origin_node != self.node_id
+            && !self.peer_public_keys.contains_key(&antibody.origin_node)
+        {
+            return Err(HiveError::Security(format!(
+                "untrusted antibody origin peer '{}': pinned Ed25519 public key required",
+                antibody.origin_node
+            )));
+        }
+        self.receive_federated_antibody(antibody)
+    }
+
     /// Creates a signed remediation Vaccine Package from a detected threat pattern.
     pub fn create_vaccine(
         &mut self,
@@ -3048,36 +3193,79 @@ impl HiveNode {
     }
 
     pub fn status(&self) -> NodeStatus {
+        self.status_for_tenant(None)
+    }
+
+    /// Tenant-scoped node status: filters engram counts & tiers strictly to `tenant_id` when
+    /// called by a non-cross-tenant principal and omits global peer/egress telemetry (C1/L3).
+    pub fn status_for_tenant(&self, tenant_id: Option<&str>) -> NodeStatus {
         let mut tier_counts: HashMap<String, usize> = HashMap::new();
-        for e in self.engrams.values() {
+        let mut total_engrams = 0usize;
+        let mut active_engrams = 0usize;
+        for e in self
+            .engrams
+            .values()
+            .filter(|e| tenant_id.is_none_or(|tid| e.tenant_id == tid))
+        {
+            total_engrams += 1;
+            if e.is_active && !e.quarantined && e.deleted_at.is_none() && !e.provenance.revoked {
+                active_engrams += 1;
+            }
             *tier_counts.entry(e.tier.as_str().to_string()).or_insert(0) += 1;
         }
-        let (egress_event_count, egress_ledger_available, read_err) =
+        let (egress_event_count, egress_ledger_available, read_err) = if tenant_id.is_some() {
+            (0, self.has_durable_store(), None)
+        } else {
             match self.egress_lifetime_stats() {
                 Ok(stats) => (stats.total_events as usize, true, None),
                 Err(e) => (0, false, Some(format!("status_egress_ledger_read: {e}"))),
-            };
+            }
+        };
         let audit_degraded = self.audit_degraded || !egress_ledger_available;
-        let last_audit_error = self.last_audit_error.clone().or(read_err);
+        let last_audit_error = if tenant_id.is_some() {
+            None
+        } else {
+            self.last_audit_error.clone().or(read_err)
+        };
         NodeStatus {
             node_id: self.node_id.clone(),
             public_key_hex: self.signer.public_key_hex().to_string(),
-            total_engrams: self.engrams.len(),
-            active_engrams: self.active_count(),
+            total_engrams,
+            active_engrams,
             tier_counts,
             fl_round: self.fl_round,
             theta_fed: self.theta_fed,
             telemetry: self.controller.summary(),
-            antibody_count: self.immune.antibodies.len(),
-            shunned_peers: self.immune.shunned_peers.iter().cloned().collect(),
-            peer_reputation: self.peer_reputation.clone(),
-            pending_fl_samples: self.accumulated_samples,
+            antibody_count: if tenant_id.is_some() {
+                0
+            } else {
+                self.immune.antibodies.len()
+            },
+            shunned_peers: if tenant_id.is_some() {
+                Vec::new()
+            } else {
+                self.immune.shunned_peers.iter().cloned().collect()
+            },
+            peer_reputation: if tenant_id.is_some() {
+                HashMap::new()
+            } else {
+                self.peer_reputation.clone()
+            },
+            pending_fl_samples: if tenant_id.is_some() {
+                0
+            } else {
+                self.accumulated_samples
+            },
             federation_policy: self.federation_policy.clone(),
             egress_event_count,
             durable_audit_store: self.has_durable_store(),
             egress_ledger_available,
             audit_degraded,
-            audit_write_failures: self.audit_write_failures,
+            audit_write_failures: if tenant_id.is_some() {
+                0
+            } else {
+                self.audit_write_failures
+            },
             last_audit_error,
         }
     }

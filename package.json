@@ -1,6 +1,6 @@
 {
   "name": "hive-mind",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "private": true,
   "description": "HIVE MIND: Federated agent-memory platform where every memory is a self-evolving micro-actor",
   "license": "Apache-2.0",

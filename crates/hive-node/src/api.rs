@@ -140,7 +140,8 @@ impl AppState {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
 
-        if !self.require_peer_auth && sig.is_none() {
+        let peer_auth_enforced = self.require_peer_auth || self.enterprise_auth;
+        if !peer_auth_enforced && sig.is_none() {
             if let Some(pid) = &peer_id {
                 self.enforce_rate_limit(pid).await?;
             }
@@ -158,7 +159,7 @@ impl AppState {
         let ts: i64 = ts_raw
             .and_then(|s| s.parse().ok())
             .ok_or((StatusCode::UNAUTHORIZED, "invalid X-Hive-Timestamp".to_string()))?;
-        if self.require_peer_auth && nonce.trim().is_empty() {
+        if peer_auth_enforced && nonce.trim().is_empty() {
             return Err((
                 StatusCode::UNAUTHORIZED,
                 "missing X-Hive-Nonce replay protection header".to_string(),
@@ -183,7 +184,7 @@ impl AppState {
                 ));
             }
             (Some(pinned), _) => pinned,
-            (None, Some(hdr)) if !self.require_peer_auth => hdr,
+            (None, Some(hdr)) if !peer_auth_enforced => hdr,
             _ => {
                 return Err((
                     StatusCode::UNAUTHORIZED,
@@ -406,9 +407,12 @@ async fn health() -> impl IntoResponse {
     }))
 }
 
-async fn status(State(state): State<AppState>) -> Json<NodeStatus> {
+async fn status(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+) -> Json<NodeStatus> {
     let node = state.node.read().await;
-    Json(node.status())
+    Json(node.status_for_tenant(auth.scoped_tenant()))
 }
 
 /// Server-side paginated, filtered, full-text searchable inspection across the ENTIRE dataset (P1.1 / E2).
@@ -572,9 +576,25 @@ async fn delete_engram(
     let reason = q.reason.unwrap_or_else(|| "operator_delete".into());
     let mut node = state.node.write().await;
     auth.ensure_engram_tenant(&node, &id)?;
+    let tid = node
+        .engrams
+        .get(&id)
+        .map(|e| e.tenant_id.clone())
+        .unwrap_or_else(|| auth.principal.tenant_id.clone());
     if q.hard {
         node.hard_delete_engram(&id, &actor, &reason)
             .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
+        if state.enterprise_auth {
+            let _ = node.record_enterprise_audit(
+                &tid,
+                &auth.principal.subject,
+                auth.principal.role.as_str(),
+                "engram.hard_delete",
+                &format!("engram:{id}"),
+                "allowed",
+                &serde_json::json!({"reason": reason}),
+            );
+        }
         Ok(Json(serde_json::json!({
             "deleted": true,
             "hard": true,
@@ -584,6 +604,17 @@ async fn delete_engram(
         let updated = node
             .soft_delete_engram(&id, &actor, &reason)
             .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
+        if state.enterprise_auth {
+            let _ = node.record_enterprise_audit(
+                &tid,
+                &auth.principal.subject,
+                auth.principal.role.as_str(),
+                "engram.soft_delete",
+                &format!("engram:{id}"),
+                "allowed",
+                &serde_json::json!({"reason": reason}),
+            );
+        }
         Ok(Json(serde_json::json!({
             "deleted": true,
             "hard": false,
@@ -733,6 +764,17 @@ async fn revoke_source_body(
     let rec = node
         .revoke_source_for_tenant(&req.source_id, &reason, &actor, &tid)
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    if state.enterprise_auth {
+        let _ = node.record_enterprise_audit(
+            &tid,
+            &auth.principal.subject,
+            auth.principal.role.as_str(),
+            "provenance.source_revoke",
+            &format!("source:{}", req.source_id),
+            "allowed",
+            &serde_json::json!({"reason": reason, "affected": rec.affected_engram_ids.len()}),
+        );
+    }
     Ok(Json(rec))
 }
 
@@ -750,6 +792,17 @@ async fn revoke_source_path(
     let rec = node
         .revoke_source_for_tenant(&source_id, &reason, &actor, &tid)
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    if state.enterprise_auth {
+        let _ = node.record_enterprise_audit(
+            &tid,
+            &auth.principal.subject,
+            auth.principal.role.as_str(),
+            "provenance.source_revoke",
+            &format!("source:{source_id}"),
+            "allowed",
+            &serde_json::json!({"reason": reason, "affected": rec.affected_engram_ids.len()}),
+        );
+    }
     Ok(Json(rec))
 }
 
@@ -904,9 +957,14 @@ async fn ingest(
     let tid = auth.write_tenant(req.tenant_id.as_deref())?;
     req.tenant_id = Some(tid);
     let requested_privacy = req.privacy_tier;
+    let ingested_by = if auth.principal.auth_method == "local_unauth" {
+        None
+    } else {
+        Some(auth.principal.subject.clone())
+    };
     let actor = {
         let mut node = state.node.write().await;
-        node.ingest(req)
+        node.ingest_with_actor(req, ingested_by)
             .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
     };
     state.flush_events().await;
@@ -980,9 +1038,14 @@ async fn recall(
     }
     let start = std::time::Instant::now();
 
+    let metric_tenant = query
+        .tenant_id
+        .clone()
+        .unwrap_or_else(|| auth.principal.tenant_id.clone());
     let (local_res, peer_targets, sanitized_q, local_id, policy) = {
         let mut node = state.node.write().await;
         let mut local_res = node.local_auction(&query);
+        node.record_recall_metric_for_tenant(&metric_tenant, local_res.latency_ms);
         let pol = node.federation_policy.clone();
         if query.include_peers && !pol.allow_peer_recall {
             let reason = format!(
@@ -1004,6 +1067,7 @@ async fn recall(
                 outcome: "blocked".into(),
                 http_status: None,
                 reason: Some(reason.clone()),
+                tenant_id: query.tenant_id.clone(),
             })
             .map_err(|audit_err| {
                 (
@@ -1057,7 +1121,7 @@ async fn recall(
         sla: query.sla,
         top_k: query.top_k,
         include_peers: false,
-        tenant_id: None,
+        tenant_id: query.tenant_id.clone(),
     };
 
     // Fan-out parallel async governed Ed25519-signed HTTP auctions through centralized GovernedHttpClient
@@ -1173,8 +1237,19 @@ async fn feedback(
     let trans = {
         let mut node = state.node.write().await;
         auth.ensure_engram_tenant(&node, &ev.engram_id)?;
+        // Validate every co_recalled_id belongs to caller's tenant before creating any shortcut edge (C2/C-01)
+        for co_id in &ev.co_recalled_ids {
+            if co_id != &ev.engram_id {
+                auth.ensure_engram_tenant(&node, co_id)?;
+            }
+        }
         if ev.origin_node.trim().is_empty() {
             ev.origin_node = node.node_id.clone();
+        } else if ev.origin_node != node.node_id && !auth.principal.role.is_cross_tenant() {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "cross-peer reputation mutation via origin_node requires fleet_admin role".into(),
+            ));
         }
         node.apply_feedback(&ev)
             .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?
@@ -1204,10 +1279,11 @@ async fn hard_switch(
 
 async fn run_sleep(
     State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
 ) -> Result<Json<SleepCycleReport>, (StatusCode, String)> {
     let report = {
         let mut node = state.node.write().await;
-        node.run_sleep_cycle(now_unix_secs())
+        node.run_sleep_cycle_for_tenant(now_unix_secs(), auth.scoped_tenant())
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
     };
     state.flush_events().await;
@@ -1221,11 +1297,18 @@ struct ForageBatchRequest {
 
 async fn forage_admit(
     State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
     Json(req): Json<ForageBatchRequest>,
 ) -> Result<Json<ForageAdmissionReport>, (StatusCode, String)> {
+    let tid = auth.write_tenant(None)?;
+    let ingested_by = if auth.principal.auth_method == "local_unauth" {
+        None
+    } else {
+        Some(auth.principal.subject.clone())
+    };
     let report = {
         let mut node = state.node.write().await;
-        node.admit_forage_batch(&req.candidates)
+        node.admit_forage_batch_for_tenant(&req.candidates, Some(&tid), ingested_by)
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
     };
     state.flush_events().await;
@@ -1255,6 +1338,7 @@ struct UpdateConsentReq {
 
 async fn update_federation_consent(
     State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
     Json(req): Json<UpdateConsentReq>,
 ) -> Result<Json<FederationPolicy>, (StatusCode, String)> {
     let updated = state
@@ -1303,6 +1387,18 @@ async fn update_federation_consent(
                 .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
         })
         .await?;
+    if state.enterprise_auth {
+        let mut node = state.node.write().await;
+        let _ = node.record_enterprise_audit(
+            &auth.principal.tenant_id,
+            &auth.principal.subject,
+            auth.principal.role.as_str(),
+            "federation.consent_update",
+            "/v1/federation/consent",
+            "allowed",
+            &serde_json::json!({"mode": updated.mode.as_str()}),
+        );
+    }
     state.flush_events().await;
     Ok(Json(updated))
 }
@@ -1314,12 +1410,13 @@ struct EgressAuditQuery {
 
 async fn get_egress_audit(
     State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
     Query(q): Query<EgressAuditQuery>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let limit = q.limit.unwrap_or(50).clamp(1, 500);
     let node = state.node.read().await;
     let durable_audit_store = node.has_durable_store();
-    let entries = node.recent_egress_audit(limit).map_err(|e| {
+    let raw_entries = node.recent_egress_audit(limit).map_err(|e| {
         (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({
@@ -1332,6 +1429,36 @@ async fn get_egress_audit(
             })),
         )
     })?;
+    // Strictly tenant-filter outbound egress entries for non-FleetAdmin callers (C-03/H2)
+    if let Some(tid) = auth.scoped_tenant() {
+        let entries: Vec<EgressAuditEntry> = raw_entries
+            .into_iter()
+            .filter(|e| e.tenant_id.as_deref() == Some(tid))
+            .collect();
+        let window_count = entries.len();
+        let blocked_count = entries.iter().filter(|e| !e.allowed || e.outcome == "blocked").count();
+        let total_bytes_sent: usize = entries.iter().map(|e| e.bytes_sent).sum();
+        let confirmed_bytes_sent: usize = entries
+            .iter()
+            .filter(|e| e.outcome == "sent")
+            .map(|e| e.bytes_sent)
+            .sum();
+        return Ok(Json(serde_json::json!({
+            "tenant_scope": tid,
+            "federation_policy": node.federation_policy,
+            "durable_audit_store": durable_audit_store,
+            "audit_degraded": node.audit_degraded,
+            "count": window_count,
+            "window_count": window_count,
+            "window_limit": limit,
+            "truncated": false,
+            "blocked_count": blocked_count,
+            "total_bytes_sent": total_bytes_sent,
+            "confirmed_bytes_sent": confirmed_bytes_sent,
+            "entries": entries,
+        })));
+    }
+    let entries = raw_entries;
     let lifetime = node.egress_lifetime_stats().map_err(|e| {
         (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1419,11 +1546,23 @@ struct TrustPeerReq {
 
 async fn trust_peer(
     State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
     Json(req): Json<TrustPeerReq>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let mut node = state.node.write().await;
     node.pin_trusted_peer(&req.node_id, &req.public_key_hex)
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    if state.enterprise_auth {
+        let _ = node.record_enterprise_audit(
+            &auth.principal.tenant_id,
+            &auth.principal.subject,
+            auth.principal.role.as_str(),
+            "federation.trust_peer",
+            &format!("peer:{}", req.node_id),
+            "allowed",
+            &serde_json::json!({"pubkey_prefix": &req.public_key_hex.chars().take(16).collect::<String>()}),
+        );
+    }
     Ok(Json(serde_json::json!({ "trusted": true, "node_id": req.node_id })))
 }
 
@@ -1443,6 +1582,18 @@ async fn remote_auction(
     }
     query.include_peers = false;
     let mut node = state.node.write().await;
+    if state.enterprise_auth && node.federation_policy.mode == FederationMode::LocalOnly {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "inbound federated auction disabled while node is in local_only mode".into(),
+        ));
+    }
+    if state.enterprise_auth && query.tenant_id.is_none() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "inbound federated auction requires explicit tenant_id when enterprise_auth is enabled".into(),
+        ));
+    }
     Ok(Json(node.local_auction(&query)))
 }
 
@@ -1472,6 +1623,12 @@ async fn get_fl_update(
     let req: FlUpdateReq = serde_json::from_slice(&body)
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid FlUpdateReq: {e}")))?;
     let mut node = state.node.write().await;
+    if state.enterprise_auth && node.federation_policy.mode == FederationMode::LocalOnly {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "inbound FL update disabled while node is in local_only mode".into(),
+        ));
+    }
     // seed = 0 uses OsRng; server enforces min dp_sigma >= 0.02 & max clip_norm <= 1.0
     Ok(Json(node.prepare_fl_update(req.round, req.clip_norm, req.dp_sigma, 0)))
 }
@@ -1498,6 +1655,12 @@ async fn apply_policy(
     let req: ApplyPolicyReq = serde_json::from_slice(&body)
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid ApplyPolicyReq: {e}")))?;
     let mut node = state.node.write().await;
+    if state.enterprise_auth && node.federation_policy.mode == FederationMode::LocalOnly {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "inbound FL policy application disabled while node is in local_only mode".into(),
+        ));
+    }
     node.apply_global_policy(req.round, req.theta_fed, req.blend)
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     Ok(Json(serde_json::json!({ "round": node.fl_round })))
@@ -1618,7 +1781,13 @@ async fn receive_antibody(
     }
     let added = {
         let mut node = state.node.write().await;
-        node.receive_federated_antibody(ab)
+        if state.enterprise_auth && node.federation_policy.mode == FederationMode::LocalOnly {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "inbound peer antibodies disabled while node is in local_only mode".into(),
+            ));
+        }
+        node.receive_federated_antibody_checked(ab, state.require_peer_auth || state.enterprise_auth)
             .map_err(|e| (StatusCode::FORBIDDEN, e.to_string()))?
     };
     Ok(Json(serde_json::json!({ "added": added })))
@@ -1759,15 +1928,28 @@ async fn attest_vaccine(
     let mut pkg: VaccinePackage = serde_json::from_slice(&body)
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid VaccinePackage: {e}")))?;
     let node = state.node.read().await;
+    if state.enterprise_auth && node.federation_policy.mode == FederationMode::LocalOnly {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "inbound peer vaccine attestation disabled while node is in local_only mode".into(),
+        ));
+    }
     if node.immune.is_vaccine_revoked(&pkg.vaccine_id) {
         return Err((StatusCode::FORBIDDEN, "vaccine is revoked".into()));
     }
+    // NEVER probe PrivacyTier::LocalOnly memories on peer-triggered attestation (eliminates regex oracle, C-02)
     let benign: Vec<String> = node
         .engrams
         .values()
-        .filter(|e| e.is_active && !e.quarantined && e.tier >= hive_core::MemoryTier::Short)
+        .filter(|e| {
+            e.is_active
+                && !e.quarantined
+                && e.deleted_at.is_none()
+                && e.tier >= hive_core::MemoryTier::Short
+                && e.privacy_tier != hive_core::PrivacyTier::LocalOnly
+        })
         .take(200)
-        .map(|e| e.content.clone())
+        .map(|e| e.abstract_form.clone().unwrap_or_else(|| e.content.clone()))
         .collect();
     // Evaluate rule safety, signature integrity, and zero benign false positives WITHOUT mutating signed fields
     let rep = dry_run_verify_vaccine(&pkg, &benign, &[]);
@@ -1981,6 +2163,7 @@ struct CreateBackupReq {
 
 async fn create_admin_backup(
     State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
     payload: Option<Json<CreateBackupReq>>,
 ) -> Result<Json<BackupCreateReport>, (StatusCode, String)> {
     let backup_root = state.backup_dir.as_ref().ok_or((
@@ -1988,9 +2171,23 @@ async fn create_admin_backup(
         "backup directory not configured (start hived with --backup-dir)".to_string(),
     ))?;
     let include_key = payload.map(|Json(p)| p.include_key).unwrap_or(false);
-    let node = state.node.read().await;
-    let report = create_verified_backup_from_node(&node, backup_root, include_key)
-        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let report = {
+        let node = state.node.read().await;
+        create_verified_backup_from_node(&node, backup_root, include_key)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
+    };
+    if state.enterprise_auth {
+        let mut node = state.node.write().await;
+        let _ = node.record_enterprise_audit(
+            &auth.principal.tenant_id,
+            &auth.principal.subject,
+            auth.principal.role.as_str(),
+            "admin.backup_create",
+            &report.snapshot_dir,
+            "allowed",
+            &serde_json::json!({"include_key": include_key}),
+        );
+    }
     Ok(Json(report))
 }
 
@@ -2096,10 +2293,11 @@ async fn get_swarm_graph(
 
 async fn mitosis_split(
     State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
 ) -> Result<Json<MitosisSplitResult>, (StatusCode, String)> {
     let node = state.node.read().await;
     let res = node
-        .execute_mitosis_split()
+        .execute_mitosis_split_for_tenant(auth.scoped_tenant())
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     Ok(Json(res))
 }
@@ -2168,6 +2366,12 @@ async fn receive_revocation(
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid revocation: {e}")))?;
     let removed = {
         let mut node = state.node.write().await;
+        if state.enterprise_auth && node.federation_policy.mode == FederationMode::LocalOnly {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "inbound peer revocations disabled while node is in local_only mode".into(),
+            ));
+        }
         node.receive_revocation(rev)
             .map_err(|e| (StatusCode::FORBIDDEN, e.to_string()))?
     };
@@ -2186,25 +2390,54 @@ async fn handle_ws(mut socket: WebSocket, state: AppState, auth: AuthContext) {
     let mut rx = state.tx.subscribe();
     let scoped = auth.scoped_tenant().map(str::to_string);
     let cross_tenant = auth.principal.role.is_cross_tenant();
+    let mut revalidate = tokio::time::interval(Duration::from_secs(1));
     loop {
-        match rx.recv().await {
-            Ok(scoped_ev) => {
-                let allowed = match (&scoped, &scoped_ev.tenant_id) {
-                    (Some(req_t), Some(ev_t)) => req_t == ev_t,
-                    (Some(_), None) => false,
-                    (None, _) => cross_tenant,
+        tokio::select! {
+            _ = revalidate.tick() => {
+                let valid = {
+                    let node = state.node.read().await;
+                    node.is_principal_still_valid(&auth.principal)
                 };
-                if !allowed {
-                    continue;
-                }
-                if let Ok(txt) = serde_json::to_string(&scoped_ev.event) {
-                    if socket.send(Message::Text(txt)).await.is_err() {
-                        break;
-                    }
+                if !valid {
+                    let _ = socket.send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                        code: 1008,
+                        reason: "enterprise credential revoked or expired".into(),
+                    }))).await;
+                    break;
                 }
             }
-            Err(broadcast::error::RecvError::Lagged(_)) => continue,
-            Err(broadcast::error::RecvError::Closed) => break,
+            msg = rx.recv() => {
+                match msg {
+                    Ok(scoped_ev) => {
+                        let valid = {
+                            let node = state.node.read().await;
+                            node.is_principal_still_valid(&auth.principal)
+                        };
+                        if !valid {
+                            let _ = socket.send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                                code: 1008,
+                                reason: "enterprise credential revoked or expired".into(),
+                            }))).await;
+                            break;
+                        }
+                        let allowed = match (&scoped, &scoped_ev.tenant_id) {
+                            (Some(req_t), Some(ev_t)) => req_t == ev_t,
+                            (Some(_), None) => false,
+                            (None, _) => cross_tenant,
+                        };
+                        if !allowed {
+                            continue;
+                        }
+                        if let Ok(txt) = serde_json::to_string(&scoped_ev.event) {
+                            if socket.send(Message::Text(txt)).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
         }
     }
 }

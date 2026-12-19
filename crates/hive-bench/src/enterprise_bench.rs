@@ -128,6 +128,7 @@ fn spawn_enterprise_hived(
     db_path: &Path,
     port: u16,
     bootstrap_token: &str,
+    oidc_pubkey_hex: &str,
 ) -> DaemonGuard {
     let child = Command::new(hived_bin)
         .args([
@@ -146,6 +147,12 @@ fn spawn_enterprise_hived(
             "--enterprise-auth",
             "--api-token",
             bootstrap_token,
+            "--oidc-issuer-pubkey",
+            oidc_pubkey_hex,
+            "--oidc-expected-iss",
+            "https://idp.bench.local",
+            "--oidc-expected-aud",
+            "hive-mind",
         ])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -174,7 +181,19 @@ fn admin_principal() -> EnterprisePrincipal {
         tenant_id: DEFAULT_TENANT_ID.into(),
         role: EnterpriseRole::FleetAdmin,
         auth_method: "bench_admin".into(),
+        token_jti: None,
+        expires_at: None,
     }
+}
+
+fn sign_bench_jwt(signer: &ProvenanceSigner, claims: &OidcJwtClaims) -> String {
+    let hdr_b64 = b64url_encode(br#"{"alg":"EdDSA","typ":"JWT"}"#);
+    let payload_b64 = b64url_encode(&serde_json::to_vec(claims).unwrap());
+    let signing_input = format!("{hdr_b64}.{payload_b64}");
+    let sig_hex = signer.sign_raw_bytes(signing_input.as_bytes());
+    let sig_bytes = hex::decode(&sig_hex).unwrap();
+    let sig_b64 = b64url_encode(&sig_bytes);
+    format!("{signing_input}.{sig_b64}")
 }
 
 fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
@@ -304,8 +323,10 @@ fn bench_live_http_rbac_multitenant_and_metrics(
         .build()
         .unwrap();
 
-    // Start live hived --enterprise-auth
-    let guard1 = spawn_enterprise_hived(hived_bin, &db_path, port, bootstrap_tok);
+    // Start live hived --enterprise-auth with a dedicated Ed25519 OIDC issuer keypair (H-04 key separation)
+    let oidc_signer = ProvenanceSigner::generate_ephemeral("bench-oidc-idp");
+    let oidc_pub = oidc_signer.public_key_hex().to_string();
+    let guard1 = spawn_enterprise_hived(hived_bin, &db_path, port, bootstrap_tok, &oidc_pub);
 
     // 1. Unauthenticated rejection checks
     let mut unauth_rejected = 0usize;
@@ -423,10 +444,11 @@ fn bench_live_http_rbac_multitenant_and_metrics(
         }
     }
 
-    // 5. Live Prometheus /metrics verification (auditor allowed, viewer denied, unauth denied)
+    // 5. Live Prometheus /metrics verification (fleet_admin sees all 12 series; single-tenant auditor
+    // sees tenant-scoped series only and omits global egress/marketplace counters; viewer denied)
     let prom_resp = client
         .get(format!("{base}/metrics"))
-        .bearer_auth(&alpha_auditor)
+        .bearer_auth(&fleet_admin_key)
         .send()
         .unwrap();
     let prom_status = prom_resp.status();
@@ -449,7 +471,20 @@ fn bench_live_http_rbac_multitenant_and_metrics(
         .iter()
         .filter(|s| prom_body.contains(**s))
         .count();
-    let prom_ok = prom_status == reqwest::StatusCode::OK && prom_series == required_series.len();
+    let auditor_prom_resp = client
+        .get(format!("{base}/metrics"))
+        .bearer_auth(&alpha_auditor)
+        .send()
+        .unwrap();
+    let auditor_prom_status = auditor_prom_resp.status();
+    let auditor_prom_body = auditor_prom_resp.text().unwrap_or_default();
+    let auditor_scoped_ok = auditor_prom_status == reqwest::StatusCode::OK
+        && auditor_prom_body.contains("hive_engrams_total")
+        && !auditor_prom_body.contains("hive_egress_confirmed_bytes_total")
+        && !auditor_prom_body.contains("hive_marketplace_installed_total");
+    let prom_ok = prom_status == reqwest::StatusCode::OK
+        && prom_series == required_series.len()
+        && auditor_scoped_ok;
     let viewer_metrics_403 = client
         .get(format!("{base}/metrics"))
         .bearer_auth(&alpha_viewer)
@@ -459,9 +494,8 @@ fn bench_live_http_rbac_multitenant_and_metrics(
         == reqwest::StatusCode::FORBIDDEN;
     let prom_rbac_ok = viewer_metrics_403 && unauth_rejected >= 6;
 
-    // 6. OIDC EdDSA JWT verification + alg:none / expired rejections
+    // 6. OIDC EdDSA JWT verification + alg:none / expired / iss+aud rejections (dedicated IdP signer)
     let now = now_unix_secs();
-    let opened = HiveNode::open_persistent("bench-enterprise", &db_path).unwrap();
     let claims = OidcJwtClaims {
         sub: "oidc-bench-user".into(),
         jti: "jti-bench-rev-1".into(),
@@ -470,8 +504,9 @@ fn bench_live_http_rbac_multitenant_and_metrics(
         exp: now + 3600,
         nbf: Some(now - 5),
         iss: Some("https://idp.bench.local".into()),
+        aud: Some(serde_json::json!("hive-mind")),
     };
-    let valid_jwt = opened.issue_oidc_jwt(&claims).unwrap();
+    let valid_jwt = sign_bench_jwt(&oidc_signer, &claims);
     let alg_none_jwt = format!(
         "{}.{}.",
         b64url_encode(br#"{"alg":"none","typ":"JWT"}"#),
@@ -479,8 +514,7 @@ fn bench_live_http_rbac_multitenant_and_metrics(
     );
     let mut exp_claims = claims.clone();
     exp_claims.exp = now - 30;
-    let expired_jwt = opened.issue_oidc_jwt(&exp_claims).unwrap();
-    drop(opened);
+    let expired_jwt = sign_bench_jwt(&oidc_signer, &exp_claims);
 
     let oidc_jwt_verified = client
         .get(format!("{base}/v1/engrams"))
@@ -758,7 +792,7 @@ fn bench_live_http_rbac_multitenant_and_metrics(
     drop(guard1);
     let port2 = free_port();
     let base2 = format!("http://127.0.0.1:{port2}");
-    let _guard2 = spawn_enterprise_hived(hived_bin, &db_path, port2, bootstrap_tok);
+    let _guard2 = spawn_enterprise_hived(hived_bin, &db_path, port2, bootstrap_tok, &oidc_pub);
 
     let cold_restart_revocations_persisted = client
         .get(format!("{base2}/v1/engrams"))
@@ -1018,6 +1052,7 @@ fn bench_fleet_1k(dir: &Path) -> EnterpriseFleet1kReport {
                     applied_policy_sha256: Some(pol_v2.policy_sha256.clone()),
                     engram_count: 10,
                     timestamp: Some(now),
+                    heartbeat_sig_hex: None,
                 },
                 &admin,
             )
@@ -1046,6 +1081,7 @@ fn bench_fleet_1k(dir: &Path) -> EnterpriseFleet1kReport {
                 applied_policy_sha256: psha,
                 engram_count: 500 + (i as u64),
                 timestamp: Some(ts),
+                heartbeat_sig_hex: None,
             },
             &admin,
         )
@@ -1256,12 +1292,20 @@ fn bench_marketplace_and_metrics(
         .install_marketplace_integration(bad_sig, vec!["memory:read".into()], &admin)
         .is_err();
 
-    // Over-broad / wildcard scope rejected
-    let overbroad_scope_rejected = node
-        .install_marketplace_integration(catalog[0].clone(), vec!["admin:*".into()], &admin)
-        .is_err();
+    // Non-vacuous over-broad / wildcard scope check: supply ALL required scopes PLUS "admin:*"
+    // and assert explicit over-broad/disallowed scope rejection (H4/M-02 closure)
+    let mut overbroad_scopes = catalog[0].required_scopes.clone();
+    overbroad_scopes.push("admin:*".into());
+    let overbroad_scope_rejected = match node.install_marketplace_integration(
+        catalog[0].clone(),
+        overbroad_scopes,
+        &admin,
+    ) {
+        Err(e) => e.to_string().contains("over-broad or disallowed scope"),
+        Ok(_) => false,
+    };
 
-    // Incompatible SemVer rejected (validly re-signed so SemVer check itself triggers!)
+    // Incompatible SemVer rejected (validly re-signed with domain separator so SemVer check itself triggers!)
     let mut bad_ver = catalog[0].clone();
     bad_ver.min_hive_version = "99.0.0".into();
     bad_ver.max_hive_version = "99.9.9".into();
@@ -1276,12 +1320,21 @@ fn bench_marketplace_and_metrics(
         bad_ver.least_privilege_only,
         &bad_ver.description,
     );
-    bad_ver.ed25519_sig = node
-        .signer
-        .sign_raw_bytes(bad_ver.manifest_sha256.as_bytes());
-    let incompatible_semver_rejected = node
-        .install_marketplace_integration(bad_ver, catalog[0].required_scopes.clone(), &admin)
-        .is_err();
+    let bad_ver_sig_bytes = hive_core::marketplace_manifest_signing_bytes(
+        &bad_ver.manifest_sha256,
+        &bad_ver.id,
+        &bad_ver.version,
+        &bad_ver.publisher,
+    );
+    bad_ver.ed25519_sig = node.signer.sign_raw_bytes(&bad_ver_sig_bytes);
+    let incompatible_semver_rejected = match node.install_marketplace_integration(
+        bad_ver,
+        catalog[0].required_scopes.clone(),
+        &admin,
+    ) {
+        Err(e) => e.to_string().contains("requires HIVE version"),
+        Ok(_) => false,
+    };
 
     // Emergency revocation disables active integration AND blocks future reinstall
     let target_id = catalog[0].id.clone();

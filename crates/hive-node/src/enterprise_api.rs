@@ -190,6 +190,8 @@ pub fn route_required_permission(method: &Method, path: &str) -> Option<Enterpri
 
     // Core memory, P1 commercial, federation, immune, bridge, backup, and WS routes
     match (method.clone(), path) {
+        (Method::GET, "/v1/status") => Some(StatusRead),
+        (Method::GET, "/v1/federation/manifest") => Some(FederationManage),
         (Method::GET, "/v1/engrams") | (Method::GET, "/v1/graph") | (Method::GET, "/v1/events") => {
             Some(EngramRead)
         }
@@ -216,9 +218,9 @@ pub fn route_required_permission(method: &Method, path: &str) -> Option<Enterpri
         (Method::POST, "/v1/migrate/export")
         | (Method::POST, "/v1/migrate/import")
         | (Method::GET, "/v1/migrate/jobs")
-        | (Method::POST, "/v1/bridge/import-memory-db")
         | (Method::POST, "/v1/bridge/import-memory-md")
         | (Method::GET, "/v1/bridge/export-memory-md") => Some(MigrateExecute),
+        (Method::POST, "/v1/bridge/import-memory-db") => Some(BackupManage),
         (Method::GET, "/v1/immune/antibodies") => Some(AuditRead),
         (Method::POST, "/v1/immune/vaccines") => Some(FederationManage),
         (Method::GET, "/v1/admin/backups")
@@ -322,19 +324,22 @@ pub async fn enterprise_auth_middleware(
         None => None,
     };
 
-    // Public/UI/health/discovery routes and Ed25519 peer-authenticated federation routes bypass operator Bearer auth
-    let is_exempt = matches!(
+    // Public/UI/health routes and Ed25519 peer-authenticated federation routes bypass operator Bearer auth.
+    // Under --enterprise-auth, /v1/status and /v1/federation/manifest are NOT exempt (require StatusRead / FederationManage) (C1/C-02/L3).
+    // Peer-to-peer routes still fail closed in their handlers via require_peer_auth + LocalOnly consent guard.
+    let is_peer_p2p_route = matches!(
         path.as_str(),
-        "/" | "/ui"
-            | "/health"
-            | "/v1/status"
-            | "/v1/federation/manifest"
-            | "/v1/federation/auction"
+        "/v1/federation/auction"
             | "/v1/federation/fl-update"
             | "/v1/federation/apply-policy"
             | "/v1/immune/revocations"
             | "/v1/immune/vaccines/attest"
     ) || (path == "/v1/immune/antibodies" && method == Method::POST);
+
+    let is_exempt = matches!(path.as_str(), "/" | "/ui" | "/health")
+        || is_peer_p2p_route
+        || (!state.enterprise_auth
+            && matches!(path.as_str(), "/v1/status" | "/v1/federation/manifest"));
 
     if is_exempt {
         req.extensions_mut()
@@ -376,6 +381,8 @@ pub async fn enterprise_auth_middleware(
                 tenant_id: DEFAULT_TENANT_ID.into(),
                 role: EnterpriseRole::FleetAdmin,
                 auth_method: "static_api_token".into(),
+                token_jti: None,
+                expires_at: None,
             }
         } else {
             let node = state.node.read().await;
@@ -628,10 +635,12 @@ async fn list_audit_chain(
 
 async fn verify_audit_chain(
     State(state): State<AppState>,
-    Extension(_auth): Extension<AuthContext>,
+    Extension(auth): Extension<AuthContext>,
 ) -> Result<Json<AuditChainVerificationReport>, (StatusCode, String)> {
     let node = state.node.read().await;
-    let rep = node.verify_enterprise_audit_chain().map_err(map_hive_err)?;
+    let rep = node
+        .verify_enterprise_audit_chain_for_principal(&auth.principal)
+        .map_err(map_hive_err)?;
     Ok(Json(rep))
 }
 
@@ -683,7 +692,7 @@ async fn fleet_heartbeat(
 ) -> Result<Json<FleetNodeRecord>, (StatusCode, String)> {
     let mut node = state.node.write().await;
     let rec = node
-        .fleet_heartbeat(req, &auth.principal)
+        .fleet_heartbeat_checked(req, &auth.principal, state.enterprise_auth)
         .map_err(map_hive_err)?;
     Ok(Json(rec))
 }
@@ -795,21 +804,49 @@ async fn learning_analytics(
 
 async fn list_marketplace(
     State(state): State<AppState>,
-    Extension(_auth): Extension<AuthContext>,
+    Extension(auth): Extension<AuthContext>,
 ) -> Json<serde_json::Value> {
     let node = state.node.read().await;
     let catalog = node.builtin_marketplace_catalog();
-    let mut installed: Vec<&InstalledIntegrationRecord> =
-        node.enterprise.marketplace_installs.values().collect();
-    installed.sort_by(|a, b| a.id.cmp(&b.id));
-    let mut revocations: Vec<&MarketplaceRevocationRecord> =
-        node.enterprise.marketplace_revocations.values().collect();
-    revocations.sort_by(|a, b| a.id.cmp(&b.id));
-    Json(serde_json::json!({
-        "catalog": catalog,
-        "installed": installed,
-        "revocations": revocations,
-    }))
+    if auth.principal.role.is_cross_tenant() {
+        let mut installed: Vec<&InstalledIntegrationRecord> =
+            node.enterprise.marketplace_installs.values().collect();
+        installed.sort_by(|a, b| a.id.cmp(&b.id));
+        let mut revocations: Vec<&MarketplaceRevocationRecord> =
+            node.enterprise.marketplace_revocations.values().collect();
+        revocations.sort_by(|a, b| a.id.cmp(&b.id));
+        Json(serde_json::json!({
+            "catalog": catalog,
+            "installed": installed,
+            "revocations": revocations,
+        }))
+    } else {
+        // Non-FleetAdmin callers see catalog + sanitized installed status (no cross-tenant admin usernames, M-06)
+        let mut installed: Vec<serde_json::Value> = node
+            .enterprise
+            .marketplace_installs
+            .values()
+            .map(|r| {
+                serde_json::json!({
+                    "id": r.id,
+                    "version": r.version,
+                    "granted_scopes": r.granted_scopes,
+                    "installed_at": r.installed_at,
+                    "enabled": r.enabled,
+                })
+            })
+            .collect();
+        installed.sort_by(|a, b| {
+            a.get("id")
+                .and_then(|v| v.as_str())
+                .cmp(&b.get("id").and_then(|v| v.as_str()))
+        });
+        Json(serde_json::json!({
+            "catalog": catalog,
+            "installed": installed,
+            "revocations": [],
+        }))
+    }
 }
 
 #[derive(Deserialize)]
@@ -1241,10 +1278,20 @@ mod tests {
             reqwest::StatusCode::UNAUTHORIZED
         );
 
-        // 7. Audit chain verification + signed checkpoint
+        // 7. Audit chain verification + signed checkpoint (global checkpoint restricted to FleetAdmin, M-06)
+        assert_eq!(
+            client
+                .post(format!("{base}/v1/enterprise/audit/checkpoint"))
+                .bearer_auth(&alpha_auditor)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::FORBIDDEN
+        );
         let cp_resp = client
             .post(format!("{base}/v1/enterprise/audit/checkpoint"))
-            .bearer_auth(&alpha_auditor)
+            .bearer_auth(&admin_tok)
             .send()
             .await
             .unwrap();
@@ -1259,7 +1306,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ver["verified"], true);
-        assert!(ver["entries_checked"].as_u64().unwrap() >= 5);
+        assert!(ver["entries_checked"].as_u64().unwrap() >= 1);
         assert!(ver["checkpoints_checked"].as_u64().unwrap() >= 1);
 
         // 8. Fleet HTTP enroll, policy, rollout, heartbeat, drift, revoke
@@ -1319,6 +1366,7 @@ mod tests {
                 .status(),
             reqwest::StatusCode::OK
         );
+        // Unsigned HTTP heartbeat under --enterprise-auth MUST fail closed (M-01)
         assert_eq!(
             client
                 .post(format!("{base}/v1/enterprise/fleet/heartbeat"))
@@ -1329,6 +1377,34 @@ mod tests {
                     applied_policy_sha256: pol["policy_sha256"].as_str().map(str::to_string),
                     engram_count: 10,
                     timestamp: Some(now),
+                    heartbeat_sig_hex: None,
+                })
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::FORBIDDEN
+        );
+        // Properly Ed25519-signed heartbeat succeeds
+        let hb_bytes = hive_core::fleet_heartbeat_signing_bytes(
+            "edge-http-1",
+            Some("pol-http-v1"),
+            pol["policy_sha256"].as_str(),
+            10,
+            now,
+        );
+        let hb_sig = edge_signer.sign_raw_bytes(&hb_bytes);
+        assert_eq!(
+            client
+                .post(format!("{base}/v1/enterprise/fleet/heartbeat"))
+                .bearer_auth(&admin_tok)
+                .json(&FleetHeartbeatRequest {
+                    node_id: "edge-http-1".into(),
+                    applied_policy_version: Some("pol-http-v1".into()),
+                    applied_policy_sha256: pol["policy_sha256"].as_str().map(str::to_string),
+                    engram_count: 10,
+                    timestamp: Some(now),
+                    heartbeat_sig_hex: Some(hb_sig.clone()),
                 })
                 .send()
                 .await
@@ -1367,6 +1443,7 @@ mod tests {
                     applied_policy_sha256: pol["policy_sha256"].as_str().map(str::to_string),
                     engram_count: 10,
                     timestamp: Some(now),
+                    heartbeat_sig_hex: Some(hb_sig),
                 })
                 .send()
                 .await
@@ -1441,6 +1518,7 @@ mod tests {
             exp: now + 3600,
             nbf: Some(now - 5),
             iss: Some("https://idp.alpha.example".into()),
+            aud: None,
         };
         let reopened = HiveNode::open_persistent("ent-http", &db_path).unwrap();
         let jwt = reopened.issue_oidc_jwt(&oidc_claims).unwrap();
@@ -1476,7 +1554,7 @@ mod tests {
             reqwest::StatusCode::UNAUTHORIZED
         );
 
-        // 12. Live /ui renders v2.0.0 Enterprise Control Plane with zero ?token= query strings
+        // 12. Live /ui renders Enterprise Control Plane with zero ?token= query strings or inline onclick
         let ui_html = client
             .get(format!("{base}/ui"))
             .send()
@@ -1487,6 +1565,153 @@ mod tests {
             .unwrap();
         assert!(ui_html.contains("Enterprise Control Plane"));
         assert!(!ui_html.contains("?token="));
+
+        // 13. v2.0.1 Live HTTP Hardening checks (C1/C-02/C-03/C2/M2/L3)
+        // Unauthenticated /v1/status, /v1/federation/*, /v1/immune/* MUST be blocked (401/403)
+        assert_eq!(
+            client.get(format!("{base}/v1/status")).send().await.unwrap().status(),
+            reqwest::StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            client.get(format!("{base}/v1/federation/manifest")).send().await.unwrap().status(),
+            reqwest::StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            client
+                .post(format!("{base}/v1/federation/auction"))
+                .json(&serde_json::json!({"query_text": "test"}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            client
+                .post(format!("{base}/v1/federation/apply-policy"))
+                .json(&serde_json::json!({"round": 999, "theta_fed": [0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            client
+                .post(format!("{base}/v1/immune/vaccines/attest"))
+                .json(&serde_json::json!({}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::UNAUTHORIZED
+        );
+        // TenantAdmin denied node-global FederationManage, BackupManage, tokens/revoke, import-memory-db
+        let alpha_ta_k: serde_json::Value = client
+            .post(format!("{base}/v1/enterprise/keys"))
+            .bearer_auth(&admin_tok)
+            .json(&serde_json::json!({"tenant_id": "alpha", "role": "tenant_admin", "label": "ta-sec"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let alpha_ta = alpha_ta_k["plaintext_api_key"].as_str().unwrap().to_string();
+        assert_eq!(
+            client
+                .post(format!("{base}/v1/federation/consent"))
+                .bearer_auth(&alpha_ta)
+                .json(&serde_json::json!({"mode": "mesh_enabled"}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            client
+                .post(format!("{base}/v1/admin/backup"))
+                .bearer_auth(&alpha_ta)
+                .json(&serde_json::json!({"include_key": true}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            client
+                .post(format!("{base}/v1/enterprise/tokens/revoke"))
+                .bearer_auth(&alpha_ta)
+                .json(&serde_json::json!({"token_id": "other-tenant-jti", "reason": "dos"}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            client
+                .post(format!("{base}/v1/bridge/import-memory-db"))
+                .bearer_auth(&alpha_ta)
+                .json(&serde_json::json!({"db_path": "/tmp/nope.db"}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::FORBIDDEN
+        );
+        // Cross-tenant co_recalled_ids in feedback MUST return 404, forged origin_node MUST return 403
+        assert_eq!(
+            client
+                .post(format!("{base}/v1/feedback"))
+                .bearer_auth(&alpha_ta)
+                .json(&serde_json::json!({
+                    "query_id": "q-sec-1",
+                    "engram_id": alpha_eid,
+                    "origin_node": "ent-http",
+                    "reward": 1.0,
+                    "session_id": "s1",
+                    "co_recalled_ids": [beta_eid]
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            client
+                .post(format!("{base}/v1/feedback"))
+                .bearer_auth(&alpha_ta)
+                .json(&serde_json::json!({
+                    "query_id": "q-sec-2",
+                    "engram_id": alpha_eid,
+                    "origin_node": "honest-peer",
+                    "reward": -1.0,
+                    "session_id": "s1",
+                    "co_recalled_ids": []
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::FORBIDDEN
+        );
+        // Tenant-scoped /metrics MUST NOT expose global egress or marketplace series
+        let ta_metrics = client
+            .get(format!("{base}/metrics"))
+            .bearer_auth(&alpha_auditor)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(ta_metrics.contains("hive_engrams_total"));
+        assert!(!ta_metrics.contains("hive_egress_confirmed_bytes_total"));
+        assert!(!ta_metrics.contains("hive_marketplace_installed_total"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

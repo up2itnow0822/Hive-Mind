@@ -113,6 +113,7 @@ export const IngestRequestSchema = z.object({
   importance: z.number().int().min(1).max(10).default(5),
   source_peer: z.string().nullable().optional(),
   provenance: ProvenanceInputSchema.optional(),
+  tenant_id: z.string().min(1).max(64).optional(),
 });
 export type IngestRequest = z.input<typeof IngestRequestSchema>;
 
@@ -385,6 +386,7 @@ export interface EngramQueryFilter {
   sort_by?: string;
   limit?: number;
   offset?: number;
+  tenant_id?: string;
 }
 
 export interface EngramSummary {

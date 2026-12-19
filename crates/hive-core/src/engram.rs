@@ -124,6 +124,9 @@ pub struct EngramActor {
     /// Multi-tenant workspace partition identifier (`"default"` in single-tenant mode) (v2.0.0 E2).
     #[serde(default = "crate::enterprise_types::default_tenant_id")]
     pub tenant_id: String,
+    /// Server-authenticated principal subject recorded at ingest (immutable; prevents `author_agent` spoofing in k>=5 analytics).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ingested_by: Option<String>,
 }
 
 impl EngramActor {
@@ -212,6 +215,7 @@ impl EngramActor {
             }],
             owner_migration_job_id: None,
             tenant_id: crate::enterprise_types::default_tenant_id(),
+            ingested_by: None,
         }
     }
 

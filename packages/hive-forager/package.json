@@ -1,6 +1,6 @@
 {
   "name": "@hive-mind/forager",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "Bounded concurrent Research Forager Bee swarm with Waggle Dance recruitment and Guard-Bee quarantine",
   "license": "Apache-2.0",
   "repository": {

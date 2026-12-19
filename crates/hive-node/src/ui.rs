@@ -421,9 +421,7 @@ const HIVE_UI_HTML: &str = r#"<!doctype html>
         Matched-Task Token &amp; Cost Savings ROI Report
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
           <button class="sec" id="btnRefreshRoi">Refresh ROI</button>
-          <a id="btnExportRoiCsv" href="/v1/analytics/roi?format=csv" download="hive-roi-report.csv" style="text-decoration:none;">
-            <button class="sec" type="button">Download CSV</button>
-          </a>
+          <button class="sec" id="btnExportRoiCsv" type="button">Download CSV</button>
           <button class="sec" id="btnExportRoiJson">Download JSON</button>
         </div>
       </h2>
@@ -752,12 +750,16 @@ async function openInspectorDetail(id) {
 
 async function refreshAll() {
   const [st, abs, gr, eg, conflicts] = await Promise.all([
-    apiFetch('/v1/status').then(r => r.json()),
-    apiFetch('/v1/immune/antibodies').then(r => r.json()),
-    apiFetch('/v1/graph').then(r => r.json()),
-    apiFetch('/v1/audit/egress?limit=25').then(r => r.json()),
-    apiFetch('/v1/contradictions?status=open').then(r => r.ok ? r.json() : []),
+    apiFetch('/v1/status').then(r => r.ok ? r.json() : null).catch(() => null),
+    apiFetch('/v1/immune/antibodies').then(r => r.ok ? r.json() : []).catch(() => []),
+    apiFetch('/v1/graph').then(r => r.ok ? r.json() : { nodes: [], edges: [] }).catch(() => ({ nodes: [], edges: [] })),
+    apiFetch('/v1/audit/egress?limit=25').then(r => r.ok ? r.json() : { entries: [], total_bytes_sent: 0, blocked_count: 0 }).catch(() => ({ entries: [], total_bytes_sent: 0, blocked_count: 0 })),
+    apiFetch('/v1/contradictions?status=open').then(r => r.ok ? r.json() : []).catch(() => []),
   ]);
+  if (!st) {
+    document.getElementById('nodeId').textContent = 'auth required';
+    return;
+  }
   document.getElementById('nodeId').textContent = st.node_id;
   document.getElementById('pubKey').textContent = 'ed25519:' + (st.public_key_hex || '').slice(0, 12);
   document.getElementById('statActive').textContent = `${st.active_engrams} / ${st.total_engrams}`;
@@ -1279,7 +1281,7 @@ async function runLiveTour() {
     });
     if (!bResp.ok) {
       const msg = await bResp.text();
-      if (bResp.status === 400 && msg.includes('--backup-dir')) {
+      if ((bResp.status === 400 || bResp.status === 403) && msg.includes('--backup-dir')) {
         setTourStep(s4, 'warn', '4. Anchored Backup ⚠ SKIPPED', msg, '#fbbf24');
       } else {
         setTourStep(s4, 'fail', '4. Anchored Backup ✗ FAILED', `HTTP ${bResp.status}: ${msg}`, '#f87171');
@@ -1489,7 +1491,7 @@ async function loadEnterpriseTab() {
     const cohorts = a.published_cohorts || [];
     document.getElementById('entAnalyticsBox').innerHTML =
       `Scope: <code>${esc(a.tenant_scope)}</code> · Enforced k-floor: <strong>k &ge; ${a.k_anonymity_threshold}</strong> · Suppressed (&lt;k): <strong>${a.suppressed_small_cohorts}</strong> · Excluded revoked/deleted: <strong>${a.excluded_revoked_or_deleted}</strong>` +
-      (cohorts.length ? '<div style="margin-top:6px;">' + cohorts.map(c => `<div class="event-item"><strong>${esc(c.cohort_tag)}</strong> · contributors=${c.distinct_contributors} · memories=${c.active_memories} · reuse=${(c.reuse_rate*100).toFixed(1)}% · meanQ=${c.mean_q_value.toFixed(3)}</div>`).join('') : '<div class="muted" style="margin-top:4px;">No cohorts currently meet k &ge; 5 distinct contributors.</div>');
+      (cohorts.length ? '<div style="margin-top:6px;">' + cohorts.map(c => `<div class="event-item"><strong>${esc(c.cohort_tag)}</strong> · contributors=${c.distinct_contributors} · memories=${c.active_memories} · reuse=${(c.reuse_rate*100).toFixed(1)}% · meanQ=${c.mean_q_value.toFixed(3)}</div>`).join('') + '</div>' : '<div class="muted" style="margin-top:4px;">No cohorts currently meet k &ge; 5 distinct contributors.</div>');
   }
   if (mktResp.ok) {
     const m = await mktResp.json();
@@ -1501,19 +1503,38 @@ async function loadEnterpriseTab() {
         : '<span class="pill">verified ed25519</span>';
       return `<div class="event-item" style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
         <div><strong>${esc(c.name)}</strong> <code>v${esc(c.version)}</code> ${state}<br/><span class="muted">${esc(c.description)} · scopes: ${esc((c.required_scopes||[]).join(', '))}</span></div>
-        ${!revokedIds.has(c.id) && !installedIds.has(c.id) ? `<button class="sec" onclick="installMarketItem('${esc(c.id)}')">Install</button>` : ''}
+        ${!revokedIds.has(c.id) && !installedIds.has(c.id) ? `<button class="sec" data-market-id="${esc(c.id)}">Install</button>` : ''}
       </div>`;
     }).join('');
   }
 }
 
-window.installMarketItem = async (id) => {
+document.getElementById('entMarketplaceList').addEventListener('click', async (ev) => {
+  const btn = ev.target && ev.target.closest ? ev.target.closest('button[data-market-id]') : null;
+  if (!btn) return;
+  const id = btn.getAttribute('data-market-id');
+  if (!id) return;
   const r = await apiFetch('/v1/enterprise/marketplace/install', {
     method: 'POST', headers: {'content-type':'application/json'},
     body: JSON.stringify({ integration_id: id })
   });
   if (r.ok) await loadEnterpriseTab();
-};
+});
+
+document.getElementById('btnExportRoiCsv').addEventListener('click', async () => {
+  const r = await apiFetch('/v1/analytics/roi?format=csv');
+  if (!r.ok) return;
+  const csvText = await r.text();
+  const blob = new Blob([csvText], { type: 'text/csv;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = 'hive-roi-report.csv';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+});
 
 document.getElementById('btnEntRefresh').addEventListener('click', loadEnterpriseTab);
 document.getElementById('entTenantSelect').addEventListener('change', (ev) => {
@@ -1543,15 +1564,23 @@ document.getElementById('btnEntCheckpoint').addEventListener('click', async () =
   await loadEnterpriseTab();
 });
 
+let bearerPollTimer = null;
 function connectWs() {
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
   const badge = document.getElementById('wsState');
   // Never pass Bearer credentials in URL query strings (E1 security invariant);
-  // when an API token is active, fall back to header-authenticated polling instead of WS query params.
+  // when an API token is active, run an authenticated polling loop instead of WS query params.
   if (sessionStorage.getItem('hive_api_token')) {
     badge.textContent = 'WS: bearer-poll';
     badge.className = 'pill live';
+    if (!bearerPollTimer) {
+      bearerPollTimer = setInterval(() => { refreshAll(); }, 5000);
+    }
     return;
+  }
+  if (bearerPollTimer) {
+    clearInterval(bearerPollTimer);
+    bearerPollTimer = null;
   }
   const ws = new WebSocket(`${proto}://${location.host}/v1/events`);
   ws.onopen = () => { badge.textContent = 'WS: live'; badge.className = 'pill live'; };
