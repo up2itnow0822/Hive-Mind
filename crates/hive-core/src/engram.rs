@@ -121,6 +121,9 @@ pub struct EngramActor {
     /// Local migration job ID that created and exclusively owns this engram (B10 ownership isolation).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_migration_job_id: Option<String>,
+    /// Multi-tenant workspace partition identifier (`"default"` in single-tenant mode) (v2.0.0 E2).
+    #[serde(default = "crate::enterprise_types::default_tenant_id")]
+    pub tenant_id: String,
 }
 
 impl EngramActor {
@@ -208,6 +211,7 @@ impl EngramActor {
                 hard_switch: false,
             }],
             owner_migration_job_id: None,
+            tenant_id: crate::enterprise_types::default_tenant_id(),
         }
     }
 

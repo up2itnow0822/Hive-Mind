@@ -4,6 +4,33 @@ All notable changes to **HIVE MIND** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.0] - 2026-12-18 — Enterprise Release (RBAC/OIDC, Multi-Tenant Isolation, Tamper-Evident Audit Chain, 1,000-Node Managed Fleet, `k >= 5` Learning Analytics, Signed Marketplace & Prometheus `/metrics`)
+
+Major Enterprise & P2 release following unanimous Dual-Critic Checkpoint #3F `GO FOR v2.0.0` on published immutable Release `v1.2.6` (`1dd84c9f`, PR #40, ID `488585174`, preserved unmodified; Code Critic `96/100` GO; Security Auditor `0` Critical/High/Medium findings).
+
+### Added
+- **`E1` — Enterprise Identity, Scoped API Keys, `EdDSA` OIDC JWTs & Deny-by-Default RBAC (`crates/hive-core/src/enterprise*.rs`, `crates/hive-node/src/{enterprise_api,main}.rs`):**
+  - Added `--enterprise-auth` (`HIVE_ENTERPRISE_AUTH`) and `--oidc-issuer-pubkey` (`HIVE_OIDC_ISSUER_PUBKEY`) CLI/env flags.
+  - Implemented 5 strict deny-by-default roles (`viewer`, `auditor`, `operator`, `tenant_admin`, `fleet_admin`) with explicit route-to-permission enforcement across every REST, WebSocket, and `/metrics` endpoint (unmapped routes denied `403` and logged to `enterprise_audit_chain`).
+  - Implemented `OsRng` scoped API keys (`hive_ent_*`, SHA-256 hashed at rest, zero plaintext persistence, non-escalation guard blocking `tenant_admin -> fleet_admin` minting) and RFC 8037 `EdDSA` OIDC JWT verification (rejecting `alg:none`, expired `exp`, future `nbf`, invalid base64url, and revoked `jti`), with sub-millisecond (`0.2ms`) persistent revocation across cold restarts.
+  - Strictly rejected URL query-string credentials (`?token=`, `?api_key=`, `?access_token=`, etc.) with HTTP `401` and removed `?token=` from the `/ui` WebSocket client.
+- **`E2` — Hard Multi-Tenant Isolation (`crates/hive-core/src/{engram,store,node,commercial}.rs`, `crates/hive-node/src/api.rs`):**
+  - Added idempotent `enterprise_v2_0` SQLite migration indexing `tenant_id` across `engrams`, `contradiction_resolutions`, `revoked_sources`, `usage_telemetry`, and `migration_jobs`.
+  - Enforced strict per-tenant isolation across HNSW/token recall, 2-hop spreading activation, SQLite + FTS5 inspection, direct ID access/mutations (`404`), contradiction detection/resolution, tenant-scoped source revocations, ROI telemetry/CSV, cross-agent migration export/import/resume, `MEMORY.md` bridge export, nurse-bee consolidation, graph links/derivations, and WebSocket `/v1/events` filtering.
+- **`E3` — Append-Only Tamper-Evident Hash-Chained Audit Log (`crates/hive-core/src/{enterprise,enterprise_store}.rs`):**
+  - Added `enterprise_audit_chain` (SHA-256 chain + Ed25519 signature per row, SQLite `BEFORE UPDATE` & `BEFORE DELETE` `RAISE(ABORT, ...)` triggers) and `enterprise_audit_checkpoints` (signed tip checkpoints), with live `/v1/enterprise/audit/verify` detecting byte edits, deleted rows, reordering, and tail truncation (`4/4` offline tamper vectors caught).
+- **`P2.1` — Managed Fleet Administration (`crates/hive-core/src/enterprise_p2.rs`, `crates/hive-node/src/enterprise_api.rs`):**
+  - Added fail-closed Ed25519 fleet node enrollment, signed policy bundles, staged `Canary -> Wave -> Full -> RolledBack` rollouts, heartbeat compliance & drift/offline detection, and fail-closed node revocation — benchmarked at `1,000` signed nodes (`hb p95 = 0.02ms`, `drift = 0.02ms`, `100/100` drifted, `25/25` offline, `10/10` revoked rejected).
+- **`P2.2` — Privacy-Preserving Organizational Learning Analytics (`k >= 5`):**
+  - Added `/v1/enterprise/analytics/learning` clamping requested `k_min` to a non-bypassable floor of `k >= 5`, suppressing all `< 5`-contributor cohorts (`0` small cohort leaks) and excluding revoked/deleted memories (`0` revoked leaks).
+- **`P2.3` — Signed Commercial Integration Marketplace & Prometheus `/metrics`:**
+  - Added 5 Ed25519-signed marketplace manifests with signature verification, least-privilege scope checks (blocking wildcard/admin scopes), SemVer compatibility enforcement, and emergency signed revocation disabling active installs and blocking reinstalls.
+  - Added RBAC-gated `GET /metrics` exposing `12` Prometheus gauge/counter series (`MetricsRead` required).
+- **UI, SDK, CLI, MCP & Verification Suite:**
+  - Added 6th **"Enterprise Control Plane"** tab to `/ui` (whoami/tenant switcher, audit chain verify & checkpoint, fleet drift, `k >= 5` analytics, signed marketplace catalog).
+  - Extended `@hive-mind/sdk` (`X-Hive-Tenant-Id` + 22 Enterprise methods), `@hive-mind/cli` (`hive enterprise <whoami|tenants|keys|audit|fleet|analytics|marketplace|metrics>`), and `@hive-mind/mcp` (`+4` Enterprise tools -> `22` MCP tools total).
+  - Extended `hive-bench` (`37/37` canonical thresholds in `benchmarks/evidence-v2.0.0.json`), `scripts/validate-evidence.py`, `scripts/test-evidence-validator.py` (`191` fixture checks + `193` property checks), and `scripts/check-readme-reconciliation.py` (`32/32` verbatim checks).
+
 ## [1.2.6] - 2026-12-18 — Checkpoint #3E `CursorRules` Boundary & Frontmatter Closure (`NEW-1` Residual)
 
 Surgical closure of the single remaining finding from Independent Dual-Critic Checkpoint #3E (`NEW-1` residual in `CursorRules` export metadata & frontmatter parser) on published immutable Release `v1.2.5` (`a5b86908`, PR #39, ID `488569014`, preserved unmodified; Code Critic `96/100` GO; Security Auditor confirmed `F5-OPEN`, `NEW-2`, `NEW-3`, `NEW-4` cleanly closed with 0 crashes across 18,500+ combined fuzz cases):

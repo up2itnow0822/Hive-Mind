@@ -31,6 +31,7 @@ impl HiveNode {
         EngramSummary {
             id: actor.id.clone(),
             node_id: actor.node_id.clone(),
+            tenant_id: actor.tenant_id.clone(),
             kind: actor.kind,
             tier: actor.tier,
             tier_locked: actor.tier_locked,
@@ -136,6 +137,11 @@ impl HiveNode {
                 }
                 if let Some(af) = author_f {
                     if e.provenance.author_agent != af {
+                        return false;
+                    }
+                }
+                if let Some(ref tid) = filter.tenant_id {
+                    if !tid.trim().is_empty() && e.tenant_id != tid.trim() {
                         return false;
                     }
                 }
@@ -669,6 +675,11 @@ impl HiveNode {
             return Ok(existing.clone());
         }
         let now = now_unix_secs();
+        let rec_tenant = self
+            .engrams
+            .get(&a)
+            .map(|e| e.tenant_id.clone())
+            .unwrap_or_else(crate::enterprise_types::default_tenant_id);
         let rec = ContradictionResolution {
             id: cid.clone(),
             engram_a_id: a,
@@ -683,6 +694,7 @@ impl HiveNode {
             detected_at: now,
             resolved_at: None,
             history: Vec::new(),
+            tenant_id: rec_tenant,
         };
         if let Some(store) = &self.store {
             store.upsert_contradiction(&rec)?;
@@ -694,20 +706,43 @@ impl HiveNode {
     /// Scans active memories for contradictions, temporal supersessions, and uncertain hypotheses
     /// without destroying or silently ranking over conflicting evidence.
     pub fn scan_contradictions(&mut self) -> HiveResult<Vec<ContradictionResolution>> {
-        let active: Vec<(String, String, i64, Vec<f32>)> = self
+        self.scan_contradictions_for_tenant(None)
+    }
+
+    pub fn scan_contradictions_for_tenant(
+        &mut self,
+        tenant_id: Option<&str>,
+    ) -> HiveResult<Vec<ContradictionResolution>> {
+        let active: Vec<(String, String, i64, Vec<f32>, String)> = self
             .engrams
             .values()
             .filter(|e| {
-                e.is_active && !e.quarantined && e.deleted_at.is_none() && !e.provenance.revoked
+                e.is_active
+                    && !e.quarantined
+                    && e.deleted_at.is_none()
+                    && !e.provenance.revoked
+                    && tenant_id.is_none_or(|tid| e.tenant_id == tid)
             })
             .take(500)
-            .map(|e| (e.id.clone(), e.content.clone(), e.created_at, e.embedding.clone()))
+            .map(|e| {
+                (
+                    e.id.clone(),
+                    e.content.clone(),
+                    e.created_at,
+                    e.embedding.clone(),
+                    e.tenant_id.clone(),
+                )
+            })
             .collect();
 
         let mut discovered = Vec::new();
         let max_deg = self.controller.profile.max_out_degree;
         for i in 0..active.len() {
             for j in (i + 1)..active.len() {
+                // Never detect or link contradictions across tenant boundaries (v2.0.0 E2)
+                if active[i].4 != active[j].4 {
+                    continue;
+                }
                 let sim = cosine_f32(&active[i].3, &active[j].3);
                 if sim < 0.16 {
                     continue;
@@ -746,10 +781,21 @@ impl HiveNode {
         &self,
         status_filter: Option<ContradictionStatus>,
     ) -> Vec<ContradictionSideBySide> {
+        self.list_contradictions_for_tenant(status_filter, None)
+    }
+
+    pub fn list_contradictions_for_tenant(
+        &self,
+        status_filter: Option<ContradictionStatus>,
+        tenant_id: Option<&str>,
+    ) -> Vec<ContradictionSideBySide> {
         let mut items: Vec<ContradictionSideBySide> = self
             .contradictions
             .values()
-            .filter(|c| status_filter.map(|st| c.status == st).unwrap_or(true))
+            .filter(|c| {
+                status_filter.map(|st| c.status == st).unwrap_or(true)
+                    && tenant_id.is_none_or(|tid| c.tenant_id == tid)
+            })
             .map(|c| ContradictionSideBySide {
                 resolution: c.clone(),
                 engram_a: self.engrams.get(&c.engram_a_id).map(Self::engram_to_summary),
@@ -938,6 +984,7 @@ impl HiveNode {
                         ],
                         is_inferred: true,
                     }),
+                    tenant_id: Some(existing.tenant_id.clone()),
                 })?;
                 // Mark both competing records superseded by merged record — preserving both intact!
                 for eid in [&existing.engram_a_id, &existing.engram_b_id] {
@@ -1127,12 +1174,27 @@ impl HiveNode {
         }
     }
 
+    pub(crate) fn revocation_map_key(tenant_id: &str, source_id: &str) -> String {
+        if tenant_id == crate::enterprise_types::DEFAULT_TENANT_ID {
+            source_id.to_string()
+        } else {
+            format!("tenant:{tenant_id}::{source_id}")
+        }
+    }
+
+    pub fn engram_belongs_to_tenant(&self, engram_id: &str, tenant_id: &str) -> bool {
+        self.engrams
+            .get(engram_id)
+            .is_some_and(|e| e.tenant_id == tenant_id)
+    }
+
     /// Returns the matching revoked identifier if `source_id` or `source_peer` matches any
-    /// revoked source under canonical recursive case-insensitive `peer:` normalization (B05 / F5 closure).
-    pub(crate) fn is_source_or_peer_revoked(
+    /// revoked source in `tenant_id` under canonical recursive case-insensitive `peer:` normalization (B05 / F5 / E2 closure).
+    pub(crate) fn is_source_or_peer_revoked_for_tenant(
         &self,
         source_id: &str,
         source_peer: Option<&str>,
+        tenant_id: &str,
     ) -> Option<String> {
         let mut candidates = Vec::with_capacity(2);
         if let Some(b) = Self::canonical_revocation_bare(source_id) {
@@ -1148,10 +1210,13 @@ impl HiveNode {
         if candidates.is_empty() {
             return None;
         }
-        for existing_key in self.revoked_sources.keys() {
-            if let Some(rev_bare) = Self::canonical_revocation_bare(existing_key) {
+        for rec in self.revoked_sources.values() {
+            if rec.tenant_id != tenant_id {
+                continue;
+            }
+            if let Some(rev_bare) = Self::canonical_revocation_bare(&rec.source_id) {
                 if candidates.iter().any(|c| c == &rev_bare) {
-                    return Some(existing_key.clone());
+                    return Some(rec.source_id.clone());
                 }
             }
         }
@@ -1165,7 +1230,12 @@ impl HiveNode {
         prov: &MemoryProvenance,
         extra_edges: &[EngramEdge],
     ) -> HiveResult<()> {
-        self.check_provenance_and_peer_admission(prov, None, extra_edges)
+        self.check_provenance_and_peer_admission_for_tenant(
+            prov,
+            None,
+            extra_edges,
+            crate::enterprise_types::DEFAULT_TENANT_ID,
+        )
     }
 
     /// Full identity admission check covering BOTH `MemoryProvenance` (`source_id`, `derived_from_ids`,
@@ -1175,6 +1245,22 @@ impl HiveNode {
         prov: &MemoryProvenance,
         source_peer: Option<&str>,
         extra_edges: &[EngramEdge],
+    ) -> HiveResult<()> {
+        self.check_provenance_and_peer_admission_for_tenant(
+            prov,
+            source_peer,
+            extra_edges,
+            crate::enterprise_types::DEFAULT_TENANT_ID,
+        )
+    }
+
+    /// Tenant-scoped provenance & lineage admission check (B05 / E2 closure).
+    pub fn check_provenance_and_peer_admission_for_tenant(
+        &self,
+        prov: &MemoryProvenance,
+        source_peer: Option<&str>,
+        extra_edges: &[EngramEdge],
+        tenant_id: &str,
     ) -> HiveResult<()> {
         if !prov.has_canonical_verification_status() {
             return Err(HiveError::Security(format!(
@@ -1188,7 +1274,9 @@ impl HiveNode {
                 prov.source_id
             )));
         }
-        if let Some(revoked_match) = self.is_source_or_peer_revoked(&prov.source_id, source_peer) {
+        if let Some(revoked_match) =
+            self.is_source_or_peer_revoked_for_tenant(&prov.source_id, source_peer, tenant_id)
+        {
             return Err(HiveError::Security(format!(
                 "source or peer identity '{revoked_match}' has been revoked and cannot be admitted"
             )));
@@ -1209,6 +1297,7 @@ impl HiveNode {
         let known_revoked_ids: HashSet<&str> = self
             .revoked_sources
             .values()
+            .filter(|r| r.tenant_id == tenant_id)
             .flat_map(|r| {
                 r.affected_engram_ids
                     .iter()
@@ -1224,11 +1313,17 @@ impl HiveNode {
                 )));
             }
             if let Some(parent) = self.engrams.get(&ancestor_id) {
+                if parent.tenant_id != tenant_id {
+                    return Err(HiveError::Security(format!(
+                        "cross-tenant derivation rejected: ancestor memory '{ancestor_id}' belongs to another tenant"
+                    )));
+                }
                 if parent.provenance.revoked
                     || self
-                        .is_source_or_peer_revoked(
+                        .is_source_or_peer_revoked_for_tenant(
                             &parent.provenance.source_id,
                             parent.source_peer.as_deref(),
+                            tenant_id,
                         )
                         .is_some()
                 {
@@ -1264,7 +1359,11 @@ impl HiveNode {
             .filter(|e| {
                 e.provenance.revoked
                     || self
-                        .is_source_or_peer_revoked(&e.provenance.source_id, e.source_peer.as_deref())
+                        .is_source_or_peer_revoked_for_tenant(
+                            &e.provenance.source_id,
+                            e.source_peer.as_deref(),
+                            &e.tenant_id,
+                        )
                         .is_some()
             })
             .map(|e| e.id.clone())
@@ -1408,17 +1507,36 @@ impl HiveNode {
         reason: &str,
         actor_name: &str,
     ) -> HiveResult<SourceRevocationRecord> {
+        self.revoke_source_for_tenant(
+            source_id,
+            reason,
+            actor_name,
+            crate::enterprise_types::DEFAULT_TENANT_ID,
+        )
+    }
+
+    /// Tenant-scoped transitive source revocation (E2 / B05 closure): redacts only primary &
+    /// derived memories inside `tenant_id` so revoking a source in Tenant A never alters Tenant B.
+    pub fn revoke_source_for_tenant(
+        &mut self,
+        source_id: &str,
+        reason: &str,
+        actor_name: &str,
+        tenant_id: &str,
+    ) -> HiveResult<SourceRevocationRecord> {
+        let tid = self.ensure_tenant_active(tenant_id)?;
         let sid = source_id.trim();
         let Some(target_bare) = Self::canonical_revocation_bare(sid) else {
             return Err(HiveError::InvalidTransition("source_id cannot be empty".into()));
         };
         let now = now_unix_secs();
 
-        // 1. Seed with all primary engrams matching `target_bare` under recursive case-insensitive
-        //    `peer:` normalization across both `provenance.source_id` and `source_peer` (F5 closure).
+        // 1. Seed with all primary engrams IN THIS TENANT matching `target_bare` under recursive
+        //    case-insensitive `peer:` normalization across both `provenance.source_id` and `source_peer`.
         let primary_set: HashSet<String> = self
             .engrams
             .values()
+            .filter(|e| e.tenant_id == tid)
             .filter(|e| {
                 Self::canonical_revocation_bare(&e.provenance.source_id).as_deref()
                     == Some(target_bare.as_str())
@@ -1431,14 +1549,14 @@ impl HiveNode {
             .map(|e| e.id.clone())
             .collect();
 
-        // 2. Transitive closure over all derived memories
+        // 2. Transitive closure over all derived memories within the same tenant
         let mut all_affected: HashSet<String> = primary_set.clone();
         loop {
             let mut added_any = false;
             let new_children: Vec<String> = self
                 .engrams
                 .values()
-                .filter(|e| !all_affected.contains(&e.id))
+                .filter(|e| e.tenant_id == tid && !all_affected.contains(&e.id))
                 .filter(|e| {
                     e.provenance
                         .derived_from_ids
@@ -1517,6 +1635,7 @@ impl HiveNode {
             actor: actor_name.to_string(),
             affected_engram_ids: primary_ids,
             derived_engram_ids: derived_ids,
+            tenant_id: tid.clone(),
         };
 
         if let Some(store) = &self.store {
@@ -1536,14 +1655,27 @@ impl HiveNode {
         if self.mutation_audit.len() > 1024 {
             self.mutation_audit.truncate(1024);
         }
-        self.revoked_sources.insert(sid.to_string(), rec.clone());
+        let map_key = Self::revocation_map_key(&tid, sid);
+        self.revoked_sources.insert(map_key, rec.clone());
         self.cached_manifest = None;
         self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
         Ok(rec)
     }
 
     pub fn list_revoked_sources(&self) -> Vec<SourceRevocationRecord> {
-        let mut list: Vec<SourceRevocationRecord> = self.revoked_sources.values().cloned().collect();
+        self.list_revoked_sources_for_tenant(None)
+    }
+
+    pub fn list_revoked_sources_for_tenant(
+        &self,
+        tenant_id: Option<&str>,
+    ) -> Vec<SourceRevocationRecord> {
+        let mut list: Vec<SourceRevocationRecord> = self
+            .revoked_sources
+            .values()
+            .filter(|r| tenant_id.is_none_or(|tid| r.tenant_id == tid))
+            .cloned()
+            .collect();
         list.sort_by(|a, b| b.revoked_at.cmp(&a.revoked_at));
         list
     }
@@ -1570,7 +1702,7 @@ impl HiveNode {
         if let Some(existing) = self
             .usage_telemetry
             .iter_mut()
-            .find(|r| r.task_id == rec.task_id && r.arm == rec.arm)
+            .find(|r| r.tenant_id == rec.tenant_id && r.task_id == rec.task_id && r.arm == rec.arm)
         {
             *existing = rec;
         } else {
@@ -1580,8 +1712,22 @@ impl HiveNode {
     }
 
     pub fn compute_roi_summary(&self, pricing_opt: Option<RoiPricingAssumptions>) -> RoiSummaryReport {
+        self.compute_roi_summary_for_tenant(pricing_opt, None)
+    }
+
+    pub fn compute_roi_summary_for_tenant(
+        &self,
+        pricing_opt: Option<RoiPricingAssumptions>,
+        tenant_id: Option<&str>,
+    ) -> RoiSummaryReport {
         let pricing = pricing_opt.unwrap_or_default();
-        let records = &self.usage_telemetry;
+        let records: Vec<UsageTelemetryRecord> = self
+            .usage_telemetry
+            .iter()
+            .filter(|r| tenant_id.is_none_or(|tid| r.tenant_id == tid))
+            .cloned()
+            .collect();
+        let records = &records;
 
         let compute_costs = |r: &UsageTelemetryRecord| -> (f64, f64, f64) {
             let llm_usd = (r.input_tokens as f64 / 1_000_000.0) * pricing.input_usd_per_1m_tokens
@@ -1740,6 +1886,14 @@ impl HiveNode {
     }
 
     pub fn export_roi_csv(&self, pricing_opt: Option<RoiPricingAssumptions>) -> String {
+        self.export_roi_csv_for_tenant(pricing_opt, None)
+    }
+
+    pub fn export_roi_csv_for_tenant(
+        &self,
+        pricing_opt: Option<RoiPricingAssumptions>,
+        tenant_id: Option<&str>,
+    ) -> String {
         let p = pricing_opt.unwrap_or_default();
         let mut out = String::new();
         out.push_str(&format!(
@@ -1755,7 +1909,11 @@ impl HiveNode {
         out.push_str(
             "id,timestamp,workflow,task_id,arm,input_tokens,cached_input_tokens,output_tokens,embedding_tokens,hive_ops,retries,latency_ms,task_succeeded,llm_cost_usd,hive_operating_cost_usd,total_cost_usd\n",
         );
-        for r in &self.usage_telemetry {
+        for r in self
+            .usage_telemetry
+            .iter()
+            .filter(|r| tenant_id.is_none_or(|tid| r.tenant_id == tid))
+        {
             let llm_usd = (r.input_tokens as f64 / 1_000_000.0) * p.input_usd_per_1m_tokens
                 + (r.cached_input_tokens as f64 / 1_000_000.0) * p.cached_input_usd_per_1m_tokens
                 + (r.output_tokens as f64 / 1_000_000.0) * p.output_usd_per_1m_tokens
@@ -1802,9 +1960,26 @@ impl HiveNode {
         format: MigrationFormat,
         max_privacy_tier: Option<PrivacyTier>,
     ) -> HiveResult<MigrationExportResponse> {
-        let all_engrams: Vec<&EngramActor> = self.engrams.values().collect();
-        let all_contradictions: Vec<ContradictionResolution> =
-            self.contradictions.values().cloned().collect();
+        self.export_migration_for_tenant(format, max_privacy_tier, None)
+    }
+
+    pub fn export_migration_for_tenant(
+        &self,
+        format: MigrationFormat,
+        max_privacy_tier: Option<PrivacyTier>,
+        tenant_id: Option<&str>,
+    ) -> HiveResult<MigrationExportResponse> {
+        let all_engrams: Vec<&EngramActor> = self
+            .engrams
+            .values()
+            .filter(|e| tenant_id.is_none_or(|tid| e.tenant_id == tid))
+            .collect();
+        let all_contradictions: Vec<ContradictionResolution> = self
+            .contradictions
+            .values()
+            .filter(|c| tenant_id.is_none_or(|tid| c.tenant_id == tid))
+            .cloned()
+            .collect();
         crate::migrate::export_memories_with_ceiling(
             &self.node_id,
             &all_engrams,
@@ -1821,6 +1996,10 @@ impl HiveNode {
         let total_records = parsed.engrams.len();
         let mut lossy_mappings = parsed.lossy_mappings;
 
+        let import_tenant = match req.tenant_id.as_deref() {
+            Some(t) => self.ensure_tenant_active(t)?,
+            None => crate::enterprise_types::default_tenant_id(),
+        };
         let resume_requested = req
             .resume_job_id
             .as_deref()
@@ -1864,6 +2043,12 @@ impl HiveNode {
                         existing.total_records
                     )));
                 }
+                if existing.tenant_id != import_tenant {
+                    return Err(HiveError::Security(format!(
+                        "resume_job_id '{rid}' belongs to tenant '{}', cannot resume from tenant '{import_tenant}'",
+                        existing.tenant_id
+                    )));
+                }
                 (rid.to_string(), existing, true)
             } else if req.resume_offset.unwrap_or(0) == 0 {
                 let fresh = MigrationJobRecord {
@@ -1889,6 +2074,7 @@ impl HiveNode {
                     id_mappings: HashMap::new(),
                     lossy_mappings: Vec::new(),
                     privacy_widening_blocked: 0,
+                    tenant_id: import_tenant.clone(),
                 };
                 (rid.to_string(), fresh, false)
             } else {
@@ -1928,6 +2114,7 @@ impl HiveNode {
                 id_mappings: HashMap::new(),
                 lossy_mappings: Vec::new(),
                 privacy_widening_blocked: 0,
+                tenant_id: import_tenant.clone(),
             };
             (new_id, fresh, false)
         };
@@ -1954,10 +2141,19 @@ impl HiveNode {
             }
             if item.provenance.revoked
                 || self
-                    .is_source_or_peer_revoked(&item.provenance.source_id, None)
+                    .is_source_or_peer_revoked_for_tenant(
+                        &item.provenance.source_id,
+                        None,
+                        &job.tenant_id,
+                    )
                     .is_some()
                 || self
-                    .check_provenance_admission(&probe_prov, &item.edges)
+                    .check_provenance_and_peer_admission_for_tenant(
+                        &probe_prov,
+                        None,
+                        &item.edges,
+                        &job.tenant_id,
+                    )
                     .is_err()
             {
                 if !item.id.trim().is_empty() {
@@ -2124,7 +2320,12 @@ impl HiveNode {
                 !item.id.trim().is_empty() && bundle_revoked_ids.contains(&item.id);
             if revoked_by_bundle
                 || self
-                    .check_provenance_admission(&item.provenance, &item.edges)
+                    .check_provenance_and_peer_admission_for_tenant(
+                        &item.provenance,
+                        None,
+                        &item.edges,
+                        &job.tenant_id,
+                    )
                     .is_err()
             {
                 job.rejected_secrets_or_revoked += 1;
@@ -2268,6 +2469,7 @@ impl HiveNode {
             actor.q_value = item.q_value;
             actor.access_count = item.access_count;
             actor.corroboration_count = item.corroboration_count;
+            actor.tenant_id = import_tenant.clone();
             actor.quarantined = item.quarantined;
             actor.is_active = item.is_active;
             actor.deleted_at = item.deleted_at;
@@ -2920,6 +3122,7 @@ mod tests {
                 llm_cost_usd: 0.0,
                 hive_operating_cost_usd: 0.0,
                 total_cost_usd: 0.0,
+                tenant_id: "default".into(),
             })
             .unwrap();
             node.record_usage_telemetry(UsageTelemetryRecord {
@@ -2939,6 +3142,7 @@ mod tests {
                 llm_cost_usd: 0.0,
                 hive_operating_cost_usd: 0.0005,
                 total_cost_usd: 0.0,
+                tenant_id: "default".into(),
             })
             .unwrap();
         }
@@ -3031,6 +3235,7 @@ mod tests {
                 resume_offset: None,
                 max_items_per_batch: None,
                 actor: Some("migrator".into()),
+                tenant_id: None,
             })
             .unwrap();
         assert_eq!(dry.imported_count, ROUND_TRIP_COUNT);
@@ -3047,6 +3252,7 @@ mod tests {
                 resume_offset: Some(0),
                 max_items_per_batch: Some(FIRST_CHUNK),
                 actor: Some("migrator".into()),
+                tenant_id: None,
             })
             .unwrap();
         assert_eq!(part1.status, "in_progress");
@@ -3062,6 +3268,7 @@ mod tests {
                 resume_offset: None,
                 max_items_per_batch: Some(ROUND_TRIP_COUNT),
                 actor: Some("migrator".into()),
+                tenant_id: None,
             })
             .unwrap();
         assert_eq!(part2.status, "completed");
@@ -3093,6 +3300,7 @@ mod tests {
                 resume_offset: None,
                 max_items_per_batch: None,
                 actor: Some("migrator".into()),
+                tenant_id: None,
             })
             .unwrap();
         assert_eq!(reimport.imported_count, 0);
@@ -3110,6 +3318,7 @@ mod tests {
                 resume_offset: None,
                 max_items_per_batch: None,
                 actor: Some("migrator".into()),
+                tenant_id: None,
             })
             .unwrap();
         assert_eq!(claude_job.imported_count, 1);
@@ -3125,6 +3334,7 @@ mod tests {
                 resume_offset: None,
                 max_items_per_batch: None,
                 actor: Some("migrator".into()),
+                tenant_id: None,
             })
             .unwrap();
         assert_eq!(cursor_job.imported_count, 1);
@@ -3140,6 +3350,7 @@ mod tests {
                 resume_offset: None,
                 max_items_per_batch: None,
                 actor: Some("migrator".into()),
+                tenant_id: None,
             })
             .unwrap();
         assert_eq!(mem0_job.imported_count, 1);
@@ -3473,6 +3684,7 @@ mod tests {
             resume_offset: None,
             max_items_per_batch: None,
             actor: Some("attacker".into()),
+            tenant_id: None,
         });
         assert!(
             forged_res.is_err(),
@@ -3507,6 +3719,7 @@ mod tests {
                 resume_offset: None,
                 max_items_per_batch: None,
                 actor: Some("migrator".into()),
+                tenant_id: None,
             })
             .unwrap();
         assert_eq!(reimport_job.imported_count, 0);
@@ -3689,6 +3902,7 @@ mod tests {
                 resume_offset: Some(0),
                 max_items_per_batch: Some(1),
                 actor: Some("migrator".into()),
+                tenant_id: None,
             })
             .unwrap();
         assert_eq!(j1.status, "in_progress");
@@ -3703,6 +3917,7 @@ mod tests {
             resume_offset: Some(1),
             max_items_per_batch: Some(1),
             actor: Some("migrator".into()),
+            tenant_id: None,
         });
         assert!(tampered_resume.is_err(), "resuming with mismatched payload SHA-256 must fail");
 
@@ -3717,6 +3932,7 @@ mod tests {
                 resume_offset: Some(1),
                 max_items_per_batch: Some(1),
                 actor: Some("migrator".into()),
+                tenant_id: None,
             })
             .unwrap();
         assert_eq!(j2.status, "completed");
@@ -3942,6 +4158,7 @@ mod tests {
             resume_offset: Some(1),
             max_items_per_batch: Some(2),
             actor: Some("tester".into()),
+            tenant_id: None,
         });
         assert!(
             err_fresh_nonzero.is_err(),
@@ -3969,6 +4186,7 @@ mod tests {
             id_mappings: HashMap::new(),
             lossy_mappings: Vec::new(),
             privacy_widening_blocked: 0,
+            tenant_id: "default".into(),
         };
         dst.store_ref()
             .unwrap()
@@ -3985,6 +4203,7 @@ mod tests {
             resume_offset: Some(1),
             max_items_per_batch: Some(2),
             actor: Some("tester".into()),
+            tenant_id: None,
         });
         assert!(
             err_legacy.is_err(),
@@ -4010,6 +4229,7 @@ mod tests {
                 resume_offset: Some(0),
                 max_items_per_batch: Some(1),
                 actor: Some("tester".into()),
+                tenant_id: None,
             })
             .unwrap();
         assert_eq!(j1.status, "in_progress");
@@ -4047,6 +4267,7 @@ mod tests {
                 resume_offset: Some(0),
                 max_items_per_batch: Some(10),
                 actor: Some("tester".into()),
+                tenant_id: None,
             })
             .unwrap();
         assert_eq!(jb.status, "completed");
@@ -4074,6 +4295,7 @@ mod tests {
                 resume_offset: Some(1),
                 max_items_per_batch: Some(10),
                 actor: Some("tester".into()),
+                tenant_id: None,
             })
             .unwrap();
         assert_eq!(j2.status, "completed");
@@ -4140,6 +4362,7 @@ mod tests {
                 resume_offset: Some(0),
                 max_items_per_batch: Some(1),
                 actor: Some("tester".into()),
+                tenant_id: None,
             })
             .unwrap();
         assert_eq!(ja1.status, "in_progress");
@@ -4173,6 +4396,7 @@ mod tests {
                 resume_offset: Some(0),
                 max_items_per_batch: Some(1),
                 actor: Some("tester".into()),
+                tenant_id: None,
             })
             .unwrap();
         assert_eq!(jb.status, "completed");
@@ -4196,6 +4420,7 @@ mod tests {
                 resume_offset: Some(1),
                 max_items_per_batch: Some(1),
                 actor: Some("tester".into()),
+                tenant_id: None,
             })
             .unwrap();
         assert_eq!(ja2.status, "completed");
@@ -4280,6 +4505,7 @@ mod tests {
             resume_offset: Some(0),
             max_items_per_batch: Some(1),
             actor: Some("tester".into()),
+            tenant_id: None,
         })
         .unwrap();
         let rev_b = n2
@@ -4292,6 +4518,7 @@ mod tests {
                 resume_offset: Some(0),
                 max_items_per_batch: Some(1),
                 actor: Some("tester".into()),
+                tenant_id: None,
             })
             .unwrap();
         let rev_b_id = rev_b.id_mappings["probe-next"].clone();
@@ -4304,6 +4531,7 @@ mod tests {
             resume_offset: Some(1),
             max_items_per_batch: Some(1),
             actor: Some("tester".into()),
+            tenant_id: None,
         })
         .unwrap();
         // Roll back B FIRST!
@@ -4357,6 +4585,7 @@ mod tests {
             resume_offset: Some(0),
             max_items_per_batch: Some(1),
             actor: Some("tester".into()),
+            tenant_id: None,
         })
         .unwrap();
         assert_eq!(
@@ -4375,6 +4604,7 @@ mod tests {
                 resume_offset: Some(0),
                 max_items_per_batch: Some(1),
                 actor: Some("tester".into()),
+                tenant_id: None,
             })
             .unwrap();
         assert_eq!(jc.id_mappings["probe-next"], "probe-next");
@@ -4395,6 +4625,7 @@ mod tests {
             resume_offset: Some(0),
             max_items_per_batch: Some(1),
             actor: Some("tester".into()),
+            tenant_id: None,
         })
         .unwrap();
         // Inject an out-of-band foreign non-migration actor directly at `probe-next` in SQLite!
@@ -4417,6 +4648,7 @@ mod tests {
             resume_offset: Some(1),
             max_items_per_batch: Some(1),
             actor: Some("tester".into()),
+            tenant_id: None,
         });
         assert!(
             resume_err.is_err(),
@@ -4525,6 +4757,7 @@ mod tests {
                 resume_offset: Some(0),
                 max_items_per_batch: None,
                 actor: Some("tester".into()),
+                tenant_id: None,
             })
             .unwrap();
         assert_eq!(job.imported_count, 2);
@@ -4620,6 +4853,7 @@ mod tests {
                 resume_offset: Some(0),
                 max_items_per_batch: Some(1),
                 actor: Some("tester".into()),
+                tenant_id: None,
             })
             .unwrap();
         assert_eq!(ja1.status, "in_progress");
@@ -4635,6 +4869,7 @@ mod tests {
                 resume_offset: Some(0),
                 max_items_per_batch: Some(1),
                 actor: Some("tester".into()),
+                tenant_id: None,
             })
             .unwrap();
         let b_id = jb.id_mappings["probe-next"].clone();
@@ -4651,6 +4886,7 @@ mod tests {
                 resume_offset: Some(1),
                 max_items_per_batch: Some(1),
                 actor: Some("tester".into()),
+                tenant_id: None,
             })
             .unwrap();
         assert_eq!(ja2.status, "completed");
@@ -4732,6 +4968,7 @@ mod tests {
                 id_mappings: HashMap::new(),
                 lossy_mappings: Vec::new(),
                 privacy_widening_blocked: 0,
+                tenant_id: "default".into(),
             };
             n4.store_ref().unwrap().upsert_migration_job(&mk_job("old-job-1", 100)).unwrap();
             n4.store_ref().unwrap().upsert_migration_job(&mk_job("new-job-2", 200)).unwrap();

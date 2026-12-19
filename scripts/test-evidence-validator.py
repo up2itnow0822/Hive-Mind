@@ -448,6 +448,119 @@ def make_valid_fixture(manifest: dict, corpus_specs: dict, ver: str = "1.1.5") -
             "external_ecosystems": ["claude_code", "cursor_rules", "mem0_jsonl"],
             "elapsed_ms": 6500.0,
         }
+    if ver_parts >= (2, 0, 0):
+        doc["enterprise_rbac_audit"] = {
+            "roles_verified": 5,
+            "denied_checks_enforced": 14,
+            "unauthenticated_checks_rejected": 6,
+            "query_token_vectors_rejected": 3,
+            "oidc_jwt_verified": True,
+            "oidc_alg_none_and_expired_rejected": True,
+            "api_key_revocation_ms": 0.6,
+            "jwt_revocation_ms": 0.5,
+            "cold_restart_revocations_persisted": True,
+            "plaintext_key_leaks_in_sqlite": 0,
+            "elapsed_ms": 120.0,
+        }
+        doc["enterprise_multitenant_audit"] = {
+            "tenants_tested": 3,
+            "recalls_executed": 30,
+            "cross_tenant_leaks": 0,
+            "cross_tenant_header_spoof_rejected": True,
+            "cross_tenant_id_probe_blocked": True,
+            "cross_tenant_edge_and_derivation_rejected": True,
+            "tenant_scoped_revocation_isolated": True,
+            "tenant_scoped_roi_and_migration_isolated": True,
+            "cold_restart_isolation_persisted": True,
+            "elapsed_ms": 80.0,
+        }
+        doc["enterprise_audit_chain_audit"] = {
+            "entries_appended": 25,
+            "checkpoints_verified": 1,
+            "chain_verified": True,
+            "sql_update_trigger_blocked": True,
+            "sql_delete_trigger_blocked": True,
+            "tamper_vectors_tested": 4,
+            "tamper_vectors_detected": 4,
+            "elapsed_ms": 45.0,
+        }
+        doc["enterprise_fleet_1k"] = {
+            "enrolled_nodes": 1000,
+            "unsigned_enroll_rejected": True,
+            "signed_policies_published": 2,
+            "staged_rollout_and_rollback_verified": True,
+            "compliant_nodes": 865,
+            "drifted_nodes_expected": 100,
+            "drifted_nodes_detected": 100,
+            "offline_nodes_expected": 25,
+            "offline_nodes_detected": 25,
+            "revoked_nodes_count": 10,
+            "revoked_nodes_rejected": 10,
+            "heartbeat_p95_ms": 0.05,
+            "drift_detect_ms": 0.25,
+            "elapsed_ms": 150.0,
+        }
+        doc["enterprise_learning_analytics_audit"] = {
+            "requested_k_min": 1,
+            "k_anonymity_enforced": 5,
+            "large_cohorts_published": 3,
+            "small_cohorts_suppressed": 4,
+            "small_cohort_leaks": 0,
+            "revoked_or_deleted_excluded": 6,
+            "revoked_or_deleted_leaks": 0,
+            "tenant_isolation_verified": True,
+            "elapsed_ms": 12.0,
+        }
+        doc["enterprise_marketplace_metrics_audit"] = {
+            "catalog_manifests_verified": 5,
+            "installed_count": 5,
+            "tampered_sig_rejected": True,
+            "overbroad_scope_rejected": True,
+            "incompatible_semver_rejected": True,
+            "emergency_revocation_enforced": True,
+            "prometheus_metrics_verified": True,
+            "metrics_rbac_enforced": True,
+            "metrics_series_checked": 12,
+            "elapsed_ms": 18.0,
+        }
+        doc["thresholds"].extend([
+            {
+                "name": "e1_enterprise_rbac_and_instant_revocation",
+                "passed": True,
+                "observed": "roles=5, denied=14, unauth=6, qs401=3, jwt=true/true, rev=0.6ms/0.5ms, cold=true, plain_leaks=0",
+                "threshold": "roles=5, denied>=12, unauth>=6, qs401>=3, jwt=true/true, rev<1000ms, cold=true, plain_leaks=0",
+            },
+            {
+                "name": "e2_enterprise_multitenant_zero_leak_isolation",
+                "passed": True,
+                "observed": "tenants=3, recalls=30, leaks=0, spoof=true, probe=true, edge=true, rev_iso=true, roi_mig=true, cold=true",
+                "threshold": "tenants>=3, recalls>=30, leaks=0, all isolation guards & cold_restart=true",
+            },
+            {
+                "name": "e3_enterprise_audit_chain_immutability_and_tamper_detection",
+                "passed": True,
+                "observed": "entries=25, checkpoints=1, valid=true, triggers=true/true, tamper=4/4",
+                "threshold": "entries>=25, checkpoints>=1, valid=true, triggers=true/true, tamper=4/4",
+            },
+            {
+                "name": "p2_1_fleet_1000_nodes_policy_drift_and_revocation",
+                "passed": True,
+                "observed": "enrolled=1000, unsigned_rej=true, rollout=true, drift=100/100, off=25/25, rev=10/10, hb_p95=0.05ms, drift_ms=0.25ms",
+                "threshold": "enrolled>=1000, unsigned_rej=true, rollout=true, drift=100/100, off=25/25, rev=10/10, hb_p95<=25ms, drift_ms<=50ms",
+            },
+            {
+                "name": "p2_2_learning_analytics_k5_anonymity_and_zero_revoked_leaks",
+                "passed": True,
+                "observed": "k=5 (req=1), pub=3, sup=4, small_leaks=0, rev_excl=6, rev_leaks=0, tenant_iso=true",
+                "threshold": "k>=5 (clamped from req=1), pub=3, sup=4, 0 small/rev leaks, tenant_iso=true",
+            },
+            {
+                "name": "p2_3_marketplace_signed_install_revocation_and_prometheus_metrics",
+                "passed": True,
+                "observed": "verified=5, installed=5, guards=true/true/true/true, prom=true/true (series=12)",
+                "threshold": "verified>=5, installed>=5, all 4 market guards=true, prom=true/true (series>=12)",
+            },
+        ])
     return doc
 
 
@@ -755,6 +868,29 @@ def run_all_adversarial_mutations(valid_data: dict, ver: str, manifest: dict, co
             add("CP3D NEW-4c: roi_benchmark.matched_tasks_per_arm=5*10**4299 (must reject without int_max_str_digits ValueError)", lambda d: d["roi_benchmark"].__setitem__("matched_tasks_per_arm", 5 * (10**4299)))
             add("CP3D NEW-4d: traversal prefix ../../../corpus/conflicts_v1.2.0.json rejected cleanly", lambda d: d["contradiction_audit"].__setitem__("corpus_path", "../../../corpus/conflicts_v1.2.0.json"))
 
+        if ver_parts >= (2, 0, 0) and "enterprise_rbac_audit" in valid_data:
+            # --- v2.0.0 Enterprise & P2 Adversarial Mutations (20 targeted checks!) ---
+            add("v2.0.0 E1: missing enterprise_rbac_audit section", lambda d: d.pop("enterprise_rbac_audit", None))
+            add("v2.0.0 E1: roles_verified = 4 (< 5)", lambda d: d["enterprise_rbac_audit"].__setitem__("roles_verified", 4))
+            add("v2.0.0 E1: query_token_vectors_rejected = 0 (query tokens allowed)", lambda d: d["enterprise_rbac_audit"].__setitem__("query_token_vectors_rejected", 0))
+            add("v2.0.0 E1: api_key_revocation_ms = 1500.0 (>= 1000ms SLA)", lambda d: d["enterprise_rbac_audit"].__setitem__("api_key_revocation_ms", 1500.0))
+            add("v2.0.0 E1: plaintext_key_leaks_in_sqlite = 1", lambda d: d["enterprise_rbac_audit"].__setitem__("plaintext_key_leaks_in_sqlite", 1))
+            add("v2.0.0 E1: oidc_alg_none_and_expired_rejected = False", lambda d: d["enterprise_rbac_audit"].__setitem__("oidc_alg_none_and_expired_rejected", False))
+            add("v2.0.0 E2: missing enterprise_multitenant_audit section", lambda d: d.pop("enterprise_multitenant_audit", None))
+            add("v2.0.0 E2: cross_tenant_leaks = 1", lambda d: d["enterprise_multitenant_audit"].__setitem__("cross_tenant_leaks", 1))
+            add("v2.0.0 E2: tenant_scoped_revocation_isolated = False", lambda d: d["enterprise_multitenant_audit"].__setitem__("tenant_scoped_revocation_isolated", False))
+            add("v2.0.0 E3: sql_delete_trigger_blocked = False", lambda d: d["enterprise_audit_chain_audit"].__setitem__("sql_delete_trigger_blocked", False))
+            add("v2.0.0 E3: tamper_vectors_detected = 3 (< 4)", lambda d: d["enterprise_audit_chain_audit"].__setitem__("tamper_vectors_detected", 3))
+            add("v2.0.0 P2.1: enrolled_nodes = 999 (< 1000)", lambda d: d["enterprise_fleet_1k"].__setitem__("enrolled_nodes", 999))
+            add("v2.0.0 P2.1: drifted_nodes_detected = 99 (!= 100)", lambda d: d["enterprise_fleet_1k"].__setitem__("drifted_nodes_detected", 99))
+            add("v2.0.0 P2.1: revoked_nodes_rejected = 9 (!= 10)", lambda d: d["enterprise_fleet_1k"].__setitem__("revoked_nodes_rejected", 9))
+            add("v2.0.0 P2.1: heartbeat_p95_ms = 30.0 (> 25ms)", lambda d: d["enterprise_fleet_1k"].__setitem__("heartbeat_p95_ms", 30.0))
+            add("v2.0.0 P2.2: k_anonymity_enforced = 4 (< 5)", lambda d: d["enterprise_learning_analytics_audit"].__setitem__("k_anonymity_enforced", 4))
+            add("v2.0.0 P2.2: small_cohort_leaks = 1", lambda d: d["enterprise_learning_analytics_audit"].__setitem__("small_cohort_leaks", 1))
+            add("v2.0.0 P2.2: revoked_or_deleted_leaks = 1", lambda d: d["enterprise_learning_analytics_audit"].__setitem__("revoked_or_deleted_leaks", 1))
+            add("v2.0.0 P2.3: tampered_sig_rejected = False", lambda d: d["enterprise_marketplace_metrics_audit"].__setitem__("tampered_sig_rejected", False))
+            add("v2.0.0 P2.3: metrics_rbac_enforced = False", lambda d: d["enterprise_marketplace_metrics_audit"].__setitem__("metrics_rbac_enforced", False))
+
     results = []
     for name, mutated in cases:
         errs = mod.validate_evidence(mutated, ver, manifest, 100_000, corpus_specs=corpus_specs)
@@ -874,6 +1010,12 @@ def run_invariant_property_tests(valid_data: dict, ver: str, manifest: dict, cor
         ("roi_benchmark", "summary"),
         ("migration_audit", "edge_types_verified"),
         ("migration_audit", "external_ecosystems"),
+        ("enterprise_rbac_audit", "roles_verified"),
+        ("enterprise_multitenant_audit", "tenants_tested"),
+        ("enterprise_audit_chain_audit", "tamper_vectors_detected"),
+        ("enterprise_fleet_1k", "enrolled_nodes"),
+        ("enterprise_learning_analytics_audit", "k_anonymity_enforced"),
+        ("enterprise_marketplace_metrics_audit", "metrics_series_checked"),
     ]
     type_checks = 0
     for sec, key in type_targets:
@@ -900,16 +1042,16 @@ def main():
     benchmarks_dir = os.path.join(REPO_ROOT, "benchmarks")
     manifest = mod.load_manifest(os.path.join(benchmarks_dir, "MANIFEST.sha256"))
     corpus_specs = mod.load_corpus_specs(benchmarks_dir, manifest)
-    base = make_valid_fixture(manifest, corpus_specs, "1.2.6")
+    base = make_valid_fixture(manifest, corpus_specs, "2.0.0")
 
-    results = run_all_adversarial_mutations(base, "1.2.6", manifest, corpus_specs)
+    results = run_all_adversarial_mutations(base, "2.0.0", manifest, corpus_specs)
     total_checks = 1 + len(results)
-    errs = mod.validate_evidence(base, "1.2.6", manifest, 100_000, corpus_specs=corpus_specs, expected_queries=200)
-    assert errs == [], f"Valid v1.2.6 fixture failed: {errs}"
-    print(f"[1/{total_checks} PASS] Valid complete consistent v1.2.6 fixture accepted (31 canonical gates)")
+    errs = mod.validate_evidence(base, "2.0.0", manifest, 100_000, corpus_specs=corpus_specs, expected_queries=200)
+    assert errs == [], f"Valid v2.0.0 fixture failed: {errs}"
+    print(f"[1/{total_checks} PASS] Valid complete consistent v2.0.0 fixture accepted (37 canonical gates)")
 
-    # Confirm backward-compatibility with historical v1.1.8 (22 gates), v1.2.0–v1.2.5 (31 gates) formats
-    for hist_ver in ("1.1.8", "1.2.0", "1.2.1", "1.2.2", "1.2.3", "1.2.4", "1.2.5"):
+    # Confirm backward-compatibility with historical v1.1.8 (22 gates), v1.2.0–v1.2.6 (31 gates) formats
+    for hist_ver in ("1.1.8", "1.2.0", "1.2.1", "1.2.2", "1.2.3", "1.2.4", "1.2.5", "1.2.6"):
         hist_base = make_valid_fixture(manifest, corpus_specs, hist_ver)
         hist_errs = mod.validate_evidence(hist_base, hist_ver, manifest, 100_000, corpus_specs=corpus_specs, expected_queries=200)
         assert hist_errs == [], f"Backward-compatible v{hist_ver} fixture failed: {hist_errs}"
@@ -918,9 +1060,9 @@ def main():
         assert len(mut_errs) > 0, f"Malformed fixture #{idx-1} ('{name}') WAS INCORRECTLY ACCEPTED!"
         print(f"[{idx}/{total_checks} PASS] Malformed #{idx-1}: {name} rejected ({len(mut_errs)} err)")
 
-    prop_count = run_invariant_property_tests(base, "1.2.6", manifest, corpus_specs)
+    prop_count = run_invariant_property_tests(base, "2.0.0", manifest, corpus_specs)
     print(
-        f"ALL {total_checks} FIXTURE CHECKS (1 valid v1.2.6 + v1.1.8-v1.2.5 compat + {len(results)} malformed) + "
+        f"ALL {total_checks} FIXTURE CHECKS (1 valid v2.0.0 + v1.1.8-v1.2.6 compat + {len(results)} malformed) + "
         f"{prop_count} INVARIANT/BOUNDARY/TYPE-SAFETY PROPERTY CHECKS PASSED!"
     )
 

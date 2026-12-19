@@ -5,9 +5,9 @@ use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, Query, Request, State};
-use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
-use axum::middleware::{self, Next};
+use axum::extract::{Extension, Path, Query, State};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -36,18 +36,25 @@ use hive_core::{
 };
 
 use crate::egress::{EgressError, GovernedHttpClient, OutboundGate};
+use crate::enterprise_api::{enterprise_auth_middleware, enterprise_routes, AuthContext};
 use crate::ui::visualizer_html;
 
 const MAX_RATE_LIMIT_ENTRIES: usize = 1024;
 const MAX_SEEN_NONCES: usize = 4096;
 const NONCE_TTL_SECS: i64 = 120;
 
+#[derive(Debug, Clone)]
+pub struct ScopedHiveEvent {
+    pub tenant_id: Option<String>,
+    pub event: HiveEvent,
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub node: Arc<RwLock<HiveNode>>,
     pub aggregator: Arc<RwLock<FederatedLearningAggregator>>,
     pub fl_lock: Arc<Mutex<()>>,
-    pub tx: broadcast::Sender<HiveEvent>,
+    pub tx: broadcast::Sender<ScopedHiveEvent>,
     pub egress: GovernedHttpClient,
     pub self_endpoint: String,
     pub peer_endpoints: Arc<RwLock<HashMap<String, String>>>,
@@ -55,6 +62,7 @@ pub struct AppState {
     pub allow_private_net: bool,
     pub allow_private_intel_push: bool,
     pub api_token: Option<String>,
+    pub enterprise_auth: bool,
     pub import_dir: Option<PathBuf>,
     pub backup_dir: Option<PathBuf>,
     /// Per-peer fixed-window rate limiter: `peer_id -> (window_start, request_count)`
@@ -95,27 +103,12 @@ impl AppState {
             allow_private_net,
             allow_private_intel_push,
             api_token,
+            enterprise_auth: false,
             import_dir,
             backup_dir: None,
             rate_limits: Arc::new(RwLock::new(HashMap::new())),
             seen_nonces: Arc::new(RwLock::new(HashMap::new())),
         }
-    }
-
-    /// Constant-time token check when `--api-token` / `HIVE_API_TOKEN` is configured.
-    pub fn check_api_token(&self, headers: &HeaderMap, query_token: Option<&str>) -> bool {
-        let Some(expected) = self.api_token.as_deref() else {
-            return true;
-        };
-        let provided = headers
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")))
-            .or(query_token);
-        let Some(candidate) = provided else {
-            return false;
-        };
-        constant_time_eq(expected.as_bytes(), candidate.as_bytes())
     }
 
     /// Verifies peer shunning unconditionally, validates Ed25519 mutual-auth signature + replay
@@ -271,25 +264,26 @@ impl AppState {
     }
 
     pub async fn flush_events(&self) {
-        let drained: Vec<HiveEvent> = {
+        let drained: Vec<ScopedHiveEvent> = {
             let mut node = self.node.write().await;
-            std::mem::take(&mut node.events)
+            let raw = std::mem::take(&mut node.events);
+            raw.into_iter()
+                .map(|event| {
+                    let tenant_id = match &event {
+                        HiveEvent::EngramIngested { engram_id, .. }
+                        | HiveEvent::TierTransition { engram_id, .. } => {
+                            node.engrams.get(engram_id).map(|e| e.tenant_id.clone())
+                        }
+                        _ => None,
+                    };
+                    ScopedHiveEvent { tenant_id, event }
+                })
+                .collect()
         };
         for ev in drained {
             let _ = self.tx.send(ev);
         }
     }
-}
-
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
 }
 
 fn is_allowed_cors_origin(origin: &HeaderValue, self_endpoint: &str) -> bool {
@@ -308,48 +302,6 @@ fn is_allowed_cors_origin(origin: &HeaderValue, self_endpoint: &str) -> bool {
         || lower.starts_with("http://[::1]:")
 }
 
-async fn api_auth_middleware(
-    State(state): State<AppState>,
-    req: Request,
-    next: Next,
-) -> Response {
-    if state.api_token.is_none() {
-        return next.run(req).await;
-    }
-    let path = req.uri().path();
-    let method = req.method();
-    // Public/UI/health/discovery routes and Ed25519 peer-authenticated federation routes bypass operator Bearer auth
-    let is_exempt = matches!(
-        path,
-        "/" | "/ui"
-            | "/health"
-            | "/v1/status"
-            | "/v1/federation/manifest"
-            | "/v1/federation/auction"
-            | "/v1/federation/fl-update"
-            | "/v1/federation/apply-policy"
-            | "/v1/immune/revocations"
-            | "/v1/immune/vaccines/attest"
-    ) || (path == "/v1/immune/antibodies" && method == Method::POST);
-    if is_exempt {
-        return next.run(req).await;
-    }
-    let query_tok = req.uri().query().and_then(|q| {
-        q.split('&')
-            .filter_map(|kv| kv.split_once('='))
-            .find(|(k, _)| *k == "token")
-            .map(|(_, v)| v.to_string())
-    });
-    if !state.check_api_token(req.headers(), query_tok.as_deref()) {
-        return (
-            StatusCode::UNAUTHORIZED,
-            "missing or invalid Authorization: Bearer token",
-        )
-            .into_response();
-    }
-    next.run(req).await
-}
-
 pub fn build_router(state: AppState) -> Router {
     let self_ep = state.self_endpoint.clone();
     let cors = CorsLayer::new()
@@ -363,7 +315,11 @@ pub fn build_router(state: AppState) -> Router {
             Method::DELETE,
             Method::OPTIONS,
         ])
-        .allow_headers([header::CONTENT_TYPE, header::AUTHORIZATION]);
+        .allow_headers([
+            header::CONTENT_TYPE,
+            header::AUTHORIZATION,
+            HeaderName::from_static("x-hive-tenant-id"),
+        ]);
 
     Router::new()
         .route("/", get(visualizer_html))
@@ -433,7 +389,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/admin/backup", post(create_admin_backup))
         .route("/v1/admin/backup/verify", post(verify_admin_backup))
         .route("/v1/events", get(ws_events))
-        .layer(middleware::from_fn_with_state(state.clone(), api_auth_middleware))
+        .merge(enterprise_routes())
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            enterprise_auth_middleware,
+        ))
         .layer(cors)
         .with_state(state)
 }
@@ -451,11 +411,25 @@ async fn status(State(state): State<AppState>) -> Json<NodeStatus> {
     Json(node.status())
 }
 
-/// Server-side paginated, filtered, full-text searchable inspection across the ENTIRE dataset (P1.1).
+/// Server-side paginated, filtered, full-text searchable inspection across the ENTIRE dataset (P1.1 / E2).
 async fn list_engrams(
     State(state): State<AppState>,
-    Query(filter): Query<EngramQueryFilter>,
+    Extension(auth): Extension<AuthContext>,
+    Query(mut filter): Query<EngramQueryFilter>,
 ) -> Result<Json<EngramListPage>, (StatusCode, String)> {
+    if !auth.principal.role.is_cross_tenant() {
+        if let Some(req_tid) = filter.tenant_id.as_deref() {
+            if req_tid.trim() != auth.principal.tenant_id {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "cross-tenant engram listing denied".into(),
+                ));
+            }
+        }
+        filter.tenant_id = Some(auth.principal.tenant_id.clone());
+    } else if filter.tenant_id.is_none() {
+        filter.tenant_id = auth.effective_tenant.clone();
+    }
     let node = state.node.read().await;
     let page = node
         .query_engrams_page(&filter)
@@ -465,9 +439,11 @@ async fn list_engrams(
 
 async fn inspect_engram(
     State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
     Path(id): Path<String>,
 ) -> Result<Json<EngramInspectionDetail>, (StatusCode, String)> {
     let node = state.node.read().await;
+    auth.ensure_engram_tenant(&node, &id)?;
     let detail = node
         .inspect_engram(&id)
         .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
@@ -476,11 +452,13 @@ async fn inspect_engram(
 
 async fn correct_engram(
     State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
     Path(id): Path<String>,
     Json(req): Json<EngramCorrectionRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let updated = {
         let mut node = state.node.write().await;
+        auth.ensure_engram_tenant(&node, &id)?;
         node.correct_engram(&id, req)
             .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
     };
@@ -505,14 +483,16 @@ struct OperatorActionReq {
 
 async fn pin_engram(
     State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
     Path(id): Path<String>,
     body: Option<Json<OperatorActionReq>>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let req = body.map(|b| b.0).unwrap_or_default();
-    let actor = req.actor.unwrap_or_else(|| "operator".into());
+    let actor = req.actor.unwrap_or_else(|| auth.principal.subject.clone());
     let reason = req.reason.unwrap_or_else(|| "operator_pin".into());
     let updated = {
         let mut node = state.node.write().await;
+        auth.ensure_engram_tenant(&node, &id)?;
         node.pin_engram(&id, &actor, &reason)
             .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
     };
@@ -527,14 +507,16 @@ async fn pin_engram(
 
 async fn quarantine_engram(
     State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
     Path(id): Path<String>,
     body: Option<Json<OperatorActionReq>>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let req = body.map(|b| b.0).unwrap_or_default();
-    let actor = req.actor.unwrap_or_else(|| "operator".into());
+    let actor = req.actor.unwrap_or_else(|| auth.principal.subject.clone());
     let reason = req.reason.unwrap_or_else(|| "operator_quarantine".into());
     let updated = {
         let mut node = state.node.write().await;
+        auth.ensure_engram_tenant(&node, &id)?;
         node.quarantine_engram(&id, &actor, &reason)
             .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
     };
@@ -548,14 +530,16 @@ async fn quarantine_engram(
 
 async fn forget_engram(
     State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
     Path(id): Path<String>,
     body: Option<Json<OperatorActionReq>>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let req = body.map(|b| b.0).unwrap_or_default();
-    let actor = req.actor.unwrap_or_else(|| "operator".into());
+    let actor = req.actor.unwrap_or_else(|| auth.principal.subject.clone());
     let reason = req.reason.unwrap_or_else(|| "operator_forget".into());
     let updated = {
         let mut node = state.node.write().await;
+        auth.ensure_engram_tenant(&node, &id)?;
         node.forget_engram(&id, &actor, &reason)
             .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
     };
@@ -580,12 +564,14 @@ struct DeleteEngramQuery {
 
 async fn delete_engram(
     State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
     Path(id): Path<String>,
     Query(q): Query<DeleteEngramQuery>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let actor = q.actor.unwrap_or_else(|| "operator".into());
+    let actor = q.actor.unwrap_or_else(|| auth.principal.subject.clone());
     let reason = q.reason.unwrap_or_else(|| "operator_delete".into());
     let mut node = state.node.write().await;
+    auth.ensure_engram_tenant(&node, &id)?;
     if q.hard {
         node.hard_delete_engram(&id, &actor, &reason)
             .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
@@ -610,14 +596,16 @@ async fn delete_engram(
 
 async fn restore_engram(
     State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
     Path(id): Path<String>,
     body: Option<Json<OperatorActionReq>>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let req = body.map(|b| b.0).unwrap_or_default();
-    let actor = req.actor.unwrap_or_else(|| "operator".into());
+    let actor = req.actor.unwrap_or_else(|| auth.principal.subject.clone());
     let reason = req.reason.unwrap_or_else(|| "operator_restore".into());
     let updated = {
         let mut node = state.node.write().await;
+        auth.ensure_engram_tenant(&node, &id)?;
         node.restore_engram(&id, &actor, &reason)
             .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
     };
@@ -638,12 +626,19 @@ struct MutationAuditQuery {
 
 async fn get_mutation_audit(
     State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
     Query(q): Query<MutationAuditQuery>,
 ) -> Result<Json<Vec<MemoryMutationAudit>>, (StatusCode, String)> {
     let node = state.node.read().await;
-    let items = node
+    if let Some(eid) = q.engram_id.as_deref() {
+        auth.ensure_engram_tenant(&node, eid)?;
+    }
+    let mut items = node
         .load_mutation_audit(q.engram_id.as_deref(), q.limit.unwrap_or(100))
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if let Some(tid) = auth.scoped_tenant() {
+        items.retain(|m| node.engram_belongs_to_tenant(&m.engram_id, tid));
+    }
     Ok(Json(items))
 }
 
@@ -654,6 +649,7 @@ struct ContradictionListQuery {
 
 async fn list_contradictions(
     State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
     Query(q): Query<ContradictionListQuery>,
 ) -> Json<Vec<ContradictionSideBySide>> {
     let st = q.status.as_deref().and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
@@ -665,25 +661,28 @@ async fn list_contradictions(
         _ => None,
     });
     let node = state.node.read().await;
-    Json(node.list_contradictions(st))
+    Json(node.list_contradictions_for_tenant(st, auth.scoped_tenant()))
 }
 
 async fn scan_contradictions(
     State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
 ) -> Result<Json<Vec<ContradictionResolution>>, (StatusCode, String)> {
     let mut node = state.node.write().await;
     let found = node
-        .scan_contradictions()
+        .scan_contradictions_for_tenant(auth.scoped_tenant())
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(found))
 }
 
 async fn resolve_contradiction(
     State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
     Path(id): Path<String>,
     Json(req): Json<ResolveContradictionRequest>,
 ) -> Result<Json<ContradictionResolution>, (StatusCode, String)> {
     let mut node = state.node.write().await;
+    auth.ensure_contradiction_tenant(&node, &id)?;
     let res = node
         .resolve_contradiction(&id, req)
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
@@ -692,18 +691,23 @@ async fn resolve_contradiction(
 
 async fn get_engram_provenance(
     State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
     Path(id): Path<String>,
 ) -> Result<Json<Vec<ProvenanceChainNode>>, (StatusCode, String)> {
     let node = state.node.read().await;
+    auth.ensure_engram_tenant(&node, &id)?;
     let chain = node
         .get_provenance_chain(&id)
         .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
     Ok(Json(chain))
 }
 
-async fn list_revoked_sources(State(state): State<AppState>) -> Json<Vec<SourceRevocationRecord>> {
+async fn list_revoked_sources(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+) -> Json<Vec<SourceRevocationRecord>> {
     let node = state.node.read().await;
-    Json(node.list_revoked_sources())
+    Json(node.list_revoked_sources_for_tenant(auth.scoped_tenant()))
 }
 
 #[derive(Deserialize)]
@@ -713,32 +717,38 @@ struct RevokeSourceBodyReq {
     reason: Option<String>,
     #[serde(default)]
     actor: Option<String>,
+    #[serde(default)]
+    tenant_id: Option<String>,
 }
 
 async fn revoke_source_body(
     State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
     Json(req): Json<RevokeSourceBodyReq>,
 ) -> Result<Json<SourceRevocationRecord>, (StatusCode, String)> {
+    let tid = auth.write_tenant(req.tenant_id.as_deref())?;
     let reason = req.reason.unwrap_or_else(|| "operator_source_revocation".into());
-    let actor = req.actor.unwrap_or_else(|| "operator".into());
+    let actor = req.actor.unwrap_or_else(|| auth.principal.subject.clone());
     let mut node = state.node.write().await;
     let rec = node
-        .revoke_source(&req.source_id, &reason, &actor)
+        .revoke_source_for_tenant(&req.source_id, &reason, &actor, &tid)
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     Ok(Json(rec))
 }
 
 async fn revoke_source_path(
     State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
     Path(source_id): Path<String>,
     body: Option<Json<OperatorActionReq>>,
 ) -> Result<Json<SourceRevocationRecord>, (StatusCode, String)> {
+    let tid = auth.write_tenant(None)?;
     let req = body.map(|b| b.0).unwrap_or_default();
     let reason = req.reason.unwrap_or_else(|| "operator_source_revocation".into());
-    let actor = req.actor.unwrap_or_else(|| "operator".into());
+    let actor = req.actor.unwrap_or_else(|| auth.principal.subject.clone());
     let mut node = state.node.write().await;
     let rec = node
-        .revoke_source(&source_id, &reason, &actor)
+        .revoke_source_for_tenant(&source_id, &reason, &actor, &tid)
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     Ok(Json(rec))
 }
@@ -757,6 +767,7 @@ struct RoiQuery {
 
 async fn get_roi_report(
     State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
     Query(q): Query<RoiQuery>,
 ) -> Response {
     let mut pricing = RoiPricingAssumptions::default();
@@ -783,8 +794,9 @@ async fn get_roi_report(
     }
 
     let node = state.node.read().await;
+    let scoped = auth.scoped_tenant();
     if q.format.as_deref().map(|s| s.eq_ignore_ascii_case("csv")).unwrap_or(false) {
-        let csv = node.export_roi_csv(Some(pricing));
+        let csv = node.export_roi_csv_for_tenant(Some(pricing), scoped);
         (
             [
                 (header::CONTENT_TYPE, "text/csv; charset=utf-8"),
@@ -797,14 +809,21 @@ async fn get_roi_report(
         )
             .into_response()
     } else {
-        Json(node.compute_roi_summary(Some(pricing))).into_response()
+        Json(node.compute_roi_summary_for_tenant(Some(pricing), scoped)).into_response()
     }
 }
 
 async fn record_roi_telemetry(
     State(state): State<AppState>,
-    Json(rec): Json<UsageTelemetryRecord>,
+    Extension(auth): Extension<AuthContext>,
+    Json(mut rec): Json<UsageTelemetryRecord>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let requested = if rec.tenant_id.trim().is_empty() || rec.tenant_id == hive_core::DEFAULT_TENANT_ID {
+        None
+    } else {
+        Some(rec.tenant_id.as_str())
+    };
+    rec.tenant_id = auth.write_tenant(requested)?;
     let mut node = state.node.write().await;
     node.record_usage_telemetry(rec)
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
@@ -825,19 +844,23 @@ fn default_portable_format() -> MigrationFormat {
 
 async fn migrate_export(
     State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
     Json(req): Json<MigrateExportReq>,
 ) -> Result<Json<MigrationExportResponse>, (StatusCode, String)> {
     let node = state.node.read().await;
     let res = node
-        .export_migration_with_ceiling(req.format, req.max_privacy_tier)
+        .export_migration_for_tenant(req.format, req.max_privacy_tier, auth.scoped_tenant())
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     Ok(Json(res))
 }
 
 async fn migrate_import(
     State(state): State<AppState>,
-    Json(req): Json<MigrationImportRequest>,
+    Extension(auth): Extension<AuthContext>,
+    Json(mut req): Json<MigrationImportRequest>,
 ) -> Result<Json<MigrationJobRecord>, (StatusCode, String)> {
+    let tid = auth.write_tenant(req.tenant_id.as_deref())?;
+    req.tenant_id = Some(tid);
     let mut node = state.node.write().await;
     let job = node
         .import_migration(req)
@@ -845,19 +868,28 @@ async fn migrate_import(
     Ok(Json(job))
 }
 
-async fn list_migration_jobs(State(state): State<AppState>) -> Json<Vec<MigrationJobRecord>> {
+async fn list_migration_jobs(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+) -> Json<Vec<MigrationJobRecord>> {
     let node = state.node.read().await;
-    Json(node.list_migration_jobs())
+    let mut jobs = node.list_migration_jobs();
+    if let Some(tid) = auth.scoped_tenant() {
+        jobs.retain(|j| j.tenant_id == tid);
+    }
+    Json(jobs)
 }
 
 async fn rollback_migration_job(
     State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
     Path(job_id): Path<String>,
     body: Option<Json<OperatorActionReq>>,
 ) -> Result<Json<MigrationJobRecord>, (StatusCode, String)> {
     let req = body.map(|b| b.0).unwrap_or_default();
-    let actor = req.actor.unwrap_or_else(|| "operator".into());
+    let actor = req.actor.unwrap_or_else(|| auth.principal.subject.clone());
     let mut node = state.node.write().await;
+    auth.ensure_migration_job_tenant(&node, &job_id)?;
     let job = node
         .rollback_migration_job(&job_id, &actor)
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
@@ -866,8 +898,11 @@ async fn rollback_migration_job(
 
 async fn ingest(
     State(state): State<AppState>,
-    Json(req): Json<IngestRequest>,
+    Extension(auth): Extension<AuthContext>,
+    Json(mut req): Json<IngestRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let tid = auth.write_tenant(req.tenant_id.as_deref())?;
+    req.tenant_id = Some(tid);
     let requested_privacy = req.privacy_tier;
     let actor = {
         let mut node = state.node.write().await;
@@ -888,6 +923,7 @@ async fn ingest(
     };
     let mut payload = serde_json::json!({
         "id": actor.id,
+        "tenant_id": actor.tenant_id,
         "tier": actor.tier,
         "privacy_tier": actor.privacy_tier,
         "q_value": actor.q_value,
@@ -910,9 +946,12 @@ struct LinkRequest {
 
 async fn link_engrams(
     State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
     Json(req): Json<LinkRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let mut node = state.node.write().await;
+    auth.ensure_engram_tenant(&node, &req.from_id)?;
+    auth.ensure_engram_tenant(&node, &req.to_id)?;
     node.link_engrams(&req.from_id, &req.to_id, req.edge_type, req.weight)
         .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
     Ok(Json(serde_json::json!({ "linked": true })))
@@ -920,8 +959,22 @@ async fn link_engrams(
 
 async fn recall(
     State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
     Json(mut query): Json<QueryPacket>,
 ) -> Result<Json<RecallCoalition>, (StatusCode, String)> {
+    if !auth.principal.role.is_cross_tenant() {
+        if let Some(req_tid) = query.tenant_id.as_deref() {
+            if req_tid.trim() != auth.principal.tenant_id {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "cross-tenant recall denied".into(),
+                ));
+            }
+        }
+        query.tenant_id = Some(auth.principal.tenant_id.clone());
+    } else if query.tenant_id.is_none() {
+        query.tenant_id = auth.effective_tenant.clone();
+    }
     if query.query_id.is_empty() {
         query.query_id = uuid::Uuid::new_v4().to_string();
     }
@@ -1004,6 +1057,7 @@ async fn recall(
         sla: query.sla,
         top_k: query.top_k,
         include_peers: false,
+        tenant_id: None,
     };
 
     // Fan-out parallel async governed Ed25519-signed HTTP auctions through centralized GovernedHttpClient
@@ -1113,10 +1167,12 @@ async fn recall(
 
 async fn feedback(
     State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
     Json(mut ev): Json<FeedbackEvent>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let trans = {
         let mut node = state.node.write().await;
+        auth.ensure_engram_tenant(&node, &ev.engram_id)?;
         if ev.origin_node.trim().is_empty() {
             ev.origin_node = node.node_id.clone();
         }
@@ -1132,11 +1188,13 @@ async fn feedback(
 
 async fn hard_switch(
     State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
     Path(id): Path<String>,
     Json(req): Json<HardSwitchRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let trans = {
         let mut node = state.node.write().await;
+        auth.ensure_engram_tenant(&node, &id)?;
         node.hard_switch_tier(&id, &req)
             .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
     };
@@ -1857,6 +1915,7 @@ struct ImportDbReq {
 
 async fn import_memory_db(
     State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
     Json(req): Json<ImportDbReq>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let allowed_root = state.import_dir.as_ref().ok_or((
@@ -1878,9 +1937,10 @@ async fn import_memory_db(
             "import database path must reside inside configured --import-dir".to_string(),
         ));
     }
+    let tid = auth.write_tenant(None)?;
     let count = {
         let mut node = state.node.write().await;
-        node.import_memory_system_db(&canon_target)
+        node.import_memory_system_db_for_tenant(&canon_target, Some(&tid))
             .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
     };
     Ok(Json(serde_json::json!({ "imported": count })))
@@ -1893,19 +1953,24 @@ struct ImportMdReq {
 
 async fn import_memory_md(
     State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
     Json(req): Json<ImportMdReq>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let tid = auth.write_tenant(None)?;
     let count = {
         let mut node = state.node.write().await;
-        node.import_memory_md(&req.markdown)
+        node.import_memory_md_for_tenant(&req.markdown, Some(&tid))
             .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
     };
     Ok(Json(serde_json::json!({ "imported": count })))
 }
 
-async fn export_memory_md(State(state): State<AppState>) -> String {
+async fn export_memory_md(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+) -> String {
     let node = state.node.read().await;
-    node.export_memory_md()
+    node.export_memory_md_for_tenant(auth.scoped_tenant())
 }
 
 #[derive(Deserialize)]
@@ -1990,19 +2055,32 @@ async fn verify_admin_backup(
     Ok(Json(report))
 }
 
-async fn get_swarm_graph(State(state): State<AppState>) -> Json<serde_json::Value> {
+async fn get_swarm_graph(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+) -> Json<serde_json::Value> {
     let node = state.node.read().await;
+    let scoped = auth.scoped_tenant();
     let mut nodes = Vec::new();
     let mut edges = Vec::new();
-    for e in node.engrams.values().take(100) {
+    for e in node
+        .engrams
+        .values()
+        .filter(|e| scoped.is_none_or(|tid| e.tenant_id == tid))
+        .take(100)
+    {
         nodes.push(serde_json::json!({
             "id": e.id,
+            "tenant_id": e.tenant_id,
             "tier": e.tier,
             "q_value": e.q_value,
             "quarantined": e.quarantined,
             "label": e.content.chars().take(80).collect::<String>(),
         }));
         for ed in &e.edges {
+            if scoped.is_some_and(|tid| !node.engram_belongs_to_tenant(&ed.target_id, tid)) {
+                continue;
+            }
             let pher = node.stigmergy.edge_strength(&e.id, &ed.target_id);
             edges.push(serde_json::json!({
                 "source": e.id,
@@ -2096,16 +2174,30 @@ async fn receive_revocation(
     Ok(Json(serde_json::json!({ "revoked": true, "rules_removed": removed })))
 }
 
-async fn ws_events(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_ws(socket, state))
+async fn ws_events(
+    ws: WebSocketUpgrade,
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| handle_ws(socket, state, auth))
 }
 
-async fn handle_ws(mut socket: WebSocket, state: AppState) {
+async fn handle_ws(mut socket: WebSocket, state: AppState, auth: AuthContext) {
     let mut rx = state.tx.subscribe();
+    let scoped = auth.scoped_tenant().map(str::to_string);
+    let cross_tenant = auth.principal.role.is_cross_tenant();
     loop {
         match rx.recv().await {
-            Ok(ev) => {
-                if let Ok(txt) = serde_json::to_string(&ev) {
+            Ok(scoped_ev) => {
+                let allowed = match (&scoped, &scoped_ev.tenant_id) {
+                    (Some(req_t), Some(ev_t)) => req_t == ev_t,
+                    (Some(_), None) => false,
+                    (None, _) => cross_tenant,
+                };
+                if !allowed {
+                    continue;
+                }
+                if let Ok(txt) = serde_json::to_string(&scoped_ev.event) {
                     if socket.send(Message::Text(txt)).await.is_err() {
                         break;
                     }

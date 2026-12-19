@@ -3,6 +3,10 @@ pub mod commercial;
 pub mod contradiction;
 pub mod embeddings;
 pub mod engram;
+pub mod enterprise;
+pub mod enterprise_p2;
+pub mod enterprise_store;
+pub mod enterprise_types;
 pub mod federation;
 pub mod hnsw;
 pub mod migrate;
@@ -15,6 +19,20 @@ pub mod taxii;
 pub mod tiers;
 pub mod types;
 pub mod vaccine;
+
+pub use enterprise::{b64url_decode, b64url_encode, compute_audit_entry_hash, ct_eq, OidcJwtClaims};
+pub use enterprise_p2::{
+    fleet_enroll_signing_bytes, fleet_policy_sha256, marketplace_manifest_sha256,
+};
+pub use enterprise_types::{
+    default_tenant_id, validate_tenant_id, AuditChainVerificationReport, CreatedApiKeyResponse,
+    EnterpriseApiKeyRecord, EnterpriseAuditCheckpoint, EnterpriseAuditEntry, EnterprisePermission,
+    EnterprisePrincipal, EnterpriseRole, EnterpriseState, FleetDriftReport, FleetEnrollRequest,
+    FleetHeartbeatRequest, FleetNodeRecord, FleetNodeStatus, FleetPolicyBundle, FleetRolloutPlan,
+    FleetRolloutStage, InstalledIntegrationRecord, LearningAnalyticsReport, LearningCohortMetric,
+    MarketplaceIntegrationManifest, MarketplaceRevocationRecord, RevokedTokenRecord, TenantRecord,
+    DEFAULT_TENANT_ID, MIN_K_ANONYMITY,
+};
 
 pub use backup::{
     create_verified_backup_from_node, create_verified_backup_from_path, list_backups,

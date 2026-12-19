@@ -1144,6 +1144,19 @@ def validate_evidence(
             data, min_e2e_n, manifest, corpus_specs, errors, expected_thresholds, ver_parts
         )
 
+    # 7c. Enterprise v2.0.0 & P2.1–P2.3 sections (mandatory for v2.0.0+, optional for historical v1.x bundles)
+    enterprise_keys = (
+        "enterprise_rbac_audit",
+        "enterprise_multitenant_audit",
+        "enterprise_audit_chain_audit",
+        "enterprise_fleet_1k",
+        "enterprise_learning_analytics_audit",
+        "enterprise_marketplace_metrics_audit",
+    )
+    require_enterprise = ver_parts >= (2, 0, 0) or any(data.get(k) is not None for k in enterprise_keys)
+    if require_enterprise:
+        validate_enterprise_sections(data, errors, expected_thresholds)
+
     # 8. Exact canonical threshold set + EXACT (passed, observed, threshold) triple reconciliation!
     thresholds = data.get("thresholds")
     if not isinstance(thresholds, list) or len(thresholds) == 0:
@@ -2168,6 +2181,312 @@ def validate_commercial_sections(
                     f"N={rtr}, parity={rfp * 100.0:.2f}%, wid={pw}, loss={sl}, creds={ct}, dups={ird}, eco={eco}, rb={'true' if rb else 'false'}",
                     "N>=10000, parity=100%, 0 wid/loss/creds/dups, eco>=3, rb=true",
                 )
+
+
+def validate_enterprise_sections(data: dict, errors: list, expected_thresholds: dict):
+    """Fail-closed validation of all 6 v2.0.0 Enterprise & P2 benchmark sections + 6 canonical thresholds."""
+
+    def bstr(v: bool) -> str:
+        return "true" if v else "false"
+
+    # E1: Enterprise RBAC, OIDC EdDSA JWT & Instant Revocation
+    r = data.get("enterprise_rbac_audit")
+    if not isinstance(r, dict):
+        errors.append("Mandatory enterprise section 'enterprise_rbac_audit' missing")
+    else:
+        roles = r.get("roles_verified")
+        denied = r.get("denied_checks_enforced")
+        unauth = r.get("unauthenticated_checks_rejected")
+        qs401 = r.get("query_token_vectors_rejected")
+        jwt_ok = r.get("oidc_jwt_verified")
+        jwt_neg = r.get("oidc_alg_none_and_expired_rejected")
+        krev_ms = to_finite_float(r.get("api_key_revocation_ms"))
+        jrev_ms = to_finite_float(r.get("jwt_revocation_ms"))
+        cold = r.get("cold_restart_revocations_persisted")
+        plain = r.get("plaintext_key_leaks_in_sqlite")
+        el_ms = to_finite_float(r.get("elapsed_ms"))
+
+        if not is_bounded_int(roles, 5, 5):
+            errors.append(f"enterprise_rbac_audit.roles_verified must be 5, got {safe_repr(roles)}")
+        if not is_bounded_int(denied, 12, MAX_SCENARIO_COUNT):
+            errors.append(f"enterprise_rbac_audit.denied_checks_enforced must be >= 12, got {safe_repr(denied)}")
+        if not is_bounded_int(unauth, 6, MAX_SCENARIO_COUNT):
+            errors.append(f"enterprise_rbac_audit.unauthenticated_checks_rejected must be >= 6, got {safe_repr(unauth)}")
+        if not is_bounded_int(qs401, 3, MAX_SCENARIO_COUNT):
+            errors.append(f"enterprise_rbac_audit.query_token_vectors_rejected must be >= 3, got {safe_repr(qs401)}")
+        for k, v in (
+            ("oidc_jwt_verified", jwt_ok),
+            ("oidc_alg_none_and_expired_rejected", jwt_neg),
+            ("cold_restart_revocations_persisted", cold),
+        ):
+            if v is not True:
+                errors.append(f"enterprise_rbac_audit.{k} must be true, got {safe_repr(v)}")
+        if krev_ms is None or not (0.0 <= krev_ms < 1000.0):
+            errors.append(f"enterprise_rbac_audit.api_key_revocation_ms must be in [0, 1000), got {safe_repr(r.get('api_key_revocation_ms'))}")
+        if jrev_ms is None or not (0.0 <= jrev_ms < 1000.0):
+            errors.append(f"enterprise_rbac_audit.jwt_revocation_ms must be in [0, 1000), got {safe_repr(r.get('jwt_revocation_ms'))}")
+        if not is_exact_int(plain) or plain != 0:
+            errors.append(f"enterprise_rbac_audit.plaintext_key_leaks_in_sqlite must be 0, got {safe_repr(plain)}")
+        if el_ms is None or not (0.0 < el_ms <= 600_000.0):
+            errors.append(f"enterprise_rbac_audit.elapsed_ms must be finite in (0, 600000], got {safe_repr(r.get('elapsed_ms'))}")
+
+        if (
+            all(is_exact_int(v) for v in (roles, denied, unauth, qs401, plain))
+            and all(isinstance(v, bool) for v in (jwt_ok, jwt_neg, cold))
+            and None not in (krev_ms, jrev_ms, el_ms)
+        ):
+            expected_thresholds["e1_enterprise_rbac_and_instant_revocation"] = (
+                roles == 5 and denied >= 12 and unauth >= 6 and qs401 >= 3
+                and jwt_ok is True and jwt_neg is True
+                and krev_ms < 1000.0 and jrev_ms < 1000.0
+                and cold is True and plain == 0 and el_ms > 0.0,
+                f"roles={roles}, denied={denied}, unauth={unauth}, qs401={qs401}, jwt={bstr(jwt_ok)}/{bstr(jwt_neg)}, rev={krev_ms:.1f}ms/{jrev_ms:.1f}ms, cold={bstr(cold)}, plain_leaks={plain}",
+                "roles=5, denied>=12, unauth>=6, qs401>=3, jwt=true/true, rev<1000ms, cold=true, plain_leaks=0",
+            )
+
+    # E2: Hard Multi-Tenant Isolation
+    m = data.get("enterprise_multitenant_audit")
+    if not isinstance(m, dict):
+        errors.append("Mandatory enterprise section 'enterprise_multitenant_audit' missing")
+    else:
+        tenants = m.get("tenants_tested")
+        recalls = m.get("recalls_executed")
+        leaks = m.get("cross_tenant_leaks")
+        spoof = m.get("cross_tenant_header_spoof_rejected")
+        probe = m.get("cross_tenant_id_probe_blocked")
+        edge = m.get("cross_tenant_edge_and_derivation_rejected")
+        rev_iso = m.get("tenant_scoped_revocation_isolated")
+        roi_mig = m.get("tenant_scoped_roi_and_migration_isolated")
+        cold = m.get("cold_restart_isolation_persisted")
+        el_ms = to_finite_float(m.get("elapsed_ms"))
+
+        if not is_bounded_int(tenants, 3, MAX_SCENARIO_COUNT):
+            errors.append(f"enterprise_multitenant_audit.tenants_tested must be >= 3, got {safe_repr(tenants)}")
+        if not is_bounded_int(recalls, 30, MAX_SCENARIO_COUNT):
+            errors.append(f"enterprise_multitenant_audit.recalls_executed must be >= 30, got {safe_repr(recalls)}")
+        if not is_exact_int(leaks) or leaks != 0:
+            errors.append(f"enterprise_multitenant_audit.cross_tenant_leaks must be 0, got {safe_repr(leaks)}")
+        for k, v in (
+            ("cross_tenant_header_spoof_rejected", spoof),
+            ("cross_tenant_id_probe_blocked", probe),
+            ("cross_tenant_edge_and_derivation_rejected", edge),
+            ("tenant_scoped_revocation_isolated", rev_iso),
+            ("tenant_scoped_roi_and_migration_isolated", roi_mig),
+            ("cold_restart_isolation_persisted", cold),
+        ):
+            if v is not True:
+                errors.append(f"enterprise_multitenant_audit.{k} must be true, got {safe_repr(v)}")
+        if el_ms is None or not (0.0 < el_ms <= 600_000.0):
+            errors.append(f"enterprise_multitenant_audit.elapsed_ms must be finite in (0, 600000], got {safe_repr(m.get('elapsed_ms'))}")
+
+        if (
+            all(is_exact_int(v) for v in (tenants, recalls, leaks))
+            and all(isinstance(v, bool) for v in (spoof, probe, edge, rev_iso, roi_mig, cold))
+            and el_ms is not None
+        ):
+            expected_thresholds["e2_enterprise_multitenant_zero_leak_isolation"] = (
+                tenants >= 3 and recalls >= 30 and leaks == 0
+                and spoof is True and probe is True and edge is True
+                and rev_iso is True and roi_mig is True and cold is True and el_ms > 0.0,
+                f"tenants={tenants}, recalls={recalls}, leaks={leaks}, spoof={bstr(spoof)}, probe={bstr(probe)}, edge={bstr(edge)}, rev_iso={bstr(rev_iso)}, roi_mig={bstr(roi_mig)}, cold={bstr(cold)}",
+                "tenants>=3, recalls>=30, leaks=0, all isolation guards & cold_restart=true",
+            )
+
+    # E3: Append-Only Tamper-Evident Audit Chain
+    a = data.get("enterprise_audit_chain_audit")
+    if not isinstance(a, dict):
+        errors.append("Mandatory enterprise section 'enterprise_audit_chain_audit' missing")
+    else:
+        entries = a.get("entries_appended")
+        cps = a.get("checkpoints_verified")
+        valid = a.get("chain_verified")
+        upd = a.get("sql_update_trigger_blocked")
+        dlt = a.get("sql_delete_trigger_blocked")
+        tt = a.get("tamper_vectors_tested")
+        td = a.get("tamper_vectors_detected")
+        el_ms = to_finite_float(a.get("elapsed_ms"))
+
+        if not is_bounded_int(entries, 25, MAX_SCENARIO_COUNT):
+            errors.append(f"enterprise_audit_chain_audit.entries_appended must be >= 25, got {safe_repr(entries)}")
+        if not is_bounded_int(cps, 1, MAX_SCENARIO_COUNT):
+            errors.append(f"enterprise_audit_chain_audit.checkpoints_verified must be >= 1, got {safe_repr(cps)}")
+        for k, v in (
+            ("chain_verified", valid),
+            ("sql_update_trigger_blocked", upd),
+            ("sql_delete_trigger_blocked", dlt),
+        ):
+            if v is not True:
+                errors.append(f"enterprise_audit_chain_audit.{k} must be true, got {safe_repr(v)}")
+        if not is_bounded_int(tt, 4, 4) or not is_bounded_int(td, 4, 4):
+            errors.append(f"enterprise_audit_chain_audit tamper_vectors must be 4/4, got {safe_repr(td)}/{safe_repr(tt)}")
+        if el_ms is None or not (0.0 < el_ms <= 600_000.0):
+            errors.append(f"enterprise_audit_chain_audit.elapsed_ms must be finite in (0, 600000], got {safe_repr(a.get('elapsed_ms'))}")
+
+        if (
+            all(is_exact_int(v) for v in (entries, cps, tt, td))
+            and all(isinstance(v, bool) for v in (valid, upd, dlt))
+            and el_ms is not None
+        ):
+            expected_thresholds["e3_enterprise_audit_chain_immutability_and_tamper_detection"] = (
+                entries >= 25 and cps >= 1 and valid is True and upd is True and dlt is True
+                and tt == 4 and td == 4 and el_ms > 0.0,
+                f"entries={entries}, checkpoints={cps}, valid={bstr(valid)}, triggers={bstr(upd)}/{bstr(dlt)}, tamper={td}/{tt}",
+                "entries>=25, checkpoints>=1, valid=true, triggers=true/true, tamper=4/4",
+            )
+
+    # P2.1: 1,000-Node Managed Fleet Administration
+    f = data.get("enterprise_fleet_1k")
+    if not isinstance(f, dict):
+        errors.append("Mandatory enterprise section 'enterprise_fleet_1k' missing")
+    else:
+        enr = f.get("enrolled_nodes")
+        urej = f.get("unsigned_enroll_rejected")
+        pols = f.get("signed_policies_published")
+        roll = f.get("staged_rollout_and_rollback_verified")
+        comp = f.get("compliant_nodes")
+        de = f.get("drifted_nodes_expected")
+        dd = f.get("drifted_nodes_detected")
+        oe = f.get("offline_nodes_expected")
+        od = f.get("offline_nodes_detected")
+        rc = f.get("revoked_nodes_count")
+        rr = f.get("revoked_nodes_rejected")
+        hb_p95 = to_finite_float(f.get("heartbeat_p95_ms"))
+        drift_ms = to_finite_float(f.get("drift_detect_ms"))
+        el_ms = to_finite_float(f.get("elapsed_ms"))
+
+        if not is_bounded_int(enr, 1000, MAX_POPULATION_N):
+            errors.append(f"enterprise_fleet_1k.enrolled_nodes must be >= 1000, got {safe_repr(enr)}")
+        if urej is not True:
+            errors.append(f"enterprise_fleet_1k.unsigned_enroll_rejected must be true, got {safe_repr(urej)}")
+        if not is_bounded_int(pols, 2, MAX_SCENARIO_COUNT):
+            errors.append(f"enterprise_fleet_1k.signed_policies_published must be >= 2, got {safe_repr(pols)}")
+        if roll is not True:
+            errors.append(f"enterprise_fleet_1k.staged_rollout_and_rollback_verified must be true, got {safe_repr(roll)}")
+        if not is_bounded_int(comp, 865, 865):
+            errors.append(f"enterprise_fleet_1k.compliant_nodes must be 865, got {safe_repr(comp)}")
+        if not is_bounded_int(de, 100, 100) or not is_bounded_int(dd, 100, 100):
+            errors.append(f"enterprise_fleet_1k drifted must be 100/100, got {safe_repr(dd)}/{safe_repr(de)}")
+        if not is_bounded_int(oe, 25, 25) or not is_bounded_int(od, 25, 25):
+            errors.append(f"enterprise_fleet_1k offline must be 25/25, got {safe_repr(od)}/{safe_repr(oe)}")
+        if not is_bounded_int(rc, 10, 10) or not is_bounded_int(rr, 10, 10):
+            errors.append(f"enterprise_fleet_1k revoked must be 10/10, got {safe_repr(rr)}/{safe_repr(rc)}")
+        if (
+            all(is_exact_int(v) for v in (enr, comp, dd, od, rc))
+            and (comp + dd + od + rc) != enr
+        ):
+            errors.append(f"enterprise_fleet_1k node partition sum ({comp}+{dd}+{od}+{rc}) != enrolled_nodes ({enr})")
+        if hb_p95 is None or not (0.0 <= hb_p95 <= 25.0):
+            errors.append(f"enterprise_fleet_1k.heartbeat_p95_ms must be in [0, 25], got {safe_repr(f.get('heartbeat_p95_ms'))}")
+        if drift_ms is None or not (0.0 <= drift_ms <= 50.0):
+            errors.append(f"enterprise_fleet_1k.drift_detect_ms must be in [0, 50], got {safe_repr(f.get('drift_detect_ms'))}")
+        if el_ms is None or not (0.0 < el_ms <= 600_000.0):
+            errors.append(f"enterprise_fleet_1k.elapsed_ms must be finite in (0, 600000], got {safe_repr(f.get('elapsed_ms'))}")
+
+        if (
+            all(is_exact_int(v) for v in (enr, pols, comp, de, dd, oe, od, rc, rr))
+            and all(isinstance(v, bool) for v in (urej, roll))
+            and None not in (hb_p95, drift_ms, el_ms)
+        ):
+            expected_thresholds["p2_1_fleet_1000_nodes_policy_drift_and_revocation"] = (
+                enr >= 1000 and urej is True and pols >= 2 and roll is True
+                and comp == 865 and dd == de == 100 and od == oe == 25 and rr == rc == 10
+                and hb_p95 <= 25.0 and drift_ms <= 50.0 and el_ms > 0.0,
+                f"enrolled={enr}, unsigned_rej={bstr(urej)}, rollout={bstr(roll)}, drift={dd}/{de}, off={od}/{oe}, rev={rr}/{rc}, hb_p95={hb_p95:.2f}ms, drift_ms={drift_ms:.2f}ms",
+                "enrolled>=1000, unsigned_rej=true, rollout=true, drift=100/100, off=25/25, rev=10/10, hb_p95<=25ms, drift_ms<=50ms",
+            )
+
+    # P2.2: Privacy-Preserving Organizational Learning Analytics (k >= 5)
+    l = data.get("enterprise_learning_analytics_audit")
+    if not isinstance(l, dict):
+        errors.append("Mandatory enterprise section 'enterprise_learning_analytics_audit' missing")
+    else:
+        rk = l.get("requested_k_min")
+        ek = l.get("k_anonymity_enforced")
+        pub = l.get("large_cohorts_published")
+        sup = l.get("small_cohorts_suppressed")
+        slk = l.get("small_cohort_leaks")
+        rex = l.get("revoked_or_deleted_excluded")
+        rlk = l.get("revoked_or_deleted_leaks")
+        tiso = l.get("tenant_isolation_verified")
+        el_ms = to_finite_float(l.get("elapsed_ms"))
+
+        if not is_bounded_int(rk, 1, 1):
+            errors.append(f"enterprise_learning_analytics_audit.requested_k_min must be 1 (clamping proof), got {safe_repr(rk)}")
+        if not is_bounded_int(ek, 5, 100):
+            errors.append(f"enterprise_learning_analytics_audit.k_anonymity_enforced must be >= 5, got {safe_repr(ek)}")
+        if not is_bounded_int(pub, 3, 3):
+            errors.append(f"enterprise_learning_analytics_audit.large_cohorts_published must be 3, got {safe_repr(pub)}")
+        if not is_bounded_int(sup, 4, 4):
+            errors.append(f"enterprise_learning_analytics_audit.small_cohorts_suppressed must be 4, got {safe_repr(sup)}")
+        if not is_exact_int(slk) or slk != 0:
+            errors.append(f"enterprise_learning_analytics_audit.small_cohort_leaks must be 0, got {safe_repr(slk)}")
+        if not is_bounded_int(rex, 6, MAX_SCENARIO_COUNT):
+            errors.append(f"enterprise_learning_analytics_audit.revoked_or_deleted_excluded must be >= 6, got {safe_repr(rex)}")
+        if not is_exact_int(rlk) or rlk != 0:
+            errors.append(f"enterprise_learning_analytics_audit.revoked_or_deleted_leaks must be 0, got {safe_repr(rlk)}")
+        if tiso is not True:
+            errors.append(f"enterprise_learning_analytics_audit.tenant_isolation_verified must be true, got {safe_repr(tiso)}")
+        if el_ms is None or not (0.0 < el_ms <= 600_000.0):
+            errors.append(f"enterprise_learning_analytics_audit.elapsed_ms must be finite in (0, 600000], got {safe_repr(l.get('elapsed_ms'))}")
+
+        if (
+            all(is_exact_int(v) for v in (rk, ek, pub, sup, slk, rex, rlk))
+            and isinstance(tiso, bool)
+            and el_ms is not None
+        ):
+            expected_thresholds["p2_2_learning_analytics_k5_anonymity_and_zero_revoked_leaks"] = (
+                rk == 1 and ek >= 5 and pub == 3 and sup == 4 and slk == 0
+                and rex >= 6 and rlk == 0 and tiso is True and el_ms > 0.0,
+                f"k={ek} (req={rk}), pub={pub}, sup={sup}, small_leaks={slk}, rev_excl={rex}, rev_leaks={rlk}, tenant_iso={bstr(tiso)}",
+                "k>=5 (clamped from req=1), pub=3, sup=4, 0 small/rev leaks, tenant_iso=true",
+            )
+
+    # P2.3: Signed Commercial Marketplace & Prometheus /metrics
+    mk = data.get("enterprise_marketplace_metrics_audit")
+    if not isinstance(mk, dict):
+        errors.append("Mandatory enterprise section 'enterprise_marketplace_metrics_audit' missing")
+    else:
+        ver_c = mk.get("catalog_manifests_verified")
+        inst_c = mk.get("installed_count")
+        tsig = mk.get("tampered_sig_rejected")
+        oscp = mk.get("overbroad_scope_rejected")
+        isem = mk.get("incompatible_semver_rejected")
+        erev = mk.get("emergency_revocation_enforced")
+        pmv = mk.get("prometheus_metrics_verified")
+        pmr = mk.get("metrics_rbac_enforced")
+        pms = mk.get("metrics_series_checked")
+        el_ms = to_finite_float(mk.get("elapsed_ms"))
+
+        if not is_bounded_int(ver_c, 5, 100):
+            errors.append(f"enterprise_marketplace_metrics_audit.catalog_manifests_verified must be >= 5, got {safe_repr(ver_c)}")
+        if not is_bounded_int(inst_c, 5, 100):
+            errors.append(f"enterprise_marketplace_metrics_audit.installed_count must be >= 5, got {safe_repr(inst_c)}")
+        for k, v in (
+            ("tampered_sig_rejected", tsig),
+            ("overbroad_scope_rejected", oscp),
+            ("incompatible_semver_rejected", isem),
+            ("emergency_revocation_enforced", erev),
+            ("prometheus_metrics_verified", pmv),
+            ("metrics_rbac_enforced", pmr),
+        ):
+            if v is not True:
+                errors.append(f"enterprise_marketplace_metrics_audit.{k} must be true, got {safe_repr(v)}")
+        if not is_bounded_int(pms, 12, 1000):
+            errors.append(f"enterprise_marketplace_metrics_audit.metrics_series_checked must be >= 12, got {safe_repr(pms)}")
+        if el_ms is None or not (0.0 < el_ms <= 600_000.0):
+            errors.append(f"enterprise_marketplace_metrics_audit.elapsed_ms must be finite in (0, 600000], got {safe_repr(mk.get('elapsed_ms'))}")
+
+        if (
+            all(is_exact_int(v) for v in (ver_c, inst_c, pms))
+            and all(isinstance(v, bool) for v in (tsig, oscp, isem, erev, pmv, pmr))
+            and el_ms is not None
+        ):
+            expected_thresholds["p2_3_marketplace_signed_install_revocation_and_prometheus_metrics"] = (
+                ver_c >= 5 and inst_c >= 5 and tsig is True and oscp is True and isem is True
+                and erev is True and pmv is True and pmr is True and pms >= 12 and el_ms > 0.0,
+                f"verified={ver_c}, installed={inst_c}, guards={bstr(tsig)}/{bstr(oscp)}/{bstr(isem)}/{bstr(erev)}, prom={bstr(pmv)}/{bstr(pmr)} (series={pms})",
+                "verified>=5, installed>=5, all 4 market guards=true, prom=true/true (series>=12)",
+            )
 
 
 def main():

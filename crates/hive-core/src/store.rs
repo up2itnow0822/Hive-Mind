@@ -21,6 +21,12 @@ pub struct HiveStore {
 }
 
 impl HiveStore {
+    pub(crate) fn lock_conn(&self) -> HiveResult<std::sync::MutexGuard<'_, Connection>> {
+        self.conn
+            .lock()
+            .map_err(|e| HiveError::Storage(e.to_string()))
+    }
+
     pub fn open(path: impl AsRef<Path>) -> HiveResult<Self> {
         let conn = Connection::open(path).map_err(|e| HiveError::Storage(e.to_string()))?;
         let store = Self {
@@ -709,6 +715,8 @@ impl HiveStore {
         }
         tx2.commit()
             .map_err(|e| HiveError::Storage(e.to_string()))?;
+        drop(conn);
+        self.init_enterprise_schema()?;
         Ok(())
     }
 
@@ -727,9 +735,9 @@ impl HiveStore {
                      id, payload_json, tier, is_active, updated_at,
                      kind, privacy_tier, quarantined, pinned, deleted_at,
                      revoked, superseded_by, source_id, source_type, author_agent, confidence, created_at,
-                     owner_migration_job_id
+                     owner_migration_job_id, tenant_id
                  )
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
                  ON CONFLICT(id) DO UPDATE SET
                    payload_json = excluded.payload_json,
                    tier = excluded.tier,
@@ -747,7 +755,8 @@ impl HiveStore {
                    author_agent = excluded.author_agent,
                    confidence = excluded.confidence,
                    created_at = excluded.created_at,
-                   owner_migration_job_id = excluded.owner_migration_job_id
+                   owner_migration_job_id = excluded.owner_migration_job_id,
+                   tenant_id = excluded.tenant_id
                  RETURNING rowid",
                 params![
                     actor.id,
@@ -767,7 +776,8 @@ impl HiveStore {
                     actor.provenance.author_agent,
                     actor.q_value as f64,
                     actor.created_at,
-                    actor.owner_migration_job_id
+                    actor.owner_migration_job_id,
+                    actor.tenant_id
                 ],
                 |r| r.get(0),
             )
@@ -810,9 +820,9 @@ impl HiveStore {
                          id, payload_json, tier, is_active, updated_at,
                          kind, privacy_tier, quarantined, pinned, deleted_at,
                          revoked, superseded_by, source_id, source_type, author_agent, confidence, created_at,
-                         owner_migration_job_id
+                         owner_migration_job_id, tenant_id
                      )
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
                      ON CONFLICT(id) DO UPDATE SET
                        payload_json = excluded.payload_json,
                        tier = excluded.tier,
@@ -830,7 +840,8 @@ impl HiveStore {
                        author_agent = excluded.author_agent,
                        confidence = excluded.confidence,
                        created_at = excluded.created_at,
-                       owner_migration_job_id = excluded.owner_migration_job_id
+                       owner_migration_job_id = excluded.owner_migration_job_id,
+                       tenant_id = excluded.tenant_id
                      RETURNING rowid",
                 )
                 .map_err(|e| HiveError::Storage(e.to_string()))?;
@@ -865,7 +876,8 @@ impl HiveStore {
                             actor.provenance.author_agent,
                             actor.q_value as f64,
                             actor.created_at,
-                            actor.owner_migration_job_id
+                            actor.owner_migration_job_id,
+                            actor.tenant_id
                         ],
                         |r| r.get(0),
                     )
@@ -995,6 +1007,12 @@ impl HiveStore {
                 where_parts.push(format!("e.author_agent = ?{}", bind_values.len()));
             }
         }
+        if let Some(ref tid) = filter.tenant_id {
+            if !tid.trim().is_empty() {
+                bind_values.push(SqlValue::Text(tid.trim().to_string()));
+                where_parts.push(format!("e.tenant_id = ?{}", bind_values.len()));
+            }
+        }
 
         let where_sql = if where_parts.is_empty() {
             String::new()
@@ -1022,9 +1040,17 @@ impl HiveStore {
             )
             .map_err(|e| HiveError::Storage(e.to_string()))?;
 
-        let total_in_store: i64 = conn
-            .query_row("SELECT COUNT(*) FROM engrams", [], |r| r.get(0))
-            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        let total_in_store: i64 = if let Some(ref tid) = filter.tenant_id {
+            conn.query_row(
+                "SELECT COUNT(*) FROM engrams WHERE tenant_id = ?1",
+                params![tid.trim()],
+                |r| r.get(0),
+            )
+            .map_err(|e| HiveError::Storage(e.to_string()))?
+        } else {
+            conn.query_row("SELECT COUNT(*) FROM engrams", [], |r| r.get(0))
+                .map_err(|e| HiveError::Storage(e.to_string()))?
+        };
 
         let mut page_binds = bind_values;
         page_binds.push(SqlValue::Integer(limit as i64));
@@ -1051,6 +1077,7 @@ impl HiveStore {
             items.push(EngramSummary {
                 id: actor.id,
                 node_id: actor.node_id,
+                tenant_id: actor.tenant_id,
                 kind: actor.kind,
                 tier: actor.tier,
                 tier_locked: actor.tier_locked,
@@ -1091,19 +1118,28 @@ impl HiveStore {
             .lock()
             .map_err(|e| HiveError::Storage(e.to_string()))?;
         let mut stmt = conn
-            .prepare("SELECT payload_json, owner_migration_job_id FROM engrams")
+            .prepare("SELECT payload_json, owner_migration_job_id, tenant_id FROM engrams")
             .map_err(|e| HiveError::Storage(e.to_string()))?;
         let rows = stmt
             .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
             })
             .map_err(|e| HiveError::Storage(e.to_string()))?;
         let mut out = Vec::new();
         for r in rows {
-            let (s, col_owner) = r.map_err(|e| HiveError::Storage(e.to_string()))?;
+            let (s, col_owner, col_tenant) = r.map_err(|e| HiveError::Storage(e.to_string()))?;
             let mut actor: EngramActor = serde_json::from_str(&s)?;
             if actor.owner_migration_job_id.is_none() && col_owner.is_some() {
                 actor.owner_migration_job_id = col_owner;
+            }
+            if let Some(tid) = col_tenant {
+                if !tid.trim().is_empty() {
+                    actor.tenant_id = tid;
+                }
             }
             out.push(actor);
         }
@@ -1683,13 +1719,14 @@ impl HiveStore {
             .lock()
             .map_err(|e| HiveError::Storage(e.to_string()))?;
         conn.execute(
-            "INSERT INTO contradiction_resolutions (id, status, updated_at, payload_json)
-             VALUES (?1, ?2, ?3, ?4)
+            "INSERT INTO contradiction_resolutions (id, status, updated_at, payload_json, tenant_id)
+             VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(id) DO UPDATE SET
                status = excluded.status,
                updated_at = excluded.updated_at,
-               payload_json = excluded.payload_json",
-            params![item.id, item.status.as_str(), updated_at, json],
+               payload_json = excluded.payload_json,
+               tenant_id = excluded.tenant_id",
+            params![item.id, item.status.as_str(), updated_at, json, item.tenant_id],
         )
         .map_err(|e| HiveError::Storage(e.to_string()))?;
         Ok(())
@@ -1725,19 +1762,37 @@ impl HiveStore {
         Ok(out)
     }
 
+    fn revocation_storage_key(rec: &SourceRevocationRecord) -> String {
+        if rec.tenant_id == crate::enterprise_types::DEFAULT_TENANT_ID {
+            rec.source_id.clone()
+        } else {
+            format!("tenant:{}::{}", rec.tenant_id, rec.source_id)
+        }
+    }
+
+    fn telemetry_storage_key(rec: &UsageTelemetryRecord) -> String {
+        if rec.tenant_id == crate::enterprise_types::DEFAULT_TENANT_ID {
+            rec.task_id.clone()
+        } else {
+            format!("tenant:{}::{}", rec.tenant_id, rec.task_id)
+        }
+    }
+
     pub fn save_revoked_source(&self, rec: &SourceRevocationRecord) -> HiveResult<()> {
         let json = serde_json::to_string(rec)?;
+        let storage_key = Self::revocation_storage_key(rec);
         let conn = self
             .conn
             .lock()
             .map_err(|e| HiveError::Storage(e.to_string()))?;
         conn.execute(
-            "INSERT INTO revoked_sources (source_id, revoked_at, payload_json)
-             VALUES (?1, ?2, ?3)
+            "INSERT INTO revoked_sources (source_id, revoked_at, payload_json, tenant_id)
+             VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(source_id) DO UPDATE SET
                revoked_at = excluded.revoked_at,
-               payload_json = excluded.payload_json",
-            params![rec.source_id, rec.revoked_at, json],
+               payload_json = excluded.payload_json,
+               tenant_id = excluded.tenant_id",
+            params![storage_key, rec.revoked_at, json, rec.tenant_id],
         )
         .map_err(|e| HiveError::Storage(e.to_string()))?;
         Ok(())
@@ -1765,17 +1820,19 @@ impl HiveStore {
 
     pub fn upsert_usage_telemetry(&self, rec: &UsageTelemetryRecord) -> HiveResult<()> {
         let json = serde_json::to_string(rec)?;
+        let task_key = Self::telemetry_storage_key(rec);
         let conn = self
             .conn
             .lock()
             .map_err(|e| HiveError::Storage(e.to_string()))?;
         conn.execute(
-            "INSERT INTO usage_telemetry (task_id, arm, timestamp, payload_json)
-             VALUES (?1, ?2, ?3, ?4)
+            "INSERT INTO usage_telemetry (task_id, arm, timestamp, payload_json, tenant_id)
+             VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(task_id, arm) DO UPDATE SET
                timestamp = excluded.timestamp,
-               payload_json = excluded.payload_json",
-            params![rec.task_id, rec.arm, rec.timestamp, json],
+               payload_json = excluded.payload_json,
+               tenant_id = excluded.tenant_id",
+            params![task_key, rec.arm, rec.timestamp, json, rec.tenant_id],
         )
         .map_err(|e| HiveError::Storage(e.to_string()))?;
         Ok(())
@@ -1808,12 +1865,13 @@ impl HiveStore {
             .lock()
             .map_err(|e| HiveError::Storage(e.to_string()))?;
         conn.execute(
-            "INSERT INTO migration_jobs (job_id, updated_at, payload_json)
-             VALUES (?1, ?2, ?3)
+            "INSERT INTO migration_jobs (job_id, updated_at, payload_json, tenant_id)
+             VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(job_id) DO UPDATE SET
                updated_at = excluded.updated_at,
-               payload_json = excluded.payload_json",
-            params![job.job_id, job.updated_at, json],
+               payload_json = excluded.payload_json,
+               tenant_id = excluded.tenant_id",
+            params![job.job_id, job.updated_at, json, job.tenant_id],
         )
         .map_err(|e| HiveError::Storage(e.to_string()))?;
         Ok(())
@@ -1851,9 +1909,9 @@ impl HiveStore {
                      id, payload_json, tier, is_active, updated_at,
                      kind, privacy_tier, quarantined, pinned, deleted_at,
                      revoked, superseded_by, source_id, source_type, author_agent, confidence, created_at,
-                     owner_migration_job_id
+                     owner_migration_job_id, tenant_id
                  )
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
                  ON CONFLICT(id) DO UPDATE SET
                    payload_json = excluded.payload_json,
                    tier = excluded.tier,
@@ -1871,7 +1929,8 @@ impl HiveStore {
                    author_agent = excluded.author_agent,
                    confidence = excluded.confidence,
                    created_at = excluded.created_at,
-                   owner_migration_job_id = excluded.owner_migration_job_id
+                   owner_migration_job_id = excluded.owner_migration_job_id,
+                   tenant_id = excluded.tenant_id
                  RETURNING rowid",
                 params![
                     actor.id,
@@ -1891,7 +1950,8 @@ impl HiveStore {
                     actor.provenance.author_agent,
                     actor.q_value as f64,
                     actor.created_at,
-                    actor.owner_migration_job_id
+                    actor.owner_migration_job_id,
+                    actor.tenant_id
                 ],
                 |r| r.get(0),
             )
@@ -1971,9 +2031,9 @@ impl HiveStore {
                      id, payload_json, tier, is_active, updated_at,
                      kind, privacy_tier, quarantined, pinned, deleted_at,
                      revoked, superseded_by, source_id, source_type, author_agent, confidence, created_at,
-                     owner_migration_job_id
+                     owner_migration_job_id, tenant_id
                  )
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
                  RETURNING rowid",
                 params![
                     actor.id,
@@ -1993,7 +2053,8 @@ impl HiveStore {
                     actor.provenance.author_agent,
                     actor.q_value as f64,
                     actor.created_at,
-                    actor.owner_migration_job_id
+                    actor.owner_migration_job_id,
+                    actor.tenant_id
                 ],
                 |r| r.get(0),
             )
@@ -2059,13 +2120,14 @@ impl HiveStore {
         let json = serde_json::to_string(item)?;
         let updated_at = item.resolved_at.unwrap_or(item.detected_at);
         tx.execute(
-            "INSERT INTO contradiction_resolutions (id, status, updated_at, payload_json)
-             VALUES (?1, ?2, ?3, ?4)
+            "INSERT INTO contradiction_resolutions (id, status, updated_at, payload_json, tenant_id)
+             VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(id) DO UPDATE SET
                status = excluded.status,
                updated_at = excluded.updated_at,
-               payload_json = excluded.payload_json",
-            params![item.id, item.status.as_str(), updated_at, json],
+               payload_json = excluded.payload_json,
+               tenant_id = excluded.tenant_id",
+            params![item.id, item.status.as_str(), updated_at, json, item.tenant_id],
         )
         .map_err(|e| HiveError::Storage(e.to_string()))?;
         Ok(())
@@ -2077,12 +2139,13 @@ impl HiveStore {
     ) -> HiveResult<()> {
         let json = serde_json::to_string(job)?;
         tx.execute(
-            "INSERT INTO migration_jobs (job_id, updated_at, payload_json)
-             VALUES (?1, ?2, ?3)
+            "INSERT INTO migration_jobs (job_id, updated_at, payload_json, tenant_id)
+             VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(job_id) DO UPDATE SET
                updated_at = excluded.updated_at,
-               payload_json = excluded.payload_json",
-            params![job.job_id, job.updated_at, json],
+               payload_json = excluded.payload_json,
+               tenant_id = excluded.tenant_id",
+            params![job.job_id, job.updated_at, json, job.tenant_id],
         )
         .map_err(|e| HiveError::Storage(e.to_string()))?;
         Ok(())
@@ -2195,13 +2258,15 @@ impl HiveStore {
         let tx = conn
             .transaction()
             .map_err(|e| HiveError::Storage(e.to_string()))?;
+        let storage_key = Self::revocation_storage_key(rec);
         tx.execute(
-            "INSERT INTO revoked_sources (source_id, revoked_at, payload_json)
-             VALUES (?1, ?2, ?3)
+            "INSERT INTO revoked_sources (source_id, revoked_at, payload_json, tenant_id)
+             VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(source_id) DO UPDATE SET
                revoked_at = excluded.revoked_at,
-               payload_json = excluded.payload_json",
-            params![rec.source_id, rec.revoked_at, rec_json],
+               payload_json = excluded.payload_json,
+               tenant_id = excluded.tenant_id",
+            params![storage_key, rec.revoked_at, rec_json, rec.tenant_id],
         )
         .map_err(|e| HiveError::Storage(e.to_string()))?;
         for actor in updated_engrams {

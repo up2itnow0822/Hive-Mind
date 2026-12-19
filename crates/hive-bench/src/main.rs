@@ -1,5 +1,6 @@
 mod blind_corpus;
 mod commercial_bench;
+mod enterprise_bench;
 
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -26,6 +27,11 @@ use crate::commercial_bench::{
     bench_p1_5_migration_audit, resolve_default_conflicts_corpus_path,
     run_live_100k_inspection_audit, ContradictionAuditReport, Inspection100kReport,
     MigrationAuditReport, ProvenanceAuditReport, RoiBenchmarkReport,
+};
+use crate::enterprise_bench::{
+    run_enterprise_benchmark_suite, EnterpriseAuditChainAuditReport, EnterpriseFleet1kReport,
+    EnterpriseLearningAnalyticsAuditReport, EnterpriseMarketplaceMetricsAuditReport,
+    EnterpriseMultiTenantAuditReport, EnterpriseRbacAuditReport,
 };
 
 #[derive(Parser, Debug)]
@@ -204,6 +210,12 @@ struct FullBenchReport {
     provenance_audit: Option<ProvenanceAuditReport>,
     roi_benchmark: Option<RoiBenchmarkReport>,
     migration_audit: Option<MigrationAuditReport>,
+    enterprise_rbac_audit: Option<EnterpriseRbacAuditReport>,
+    enterprise_multitenant_audit: Option<EnterpriseMultiTenantAuditReport>,
+    enterprise_audit_chain_audit: Option<EnterpriseAuditChainAuditReport>,
+    enterprise_fleet_1k: Option<EnterpriseFleet1kReport>,
+    enterprise_learning_analytics_audit: Option<EnterpriseLearningAnalyticsAuditReport>,
+    enterprise_marketplace_metrics_audit: Option<EnterpriseMarketplaceMetricsAuditReport>,
     thresholds: Vec<ThresholdCheck>,
     all_thresholds_passed: bool,
 }
@@ -503,6 +515,12 @@ fn main() {
     let mut provenance_audit_report = None;
     let mut roi_benchmark_report = None;
     let mut migration_audit_report = None;
+    let mut enterprise_rbac_report = None;
+    let mut enterprise_multitenant_report = None;
+    let mut enterprise_audit_chain_report = None;
+    let mut enterprise_fleet_1k_report = None;
+    let mut enterprise_learning_report = None;
+    let mut enterprise_marketplace_report = None;
     let conflicts_path = args
         .conflicts_corpus
         .clone()
@@ -543,6 +561,17 @@ fn main() {
             ) {
                 e2e_report = Some(e2e);
                 inspection_100k_report = Some(insp);
+            }
+        }
+        "enterprise" => {
+            if let Some(bin) = find_hived_binary(args.hived_bin.as_deref()) {
+                let ent = run_enterprise_benchmark_suite(&bin, args.json);
+                enterprise_rbac_report = Some(ent.rbac);
+                enterprise_multitenant_report = Some(ent.multitenant);
+                enterprise_audit_chain_report = Some(ent.audit_chain);
+                enterprise_fleet_1k_report = Some(ent.fleet_1k);
+                enterprise_learning_report = Some(ent.learning_analytics);
+                enterprise_marketplace_report = Some(ent.marketplace_metrics);
             }
         }
         "commercial" => {
@@ -612,6 +641,15 @@ fn main() {
             provenance_audit_report = Some(bench_p1_3_provenance_audit(args.json));
             roi_benchmark_report = Some(bench_p1_4_roi_benchmark(args.json));
             migration_audit_report = Some(bench_p1_5_migration_audit(args.json));
+            if let Some(bin) = find_hived_binary(args.hived_bin.as_deref()) {
+                let ent = run_enterprise_benchmark_suite(&bin, args.json);
+                enterprise_rbac_report = Some(ent.rbac);
+                enterprise_multitenant_report = Some(ent.multitenant);
+                enterprise_audit_chain_report = Some(ent.audit_chain);
+                enterprise_fleet_1k_report = Some(ent.fleet_1k);
+                enterprise_learning_report = Some(ent.learning_analytics);
+                enterprise_marketplace_report = Some(ent.marketplace_metrics);
+            }
         }
     }
 
@@ -628,6 +666,12 @@ fn main() {
         provenance_audit_report.as_ref(),
         roi_benchmark_report.as_ref(),
         migration_audit_report.as_ref(),
+        enterprise_rbac_report.as_ref(),
+        enterprise_multitenant_report.as_ref(),
+        enterprise_audit_chain_report.as_ref(),
+        enterprise_fleet_1k_report.as_ref(),
+        enterprise_learning_report.as_ref(),
+        enterprise_marketplace_report.as_ref(),
         args.release_gate,
         args.min_e2e_n,
     );
@@ -648,6 +692,12 @@ fn main() {
             provenance_audit: provenance_audit_report,
             roi_benchmark: roi_benchmark_report,
             migration_audit: migration_audit_report,
+            enterprise_rbac_audit: enterprise_rbac_report,
+            enterprise_multitenant_audit: enterprise_multitenant_report,
+            enterprise_audit_chain_audit: enterprise_audit_chain_report,
+            enterprise_fleet_1k: enterprise_fleet_1k_report,
+            enterprise_learning_analytics_audit: enterprise_learning_report,
+            enterprise_marketplace_metrics_audit: enterprise_marketplace_report,
             thresholds,
             all_thresholds_passed,
         };
@@ -769,6 +819,12 @@ fn evaluate_thresholds(
     provenance_audit: Option<&ProvenanceAuditReport>,
     roi_benchmark: Option<&RoiBenchmarkReport>,
     migration_audit: Option<&MigrationAuditReport>,
+    ent_rbac: Option<&EnterpriseRbacAuditReport>,
+    ent_mt: Option<&EnterpriseMultiTenantAuditReport>,
+    ent_audit: Option<&EnterpriseAuditChainAuditReport>,
+    ent_fleet: Option<&EnterpriseFleet1kReport>,
+    ent_analytics: Option<&EnterpriseLearningAnalyticsAuditReport>,
+    ent_market: Option<&EnterpriseMarketplaceMetricsAuditReport>,
     release_gate: bool,
     min_e2e_n: usize,
 ) -> Vec<ThresholdCheck> {
@@ -1245,6 +1301,265 @@ fn evaluate_thresholds(
                     ma.post_rollback_cold_restart_clean
                 ),
                 threshold: "N>=10000, edges>=140 (7v/bit/1ulp=true), parity=100%, sec_blk>=6, 0 wid/creds/dups, eco>=3, inter=true/true/true, exh_rb10k/refs/cold=true".into(),
+            });
+        }
+    }
+
+    // --- Enterprise v2.0.0 & P2 Gates (6 canonical thresholds -> 37 total) ---
+    match ent_rbac {
+        None => {
+            if release_gate {
+                checks.push(ThresholdCheck {
+                    name: "e1_enterprise_rbac_and_instant_revocation".into(),
+                    passed: false,
+                    observed: "MISSING".into(),
+                    threshold: "required".into(),
+                });
+            }
+        }
+        Some(r) => {
+            checks.push(ThresholdCheck {
+                name: "e1_enterprise_rbac_and_instant_revocation".into(),
+                passed: r.roles_verified == 5
+                    && r.denied_checks_enforced >= 12
+                    && r.unauthenticated_checks_rejected >= 6
+                    && r.query_token_vectors_rejected >= 3
+                    && r.oidc_jwt_verified
+                    && r.oidc_alg_none_and_expired_rejected
+                    && r.api_key_revocation_ms.is_finite()
+                    && r.api_key_revocation_ms < 1000.0
+                    && r.jwt_revocation_ms.is_finite()
+                    && r.jwt_revocation_ms < 1000.0
+                    && r.cold_restart_revocations_persisted
+                    && r.plaintext_key_leaks_in_sqlite == 0
+                    && r.elapsed_ms.is_finite()
+                    && r.elapsed_ms > 0.0,
+                observed: format!(
+                    "roles={}, denied={}, unauth={}, qs401={}, jwt={}/{}, rev={:.1}ms/{:.1}ms, cold={}, plain_leaks={}",
+                    r.roles_verified,
+                    r.denied_checks_enforced,
+                    r.unauthenticated_checks_rejected,
+                    r.query_token_vectors_rejected,
+                    r.oidc_jwt_verified,
+                    r.oidc_alg_none_and_expired_rejected,
+                    r.api_key_revocation_ms,
+                    r.jwt_revocation_ms,
+                    r.cold_restart_revocations_persisted,
+                    r.plaintext_key_leaks_in_sqlite
+                ),
+                threshold: "roles=5, denied>=12, unauth>=6, qs401>=3, jwt=true/true, rev<1000ms, cold=true, plain_leaks=0".into(),
+            });
+        }
+    }
+
+    match ent_mt {
+        None => {
+            if release_gate {
+                checks.push(ThresholdCheck {
+                    name: "e2_enterprise_multitenant_zero_leak_isolation".into(),
+                    passed: false,
+                    observed: "MISSING".into(),
+                    threshold: "required".into(),
+                });
+            }
+        }
+        Some(m) => {
+            checks.push(ThresholdCheck {
+                name: "e2_enterprise_multitenant_zero_leak_isolation".into(),
+                passed: m.tenants_tested >= 3
+                    && m.recalls_executed >= 30
+                    && m.cross_tenant_leaks == 0
+                    && m.cross_tenant_header_spoof_rejected
+                    && m.cross_tenant_id_probe_blocked
+                    && m.cross_tenant_edge_and_derivation_rejected
+                    && m.tenant_scoped_revocation_isolated
+                    && m.tenant_scoped_roi_and_migration_isolated
+                    && m.cold_restart_isolation_persisted
+                    && m.elapsed_ms.is_finite()
+                    && m.elapsed_ms > 0.0,
+                observed: format!(
+                    "tenants={}, recalls={}, leaks={}, spoof={}, probe={}, edge={}, rev_iso={}, roi_mig={}, cold={}",
+                    m.tenants_tested,
+                    m.recalls_executed,
+                    m.cross_tenant_leaks,
+                    m.cross_tenant_header_spoof_rejected,
+                    m.cross_tenant_id_probe_blocked,
+                    m.cross_tenant_edge_and_derivation_rejected,
+                    m.tenant_scoped_revocation_isolated,
+                    m.tenant_scoped_roi_and_migration_isolated,
+                    m.cold_restart_isolation_persisted
+                ),
+                threshold: "tenants>=3, recalls>=30, leaks=0, all isolation guards & cold_restart=true".into(),
+            });
+        }
+    }
+
+    match ent_audit {
+        None => {
+            if release_gate {
+                checks.push(ThresholdCheck {
+                    name: "e3_enterprise_audit_chain_immutability_and_tamper_detection".into(),
+                    passed: false,
+                    observed: "MISSING".into(),
+                    threshold: "required".into(),
+                });
+            }
+        }
+        Some(a) => {
+            checks.push(ThresholdCheck {
+                name: "e3_enterprise_audit_chain_immutability_and_tamper_detection".into(),
+                passed: a.entries_appended >= 25
+                    && a.checkpoints_verified >= 1
+                    && a.chain_verified
+                    && a.sql_update_trigger_blocked
+                    && a.sql_delete_trigger_blocked
+                    && a.tamper_vectors_tested == 4
+                    && a.tamper_vectors_detected == 4
+                    && a.elapsed_ms.is_finite()
+                    && a.elapsed_ms > 0.0,
+                observed: format!(
+                    "entries={}, checkpoints={}, valid={}, triggers={}/{}, tamper={}/{}",
+                    a.entries_appended,
+                    a.checkpoints_verified,
+                    a.chain_verified,
+                    a.sql_update_trigger_blocked,
+                    a.sql_delete_trigger_blocked,
+                    a.tamper_vectors_detected,
+                    a.tamper_vectors_tested
+                ),
+                threshold: "entries>=25, checkpoints>=1, valid=true, triggers=true/true, tamper=4/4".into(),
+            });
+        }
+    }
+
+    match ent_fleet {
+        None => {
+            if release_gate {
+                checks.push(ThresholdCheck {
+                    name: "p2_1_fleet_1000_nodes_policy_drift_and_revocation".into(),
+                    passed: false,
+                    observed: "MISSING".into(),
+                    threshold: "required".into(),
+                });
+            }
+        }
+        Some(f) => {
+            checks.push(ThresholdCheck {
+                name: "p2_1_fleet_1000_nodes_policy_drift_and_revocation".into(),
+                passed: f.enrolled_nodes >= 1000
+                    && f.unsigned_enroll_rejected
+                    && f.signed_policies_published >= 2
+                    && f.staged_rollout_and_rollback_verified
+                    && f.compliant_nodes == 865
+                    && f.drifted_nodes_detected == f.drifted_nodes_expected
+                    && f.drifted_nodes_expected == 100
+                    && f.offline_nodes_detected == f.offline_nodes_expected
+                    && f.offline_nodes_expected == 25
+                    && f.revoked_nodes_count == 10
+                    && f.revoked_nodes_rejected == f.revoked_nodes_count
+                    && f.heartbeat_p95_ms.is_finite()
+                    && f.heartbeat_p95_ms <= 25.0
+                    && f.drift_detect_ms.is_finite()
+                    && f.drift_detect_ms <= 50.0
+                    && f.elapsed_ms.is_finite()
+                    && f.elapsed_ms > 0.0,
+                observed: format!(
+                    "enrolled={}, unsigned_rej={}, rollout={}, drift={}/{}, off={}/{}, rev={}/{}, hb_p95={:.2}ms, drift_ms={:.2}ms",
+                    f.enrolled_nodes,
+                    f.unsigned_enroll_rejected,
+                    f.staged_rollout_and_rollback_verified,
+                    f.drifted_nodes_detected,
+                    f.drifted_nodes_expected,
+                    f.offline_nodes_detected,
+                    f.offline_nodes_expected,
+                    f.revoked_nodes_rejected,
+                    f.revoked_nodes_count,
+                    f.heartbeat_p95_ms,
+                    f.drift_detect_ms
+                ),
+                threshold: "enrolled>=1000, unsigned_rej=true, rollout=true, drift=100/100, off=25/25, rev=10/10, hb_p95<=25ms, drift_ms<=50ms".into(),
+            });
+        }
+    }
+
+    match ent_analytics {
+        None => {
+            if release_gate {
+                checks.push(ThresholdCheck {
+                    name: "p2_2_learning_analytics_k5_anonymity_and_zero_revoked_leaks".into(),
+                    passed: false,
+                    observed: "MISSING".into(),
+                    threshold: "required".into(),
+                });
+            }
+        }
+        Some(l) => {
+            checks.push(ThresholdCheck {
+                name: "p2_2_learning_analytics_k5_anonymity_and_zero_revoked_leaks".into(),
+                passed: l.requested_k_min == 1
+                    && l.k_anonymity_enforced >= 5
+                    && l.large_cohorts_published == 3
+                    && l.small_cohorts_suppressed == 4
+                    && l.small_cohort_leaks == 0
+                    && l.revoked_or_deleted_excluded >= 6
+                    && l.revoked_or_deleted_leaks == 0
+                    && l.tenant_isolation_verified
+                    && l.elapsed_ms.is_finite()
+                    && l.elapsed_ms > 0.0,
+                observed: format!(
+                    "k={} (req={}), pub={}, sup={}, small_leaks={}, rev_excl={}, rev_leaks={}, tenant_iso={}",
+                    l.k_anonymity_enforced,
+                    l.requested_k_min,
+                    l.large_cohorts_published,
+                    l.small_cohorts_suppressed,
+                    l.small_cohort_leaks,
+                    l.revoked_or_deleted_excluded,
+                    l.revoked_or_deleted_leaks,
+                    l.tenant_isolation_verified
+                ),
+                threshold: "k>=5 (clamped from req=1), pub=3, sup=4, 0 small/rev leaks, tenant_iso=true".into(),
+            });
+        }
+    }
+
+    match ent_market {
+        None => {
+            if release_gate {
+                checks.push(ThresholdCheck {
+                    name: "p2_3_marketplace_signed_install_revocation_and_prometheus_metrics".into(),
+                    passed: false,
+                    observed: "MISSING".into(),
+                    threshold: "required".into(),
+                });
+            }
+        }
+        Some(mk) => {
+            checks.push(ThresholdCheck {
+                name: "p2_3_marketplace_signed_install_revocation_and_prometheus_metrics".into(),
+                passed: mk.catalog_manifests_verified >= 5
+                    && mk.installed_count >= 5
+                    && mk.tampered_sig_rejected
+                    && mk.overbroad_scope_rejected
+                    && mk.incompatible_semver_rejected
+                    && mk.emergency_revocation_enforced
+                    && mk.prometheus_metrics_verified
+                    && mk.metrics_rbac_enforced
+                    && mk.metrics_series_checked >= 12
+                    && mk.elapsed_ms.is_finite()
+                    && mk.elapsed_ms > 0.0,
+                observed: format!(
+                    "verified={}, installed={}, guards={}/{}/{}/{}, prom={}/{} (series={})",
+                    mk.catalog_manifests_verified,
+                    mk.installed_count,
+                    mk.tampered_sig_rejected,
+                    mk.overbroad_scope_rejected,
+                    mk.incompatible_semver_rejected,
+                    mk.emergency_revocation_enforced,
+                    mk.prometheus_metrics_verified,
+                    mk.metrics_rbac_enforced,
+                    mk.metrics_series_checked
+                ),
+                threshold: "verified>=5, installed>=5, all 4 market guards=true, prom=true/true (series>=12)".into(),
             });
         }
     }
@@ -2512,7 +2827,7 @@ mod tests {
     fn release_gate_rejects_missing_multihop_unknown_version_and_nan_metrics() {
         let ver = env!("CARGO_PKG_VERSION");
         let blind_missing_mh = sample_blind(false);
-        let checks = evaluate_thresholds(&[], None, None, Some(&blind_missing_mh), None, None, None, None, None, None, None, None, true, 100_000);
+        let checks = evaluate_thresholds(&[], None, None, Some(&blind_missing_mh), None, None, None, None, None, None, None, None, None, None, None, None, None, None, true, 100_000);
         let mh = checks
             .iter()
             .find(|c| c.name == "blind_multihop_causal_recall_at_5")
@@ -2521,7 +2836,7 @@ mod tests {
         assert_eq!(mh.observed, "MISSING_CATEGORY");
 
         let bad_ver = sample_e2e("unknown", 100_000, 3.0);
-        let checks_ver = evaluate_thresholds(&[], Some(&bad_ver), None, None, None, None, None, None, None, None, None, None, true, 100_000);
+        let checks_ver = evaluate_thresholds(&[], Some(&bad_ver), None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, true, 100_000);
         assert!(
             !checks_ver
                 .iter()
@@ -2531,7 +2846,7 @@ mod tests {
         );
 
         let nan_e2e = sample_e2e(ver, 100_000, f64::NAN);
-        let checks_nan = evaluate_thresholds(&[], Some(&nan_e2e), None, None, None, None, None, None, None, None, None, None, true, 100_000);
+        let checks_nan = evaluate_thresholds(&[], Some(&nan_e2e), None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, true, 100_000);
         assert!(!checks_nan.iter().all(|c| c.passed));
     }
 }

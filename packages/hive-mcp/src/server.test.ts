@@ -213,5 +213,28 @@ describe("HiveMcpServer live JSON-RPC integration against hived", () => {
     expect(exp.credentials_excluded).toBe(true);
     expect(exp.payload).not.toContain("adr:otel-2025");
     expect(exp.payload).toContain(b.id);
+
+    // v2.0.0 Enterprise MCP tools (22 tools total)
+    const toolsList = await mcp.handleRequest({ jsonrpc: "2.0", id: 31, method: "tools/list" });
+    const allToolNames = (toolsList?.result as { tools: Array<{ name: string }> }).tools.map((t) => t.name);
+    expect(allToolNames.length).toBe(22);
+    expect(allToolNames).toContain("hive_enterprise_audit");
+    expect(allToolNames).toContain("hive_fleet_status");
+    expect(allToolNames).toContain("hive_learning_analytics");
+    expect(allToolNames).toContain("hive_marketplace");
+
+    const auditVer = await callTool(32, "hive_enterprise_audit", { action: "verify" });
+    expect(auditVer.verified).toBe(true);
+    const fleetDrift = await callTool(33, "hive_fleet_status", { action: "drift" });
+    expect(fleetDrift.total_enrolled).toBe(0);
+    const learning = await callTool(34, "hive_learning_analytics", { k_min: 1 });
+    expect(learning.k_anonymity_threshold).toBe(5);
+    const mkt = await callTool(35, "hive_marketplace", { action: "list" });
+    expect((mkt.catalog as unknown[]).length).toBe(5);
+    const installed = await callTool(36, "hive_marketplace", {
+      action: "install",
+      integration_id: "claude-code-enterprise",
+    });
+    expect(installed.enabled).toBe(true);
   });
 });

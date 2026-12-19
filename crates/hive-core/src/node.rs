@@ -134,6 +134,8 @@ pub struct IngestRequest {
     pub source_peer: Option<String>,
     #[serde(default)]
     pub provenance: Option<ProvenanceInput>,
+    #[serde(default)]
+    pub tenant_id: Option<String>,
 }
 
 impl Default for IngestRequest {
@@ -148,6 +150,7 @@ impl Default for IngestRequest {
             importance: 5,
             source_peer: None,
             provenance: None,
+            tenant_id: None,
         }
     }
 }
@@ -233,6 +236,7 @@ pub struct HiveNode {
     pub migration_reservations: HashMap<String, String>,
     pub mutation_audit: Vec<MemoryMutationAudit>,
     pub events: Vec<HiveEvent>,
+    pub enterprise: crate::enterprise_types::EnterpriseState,
     pub(crate) mutation_epoch: u64,
     pub(crate) cached_manifest: Option<(u64, Option<String>, CoarseRoutingManifest)>,
 }
@@ -300,6 +304,7 @@ impl HiveNode {
             migration_reservations: HashMap::new(),
             mutation_audit: Vec::new(),
             events: Vec::new(),
+            enterprise: crate::enterprise_types::EnterpriseState::default(),
             mutation_epoch: 0,
             cached_manifest: None,
         }
@@ -602,7 +607,8 @@ impl HiveNode {
             node.contradictions.insert(c.id.clone(), c);
         }
         for r in store.load_all_revoked_sources()? {
-            node.revoked_sources.insert(r.source_id.clone(), r);
+            let key = Self::revocation_map_key(&r.tenant_id, &r.source_id);
+            node.revoked_sources.insert(key, r);
         }
         node.usage_telemetry = store.load_all_usage_telemetry()?;
         for j in store.load_all_migration_jobs()? {
@@ -611,6 +617,7 @@ impl HiveNode {
         node.migration_reservations = store.load_migration_reservations()?;
         node.mutation_audit = store.load_mutation_audit(None, MAX_INMEM_MUTATION_AUDIT)?;
         node.store = Some(store);
+        node.hydrate_enterprise_state()?;
         // Crash-recovery convergence: ensure any previously recorded revoked source has its
         // full transitive closure redacted & purged across SQLite, FTS5, HNSW, and token index.
         node.reconcile_revoked_sources()?;
@@ -718,6 +725,7 @@ impl HiveNode {
         content: &str,
         source_peer: Option<&str>,
         input: Option<ProvenanceInput>,
+        tenant_id: &str,
     ) -> HiveResult<MemoryProvenance> {
         let now = now_unix_secs();
         let digest = sha256_hex_str(content);
@@ -809,7 +817,7 @@ impl HiveNode {
         };
 
         prov.enforce_canonical_verification_status();
-        self.check_provenance_and_peer_admission(&prov, source_peer, &[])?;
+        self.check_provenance_and_peer_admission_for_tenant(&prov, source_peer, &[], tenant_id)?;
         Ok(prov)
     }
 
@@ -830,10 +838,15 @@ impl HiveNode {
         if req.content.trim().is_empty() {
             return Err(HiveError::InvalidTransition("content cannot be empty".into()));
         }
+        let tenant_id = match req.tenant_id.as_deref() {
+            Some(t) => self.ensure_tenant_active(t)?,
+            None => crate::enterprise_types::default_tenant_id(),
+        };
         let provenance = self.resolve_ingest_provenance(
             &req.content,
             req.source_peer.as_deref(),
             req.provenance,
+            &tenant_id,
         )?;
         let id = loop {
             let cand = uuid::Uuid::new_v4().to_string();
@@ -870,31 +883,44 @@ impl HiveNode {
         );
         actor.source_peer = req.source_peer;
         actor.provenance = provenance;
+        actor.tenant_id = tenant_id.clone();
 
         let max_deg = self.controller.profile.max_out_degree;
         for parent_id in actor.provenance.derived_from_ids.clone() {
-            if self.engrams.contains_key(&parent_id) {
+            if self
+                .engrams
+                .get(&parent_id)
+                .is_some_and(|p| p.tenant_id == actor.tenant_id)
+            {
                 actor.upsert_edge(parent_id, EdgeType::DerivedFrom, 0.9, max_deg);
             }
         }
 
-        // Auto-link top semantic neighbors & detect non-destructive conflicts:
+        // Auto-link top semantic neighbors & detect non-destructive conflicts strictly within same tenant:
         // linear scan for small graphs (<= 2,500), O(log N) HNSW top-24 candidates at scale (> 2,500).
         let mut new_conflicts: Vec<(String, crate::contradiction::ConflictAssessment)> = Vec::new();
         let candidate_ids: Vec<String> = if self.engrams.len() <= 2_500 {
             self.engrams
                 .values()
-                .filter(|e| e.is_active && !e.quarantined && e.deleted_at.is_none() && !e.provenance.revoked)
+                .filter(|e| {
+                    e.tenant_id == actor.tenant_id
+                        && e.is_active
+                        && !e.quarantined
+                        && e.deleted_at.is_none()
+                        && !e.provenance.revoked
+                })
                 .map(|e| e.id.clone())
                 .collect()
         } else {
             let engrams_ref = &self.engrams;
+            let tid_ref = actor.tenant_id.as_str();
             self.hnsw
                 .search(&actor.quantized, 24, |cid| {
                     engrams_ref
                         .get(cid)
                         .map(|e| {
-                            e.is_active
+                            e.tenant_id == tid_ref
+                                && e.is_active
                                 && !e.quarantined
                                 && e.deleted_at.is_none()
                                 && !e.provenance.revoked
@@ -973,10 +999,15 @@ impl HiveNode {
     /// Fast bulk ingest helper (skips O(N) pairwise auto-link) for scale benchmarking.
     /// Enforces identical fail-closed provenance and peer-revocation admission as `ingest()` (B05 closure).
     pub fn ingest_fast_bulk(&mut self, req: IngestRequest) -> HiveResult<String> {
+        let tenant_id = match req.tenant_id.as_deref() {
+            Some(t) => self.ensure_tenant_active(t)?,
+            None => crate::enterprise_types::default_tenant_id(),
+        };
         let provenance = self.resolve_ingest_provenance(
             &req.content,
             req.source_peer.as_deref(),
             req.provenance,
+            &tenant_id,
         )?;
         let id = loop {
             let cand = uuid::Uuid::new_v4().to_string();
@@ -1006,6 +1037,7 @@ impl HiveNode {
         );
         actor.source_peer = req.source_peer;
         actor.provenance = provenance;
+        actor.tenant_id = tenant_id;
         self.sync_secondary_indexes_for(&actor, true);
         self.engrams.insert(id.clone(), actor);
         self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
@@ -1017,11 +1049,22 @@ impl HiveNode {
         if !weight.is_finite() {
             return Err(HiveError::InvalidTransition("edge weight must be finite".into()));
         }
-        if !self.engrams.contains_key(from_id) {
-            return Err(HiveError::NotFound(from_id.to_string()));
-        }
-        if !self.engrams.contains_key(to_id) {
-            return Err(HiveError::NotFound(to_id.to_string()));
+        let from_tenant = self
+            .engrams
+            .get(from_id)
+            .ok_or_else(|| HiveError::NotFound(from_id.to_string()))?
+            .tenant_id
+            .clone();
+        let to_tenant = self
+            .engrams
+            .get(to_id)
+            .ok_or_else(|| HiveError::NotFound(to_id.to_string()))?
+            .tenant_id
+            .clone();
+        if from_tenant != to_tenant {
+            return Err(HiveError::Security(format!(
+                "cross-tenant edge rejected between '{from_id}' ({from_tenant}) and '{to_id}' ({to_tenant})"
+            )));
         }
         let w = weight.clamp(0.0, 2.0);
         let max_deg = self.controller.profile.max_out_degree;
@@ -1053,6 +1096,7 @@ impl HiveNode {
         let use_quantized = profile.index_strategy != IndexStrategy::ExactF32;
 
         // Stage 1: Adaptive hybrid candidate pre-filter (HNSW/Quantized/Exact + rare-token wakeup)
+        let tenant_filter = query.tenant_id.as_deref();
         let initial_candidates = self.prefilter_candidates(
             &query.query_text,
             &query.tags,
@@ -1061,6 +1105,7 @@ impl HiveNode {
             profile.index_strategy,
             profile.k_wake,
             &query.caller_zone,
+            tenant_filter,
         );
 
         // Stage 2: Micro-actor bidding + multi-hop spreading activation
@@ -1095,6 +1140,7 @@ impl HiveNode {
                         || actor.quarantined
                         || actor.deleted_at.is_some()
                         || actor.provenance.revoked
+                        || tenant_filter.is_some_and(|tf| actor.tenant_id != tf)
                     {
                         continue;
                     }
@@ -1127,6 +1173,8 @@ impl HiveNode {
                                     || target.quarantined
                                     || target.deleted_at.is_some()
                                     || target.provenance.revoked
+                                    || target.tenant_id != actor.tenant_id
+                                    || tenant_filter.is_some_and(|tf| target.tenant_id != tf)
                                 {
                                     continue;
                                 }
@@ -1161,6 +1209,7 @@ impl HiveNode {
                 || actor.quarantined
                 || actor.deleted_at.is_some()
                 || actor.provenance.revoked
+                || tenant_filter.is_some_and(|tf| actor.tenant_id != tf)
             {
                 continue;
             }
@@ -1305,6 +1354,12 @@ impl HiveNode {
         }
 
         let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
+        self.enterprise.total_recall_requests =
+            self.enterprise.total_recall_requests.saturating_add(1);
+        if self.enterprise.recent_recall_latencies_ms.len() >= 1024 {
+            self.enterprise.recent_recall_latencies_ms.remove(0);
+        }
+        self.enterprise.recent_recall_latencies_ms.push(latency_ms);
 
         // Feed telemetry into HomeostaticController for live self-reconfiguration
         if let Some(decision) = self.controller.observe_and_reconfigure(TelemetrySample {
@@ -1336,6 +1391,7 @@ impl HiveNode {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     fn prefilter_candidates(
         &self,
         query_text: &str,
@@ -1345,6 +1401,7 @@ impl HiveNode {
         strategy: IndexStrategy,
         k_wake: usize,
         caller_zone: &TrustZone,
+        tenant_filter: Option<&str>,
     ) -> Vec<String> {
         let mut scored: Vec<(f32, String)> = Vec::new();
         let external = !caller_zone.is_local();
@@ -1362,6 +1419,7 @@ impl HiveNode {
                                 && e.deleted_at.is_none()
                                 && !e.provenance.revoked
                                 && (!external || e.privacy_tier != PrivacyTier::LocalOnly)
+                                && tenant_filter.is_none_or(|tf| e.tenant_id == tf)
                         })
                         .unwrap_or(false)
                 });
@@ -1383,6 +1441,7 @@ impl HiveNode {
                                         && e.deleted_at.is_none()
                                         && !e.provenance.revoked
                                         && (!external || e.privacy_tier != PrivacyTier::LocalOnly)
+                                        && tenant_filter.is_none_or(|tf| e.tenant_id == tf)
                                 })
                                 .unwrap_or(false)
                         });
@@ -1396,14 +1455,15 @@ impl HiveNode {
                         scored.push((sim + 0.35 * idf, id));
                     }
                 }
-                // Backfill if strict post-filtering (e.g. sparse shareable cells on external query) underfilled k_wake
-                if external && scored.len() < k_wake {
+                // Backfill if strict post-filtering (external or sparse tenant partition) underfilled k_wake
+                if (external || tenant_filter.is_some()) && scored.len() < k_wake {
                     for e in self.engrams.values() {
                         if !e.is_active
                             || e.quarantined
                             || e.deleted_at.is_some()
                             || e.provenance.revoked
-                            || e.privacy_tier == PrivacyTier::LocalOnly
+                            || (external && e.privacy_tier == PrivacyTier::LocalOnly)
+                            || tenant_filter.is_some_and(|tf| e.tenant_id != tf)
                             || seen.contains(&e.id)
                         {
                             continue;
@@ -1417,7 +1477,12 @@ impl HiveNode {
             IndexStrategy::QuantizedInt8 | IndexStrategy::ClusteredPartition => {
                 let mut seen = HashSet::new();
                 for e in self.engrams.values() {
-                    if !e.is_active || e.quarantined || e.deleted_at.is_some() || e.provenance.revoked {
+                    if !e.is_active
+                        || e.quarantined
+                        || e.deleted_at.is_some()
+                        || e.provenance.revoked
+                        || tenant_filter.is_some_and(|tf| e.tenant_id != tf)
+                    {
                         continue;
                     }
                     if external && e.privacy_tier == PrivacyTier::LocalOnly {
@@ -1448,6 +1513,7 @@ impl HiveNode {
                                         && e.deleted_at.is_none()
                                         && !e.provenance.revoked
                                         && (!external || e.privacy_tier != PrivacyTier::LocalOnly)
+                                        && tenant_filter.is_none_or(|tf| e.tenant_id == tf)
                                 })
                                 .unwrap_or(false)
                         })
@@ -1461,7 +1527,12 @@ impl HiveNode {
             IndexStrategy::ExactF32 => {
                 let mut seen = HashSet::new();
                 for e in self.engrams.values() {
-                    if !e.is_active || e.quarantined || e.deleted_at.is_some() || e.provenance.revoked {
+                    if !e.is_active
+                        || e.quarantined
+                        || e.deleted_at.is_some()
+                        || e.provenance.revoked
+                        || tenant_filter.is_some_and(|tf| e.tenant_id != tf)
+                    {
                         continue;
                     }
                     if external && e.privacy_tier == PrivacyTier::LocalOnly {
@@ -1492,6 +1563,7 @@ impl HiveNode {
                                         && e.deleted_at.is_none()
                                         && !e.provenance.revoked
                                         && (!external || e.privacy_tier != PrivacyTier::LocalOnly)
+                                        && tenant_filter.is_none_or(|tf| e.tenant_id == tf)
                                 })
                                 .unwrap_or(false)
                         })
@@ -1580,6 +1652,7 @@ impl HiveNode {
             sla: query.sla,
             top_k: query.top_k,
             include_peers: false,
+            tenant_id: None,
         };
         let outbound_val = serde_json::to_value(&remote_query).unwrap_or(serde_json::Value::Null);
         let outbound_bytes = serde_json::to_vec(&outbound_val).map(|v| v.len()).unwrap_or(0);
@@ -1975,6 +2048,7 @@ impl HiveNode {
                     derived_from_ids: Vec::new(),
                     is_inferred: false,
                 }),
+                tenant_id: None,
             })?;
             actor.corroboration_count = corrob as u32;
             actor.provenance_trust = if corrob >= 2 { 0.80 } else { 0.55 };
@@ -2107,7 +2181,7 @@ impl HiveNode {
     }
 
     fn consolidate_episodic_clusters(&mut self) -> HiveResult<usize> {
-        let candidates: Vec<(String, String, Vec<f32>, Vec<String>, PrivacyTier)> = self
+        let candidates: Vec<(String, String, Vec<f32>, Vec<String>, PrivacyTier, String)> = self
             .engrams
             .values()
             .filter(|e| {
@@ -2125,6 +2199,7 @@ impl HiveNode {
                     e.embedding.clone(),
                     e.tags.clone(),
                     e.privacy_tier,
+                    e.tenant_id.clone(),
                 )
             })
             .collect();
@@ -2140,7 +2215,7 @@ impl HiveNode {
             }
             let mut cluster_idx = vec![i];
             for j in (i + 1)..candidates.len() {
-                if used.contains(&candidates[j].0) {
+                if used.contains(&candidates[j].0) || candidates[j].5 != candidates[i].5 {
                     continue;
                 }
                 if cosine_f32(&candidates[i].2, &candidates[j].2) >= 0.38 {
@@ -2218,6 +2293,7 @@ impl HiveNode {
                     derived_from_ids: cluster_source_ids,
                     is_inferred: true,
                 }),
+                tenant_id: Some(candidates[i].5.clone()),
             })?;
             for &idx in &cluster_idx {
                 let src_id = &candidates[idx].0;
@@ -2866,6 +2942,14 @@ impl HiveNode {
 
     /// Non-destructively imports an existing `memory-system` SQLite `memory_entries` database.
     pub fn import_memory_system_db(&mut self, path: impl AsRef<Path>) -> HiveResult<usize> {
+        self.import_memory_system_db_for_tenant(path, None)
+    }
+
+    pub fn import_memory_system_db_for_tenant(
+        &mut self,
+        path: impl AsRef<Path>,
+        tenant_id: Option<&str>,
+    ) -> HiveResult<usize> {
         let entries = read_memory_system_db(path)?;
         let mut count = 0;
         for entry in entries {
@@ -2888,6 +2972,7 @@ impl HiveNode {
                     derived_from_ids: Vec::new(),
                     is_inferred: false,
                 }),
+                tenant_id: tenant_id.map(str::to_string),
             })?;
             if !entry.is_active {
                 actor.is_active = false;
@@ -2908,6 +2993,14 @@ impl HiveNode {
     }
 
     pub fn import_memory_md(&mut self, markdown: &str) -> HiveResult<usize> {
+        self.import_memory_md_for_tenant(markdown, None)
+    }
+
+    pub fn import_memory_md_for_tenant(
+        &mut self,
+        markdown: &str,
+        tenant_id: Option<&str>,
+    ) -> HiveResult<usize> {
         let entries = parse_memory_md(markdown);
         let mut count = 0;
         for entry in entries {
@@ -2930,6 +3023,7 @@ impl HiveNode {
                     derived_from_ids: Vec::new(),
                     is_inferred: false,
                 }),
+                tenant_id: tenant_id.map(str::to_string),
             })?;
             count += 1;
         }
@@ -2937,10 +3031,18 @@ impl HiveNode {
     }
 
     pub fn export_memory_md(&self) -> String {
+        self.export_memory_md_for_tenant(None)
+    }
+
+    pub fn export_memory_md_for_tenant(&self, tenant_id: Option<&str>) -> String {
         let refs: Vec<&EngramActor> = self
             .engrams
             .values()
-            .filter(|e| e.deleted_at.is_none() && !e.provenance.revoked)
+            .filter(|e| {
+                e.deleted_at.is_none()
+                    && !e.provenance.revoked
+                    && tenant_id.is_none_or(|tid| e.tenant_id == tid)
+            })
             .collect();
         render_memory_md(&refs)
     }

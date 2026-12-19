@@ -313,6 +313,57 @@ def build_expected_snippets(data: dict) -> list[tuple[str, str]]:
                 )
             )
 
+    # 8. Enterprise v2.0.0 & P2.1–P2.3 Evidence Table rows (when enterprise sections are present in v2.0.0+)
+    er = data.get("enterprise_rbac_audit")
+    em = data.get("enterprise_multitenant_audit")
+    ea = data.get("enterprise_audit_chain_audit")
+    ef = data.get("enterprise_fleet_1k")
+    el = data.get("enterprise_learning_analytics_audit")
+    ek = data.get("enterprise_marketplace_metrics_audit")
+    if all(isinstance(x, dict) for x in (er, em, ea, ef, el, ek)):
+        checks.append(
+            (
+                "E1 Enterprise RBAC table row",
+                f"| **E1 Enterprise RBAC, OIDC `EdDSA` JWT & Revocation** | "
+                f"**`{er['roles_verified']}` roles** (`{er['denied_checks_enforced']}` denied `403`, `{er['unauthenticated_checks_rejected']}` unauth `401`) · `{er['query_token_vectors_rejected']}` query-token vectors `401` · key/JWT revocation `{er['api_key_revocation_ms']:.1f}ms`/`{er['jwt_revocation_ms']:.1f}ms` · `{er['plaintext_key_leaks_in_sqlite']}` plaintext leaks · cold-restart persisted |",
+            )
+        )
+        checks.append(
+            (
+                "E2 Multi-Tenant Isolation table row",
+                f"| **E2 Hard Multi-Tenant Isolation** | "
+                f"**`{em['tenants_tested']}` tenants** · `{em['recalls_executed']}` live HTTP recalls + FTS5 + ROI + migration + scoped revocations · **`{em['cross_tenant_leaks']}` cross-tenant leaks** · spoof/probe/cross-edge blocked · cold-restart isolated |",
+            )
+        )
+        checks.append(
+            (
+                "E3 Tamper-Evident Audit Chain table row",
+                f"| **E3 Append-Only Tamper-Evident Audit Chain** | "
+                f"`{ea['entries_appended']}` SHA-256 + Ed25519 entries · `{ea['checkpoints_verified']}` signed checkpoint · SQLite `UPDATE`/`DELETE` triggers active · **`{ea['tamper_vectors_detected']}/{ea['tamper_vectors_tested']}` offline tamper vectors detected** |",
+            )
+        )
+        checks.append(
+            (
+                "P2.1 Managed Fleet 1k table row",
+                f"| **P2.1 Managed Fleet Administration (`{ef['enrolled_nodes']:,}` nodes)** | "
+                f"**`{ef['enrolled_nodes']:,}` Ed25519-signed nodes** (`{ef['compliant_nodes']}` compliant, `{ef['drifted_nodes_detected']}/{ef['drifted_nodes_expected']}` drifted, `{ef['offline_nodes_detected']}/{ef['offline_nodes_expected']}` offline, `{ef['revoked_nodes_rejected']}/{ef['revoked_nodes_count']}` revoked rejected) · `hb p95={ef['heartbeat_p95_ms']:.2f}ms` · `drift={ef['drift_detect_ms']:.2f}ms` |",
+            )
+        )
+        checks.append(
+            (
+                "P2.2 Learning Analytics k>=5 table row",
+                f"| **P2.2 Organizational Learning Analytics (`k >= {el['k_anonymity_enforced']}`)** | "
+                f"Clamped `k={el['requested_k_min']} -> {el['k_anonymity_enforced']}` · `{el['large_cohorts_published']}` large cohorts published · `{el['small_cohorts_suppressed']}` small cohorts suppressed (`{el['small_cohort_leaks']}` leaks) · `{el['revoked_or_deleted_excluded']}` revoked excluded (`{el['revoked_or_deleted_leaks']}` leaks) |",
+            )
+        )
+        checks.append(
+            (
+                "P2.3 Signed Marketplace & Prometheus table row",
+                f"| **P2.3 Signed Commercial Marketplace & `/metrics`** | "
+                f"`{ek['catalog_manifests_verified']}` Ed25519 manifests verified & installed · tampered sig/overbroad scope/bad SemVer/emergency revocation enforced · `{ek['metrics_series_checked']}` Prometheus series RBAC-gated |",
+            )
+        )
+
     return checks
 
 

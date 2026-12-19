@@ -213,6 +213,7 @@ const HIVE_UI_HTML: &str = r#"<!doctype html>
     <button class="tab-btn" data-tab="provenance">Provenance &amp; Revocations</button>
     <button class="tab-btn" data-tab="roi">ROI &amp; Cost Savings</button>
     <button class="tab-btn" data-tab="migration">Cross-Agent Migration</button>
+    <button class="tab-btn" data-tab="enterprise">Enterprise Control Plane</button>
   </nav>
 
   <!-- TAB 1: OVERVIEW & SERVER-SIDE 100K+ MEMORY INSPECTOR -->
@@ -493,6 +494,41 @@ const HIVE_UI_HTML: &str = r#"<!doctype html>
     </div>
   </div>
 
+  <!-- TAB 6: ENTERPRISE CONTROL PLANE (RBAC, TENANTS, AUDIT CHAIN, FLEET, k>=5 ANALYTICS, MARKETPLACE) -->
+  <div id="pane-enterprise" class="tab-pane">
+    <div class="even-col">
+      <div class="card">
+        <h2>Identity, RBAC &amp; Multi-Tenant Scope <span id="entWhoamiBadge" class="pill">-</span></h2>
+        <div class="row">
+          <select id="entTenantSelect"><option value="">All Visible Tenants</option></select>
+          <button class="sec" id="btnEntRefresh">Refresh Enterprise</button>
+        </div>
+        <div class="row">
+          <input id="entNewTenantId" type="text" placeholder="new-tenant-id (e.g. acme-eng)" />
+          <input id="entNewTenantName" type="text" placeholder="Display Name" />
+          <button id="btnEntCreateTenant">Create Tenant</button>
+        </div>
+        <div id="entTenantStatus" style="font-size:0.78rem;margin-bottom:8px;" class="muted"></div>
+        <h3>Tamper-Evident Hash-Chained Audit Log</h3>
+        <div class="row">
+          <button id="btnEntVerifyAudit">Verify Hash Chain</button>
+          <button class="sec" id="btnEntCheckpoint">Create Signed Checkpoint</button>
+          <span id="entAuditVerifyBadge" class="pill">unverified</span>
+        </div>
+        <div id="entAuditList" class="feed" style="max-height:190px;"></div>
+      </div>
+
+      <div class="card">
+        <h2>Managed Fleet Administration &amp; Drift <span id="entFleetBadge" class="pill">0 nodes</span></h2>
+        <div id="entFleetSummary" style="font-size:0.8rem;margin-bottom:10px;" class="muted">Loading fleet status...</div>
+        <h3>Privacy-Preserving Learning Analytics (k &ge; 5)</h3>
+        <div id="entAnalyticsBox" style="font-size:0.79rem;margin-bottom:10px;" class="muted">Loading k-anonymous cohorts...</div>
+        <h3>Signed Commercial Marketplace</h3>
+        <div id="entMarketplaceList" class="feed" style="max-height:200px;"></div>
+      </div>
+    </div>
+  </div>
+
 <script>
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const TIER_COLORS = { perm:'#fbbf24', long:'#c084fc', medium:'#60a5fa', short:'#2dd4bf', temp:'#94a3b8', archived:'#f87171' };
@@ -509,7 +545,11 @@ let lastRoiJson = null;
 
 function apiHeaders(extra = {}) {
   const tok = sessionStorage.getItem('hive_api_token');
-  return tok ? { ...extra, Authorization: 'Bearer ' + tok } : extra;
+  const tid = sessionStorage.getItem('hive_tenant_id');
+  const out = { ...extra };
+  if (tok) out['Authorization'] = 'Bearer ' + tok;
+  if (tid) out['X-Hive-Tenant-Id'] = tid;
+  return out;
 }
 
 function scheduleRefresh() {
@@ -542,6 +582,7 @@ document.querySelectorAll('.tab-btn').forEach(btn => {
     if (tab === 'provenance') loadProvenanceTab();
     if (tab === 'roi') loadRoiTab();
     if (tab === 'migration') loadMigrationJobs();
+    if (tab === 'enterprise') loadEnterpriseTab();
   });
 });
 
@@ -1404,12 +1445,115 @@ document.getElementById('btnMigImport').addEventListener('click', async () => {
   await refreshAll();
 });
 
+async function loadEnterpriseTab() {
+  const [whoResp, tenResp, audResp, verResp, fltResp, anaResp, mktResp] = await Promise.all([
+    apiFetch('/v1/enterprise/whoami'),
+    apiFetch('/v1/enterprise/tenants'),
+    apiFetch('/v1/enterprise/audit?limit=20'),
+    apiFetch('/v1/enterprise/audit/verify'),
+    apiFetch('/v1/enterprise/fleet/drift'),
+    apiFetch('/v1/enterprise/analytics/learning'),
+    apiFetch('/v1/enterprise/marketplace')
+  ]);
+  if (whoResp.ok) {
+    const w = await whoResp.json();
+    document.getElementById('entWhoamiBadge').textContent = `${w.role} · tenant=${w.effective_tenant || w.tenant_id}`;
+  }
+  if (tenResp.ok) {
+    const tenants = await tenResp.json();
+    const sel = document.getElementById('entTenantSelect');
+    const cur = sessionStorage.getItem('hive_tenant_id') || '';
+    sel.innerHTML = '<option value="">All Visible Tenants</option>' +
+      tenants.map(t => `<option value="${esc(t.tenant_id)}" ${t.tenant_id === cur ? 'selected' : ''}>${esc(t.tenant_id)} (${esc(t.display_name)})</option>`).join('');
+  }
+  if (verResp.ok) {
+    const v = await verResp.json();
+    const b = document.getElementById('entAuditVerifyBadge');
+    b.textContent = v.verified ? `VERIFIED (${v.entries_checked} entries, ${v.checkpoints_checked} checkpoints)` : `TAMPER DETECTED (${(v.errors||[]).length})`;
+    b.className = v.verified ? 'pill live' : 'pill danger';
+  }
+  if (audResp.ok) {
+    const rows = await audResp.json();
+    document.getElementById('entAuditList').innerHTML = rows.length ? rows.map(r =>
+      `<div class="event-item">[#${r.seq}] <strong>${esc(r.action)}</strong> (${esc(r.outcome)}) · ${esc(r.actor)}/${esc(r.role)} · tenant=${esc(r.tenant_id)} · hash=${esc((r.entry_hash||'').slice(0,12))}...</div>`
+    ).join('') : '<div class="muted">No enterprise audit entries recorded yet.</div>';
+  }
+  if (fltResp.ok) {
+    const f = await fltResp.json();
+    document.getElementById('entFleetBadge').textContent = `${f.total_enrolled} enrolled`;
+    document.getElementById('entFleetSummary').innerHTML =
+      `Compliant: <strong>${f.compliant_nodes}</strong> · Drifted: <strong style="color:#f59e0b">${f.drifted_nodes}</strong> · Offline: <strong>${f.offline_nodes}</strong> · Revoked: <strong style="color:#f87171">${f.revoked_nodes}</strong> · Active Policy: <code>${esc(f.active_policy_version || 'none')}</code>`;
+  }
+  if (anaResp.ok) {
+    const a = await anaResp.json();
+    const cohorts = a.published_cohorts || [];
+    document.getElementById('entAnalyticsBox').innerHTML =
+      `Scope: <code>${esc(a.tenant_scope)}</code> · Enforced k-floor: <strong>k &ge; ${a.k_anonymity_threshold}</strong> · Suppressed (&lt;k): <strong>${a.suppressed_small_cohorts}</strong> · Excluded revoked/deleted: <strong>${a.excluded_revoked_or_deleted}</strong>` +
+      (cohorts.length ? '<div style="margin-top:6px;">' + cohorts.map(c => `<div class="event-item"><strong>${esc(c.cohort_tag)}</strong> · contributors=${c.distinct_contributors} · memories=${c.active_memories} · reuse=${(c.reuse_rate*100).toFixed(1)}% · meanQ=${c.mean_q_value.toFixed(3)}</div>`).join('') : '<div class="muted" style="margin-top:4px;">No cohorts currently meet k &ge; 5 distinct contributors.</div>');
+  }
+  if (mktResp.ok) {
+    const m = await mktResp.json();
+    const installedIds = new Set((m.installed || []).filter(i => i.enabled).map(i => i.id));
+    const revokedIds = new Set((m.revocations || []).map(r => r.id));
+    document.getElementById('entMarketplaceList').innerHTML = (m.catalog || []).map(c => {
+      const state = revokedIds.has(c.id) ? '<span class="pill danger">revoked</span>'
+        : installedIds.has(c.id) ? '<span class="pill live">installed</span>'
+        : '<span class="pill">verified ed25519</span>';
+      return `<div class="event-item" style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+        <div><strong>${esc(c.name)}</strong> <code>v${esc(c.version)}</code> ${state}<br/><span class="muted">${esc(c.description)} · scopes: ${esc((c.required_scopes||[]).join(', '))}</span></div>
+        ${!revokedIds.has(c.id) && !installedIds.has(c.id) ? `<button class="sec" onclick="installMarketItem('${esc(c.id)}')">Install</button>` : ''}
+      </div>`;
+    }).join('');
+  }
+}
+
+window.installMarketItem = async (id) => {
+  const r = await apiFetch('/v1/enterprise/marketplace/install', {
+    method: 'POST', headers: {'content-type':'application/json'},
+    body: JSON.stringify({ integration_id: id })
+  });
+  if (r.ok) await loadEnterpriseTab();
+};
+
+document.getElementById('btnEntRefresh').addEventListener('click', loadEnterpriseTab);
+document.getElementById('entTenantSelect').addEventListener('change', (ev) => {
+  if (ev.target.value) sessionStorage.setItem('hive_tenant_id', ev.target.value);
+  else sessionStorage.removeItem('hive_tenant_id');
+  refreshAll();
+  loadEnterpriseTab();
+});
+document.getElementById('btnEntCreateTenant').addEventListener('click', async () => {
+  const tenant_id = document.getElementById('entNewTenantId').value.trim();
+  const display_name = document.getElementById('entNewTenantName').value.trim() || tenant_id;
+  if (!tenant_id) return;
+  const r = await apiFetch('/v1/enterprise/tenants', {
+    method: 'POST', headers: {'content-type':'application/json'},
+    body: JSON.stringify({ tenant_id, display_name })
+  });
+  const el = document.getElementById('entTenantStatus');
+  if (!r.ok) { el.innerHTML = `<span style="color:#f87171">${esc(await r.text())}</span>`; return; }
+  el.innerHTML = `<span style="color:#22c55e">Created tenant ${esc(tenant_id)}</span>`;
+  document.getElementById('entNewTenantId').value = '';
+  document.getElementById('entNewTenantName').value = '';
+  await loadEnterpriseTab();
+});
+document.getElementById('btnEntVerifyAudit').addEventListener('click', loadEnterpriseTab);
+document.getElementById('btnEntCheckpoint').addEventListener('click', async () => {
+  await apiFetch('/v1/enterprise/audit/checkpoint', { method: 'POST' });
+  await loadEnterpriseTab();
+});
+
 function connectWs() {
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-  const tok = sessionStorage.getItem('hive_api_token');
-  const qs = tok ? `?token=${encodeURIComponent(tok)}` : '';
-  const ws = new WebSocket(`${proto}://${location.host}/v1/events${qs}`);
   const badge = document.getElementById('wsState');
+  // Never pass Bearer credentials in URL query strings (E1 security invariant);
+  // when an API token is active, fall back to header-authenticated polling instead of WS query params.
+  if (sessionStorage.getItem('hive_api_token')) {
+    badge.textContent = 'WS: bearer-poll';
+    badge.className = 'pill live';
+    return;
+  }
+  const ws = new WebSocket(`${proto}://${location.host}/v1/events`);
   ws.onopen = () => { badge.textContent = 'WS: live'; badge.className = 'pill live'; };
   ws.onclose = () => { badge.textContent = 'WS: reconnecting'; badge.className = 'pill'; setTimeout(connectWs, 1500); };
   ws.onmessage = (msg) => {
