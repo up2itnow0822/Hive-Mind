@@ -1,6 +1,6 @@
 {
   "name": "@hive-mind/cli",
-  "version": "2.0.1",
+  "version": "2.0.2",
   "description": "CLI and live federation/forager/immune demo runner for HIVE MIND",
   "license": "Apache-2.0",
   "repository": {

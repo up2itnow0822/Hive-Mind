@@ -203,7 +203,7 @@ impl HiveNode {
         self.authorize_principal(actor, EnterprisePermission::FleetWrite, Some(&tid))?;
         let nid = validate_tenant_id(&req.node_id)?;
         let now = now_unix_secs();
-        if (now - req.enrolled_at).abs() > 300 {
+        if now.abs_diff(req.enrolled_at) > 300 {
             return Err(HiveError::Security(format!(
                 "fleet node '{nid}' enrollment timestamp {} outside fresh ±300s window",
                 req.enrolled_at
@@ -250,6 +250,16 @@ impl HiveNode {
             store.upsert_fleet_node(&rec)?;
         }
         self.enterprise.fleet_nodes.insert(nid.clone(), rec.clone());
+        let pk_prefix: String = rec.pubkey_hex.chars().take(12).collect();
+        self.record_enterprise_audit(
+            &tid,
+            &actor.subject,
+            actor.role.as_str(),
+            "fleet.enroll",
+            &format!("/v1/enterprise/fleet/enroll"),
+            "allowed",
+            &serde_json::json!({"node_id": nid, "pubkey_prefix": pk_prefix}),
+        )?;
         Ok(rec)
     }
 
@@ -283,7 +293,9 @@ impl HiveNode {
         let server_now = now_unix_secs();
         let ts = if require_sig {
             let client_ts = req.timestamp.unwrap_or(server_now);
-            if client_ts > server_now + 60 || server_now - client_ts > 300 {
+            if client_ts > server_now.saturating_add(60)
+                || server_now.saturating_sub(client_ts) > 300
+            {
                 return Err(HiveError::Security(format!(
                     "fleet node '{nid}' heartbeat timestamp {client_ts} outside allowed skew window"
                 )));
@@ -472,12 +484,11 @@ impl HiveNode {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| format!("rollout-{}", uuid::Uuid::new_v4()));
-        let prev_ver = self
-            .enterprise
-            .fleet_rollouts
-            .get(&rid)
-            .and_then(|r| r.previous_policy_version.clone())
-            .or_else(|| self.enterprise.active_fleet_policy_version.clone());
+        let prior_plan = self.enterprise.fleet_rollouts.get(&rid).cloned();
+        let prev_ver = match &prior_plan {
+            Some(r) => r.previous_policy_version.clone(),
+            None => self.enterprise.active_fleet_policy_version.clone(),
+        };
 
         let mut active_ids: Vec<String> = self
             .enterprise
@@ -488,21 +499,93 @@ impl HiveNode {
             .collect();
         active_ids.sort();
 
+        // Handle rollback explicitly so rolling back an initial Canary/Wave (prev_ver == None) NEVER
+        // promotes the faulty policy to 100% of fleet nodes, and self-rollbacks are rejected fail-closed (N2).
+        if stage == FleetRolloutStage::RolledBack {
+            if prev_ver.as_deref() == Some(target_policy_version) {
+                return Err(HiveError::InvalidTransition(format!(
+                    "cannot roll back fleet policy '{target_policy_version}' onto itself; supply prior rollout_id"
+                )));
+            }
+            let (effective_ver, affected_ids) = match prev_ver.clone() {
+                Some(restore_ver) => {
+                    if let Some(eff_bundle) =
+                        self.enterprise.fleet_policies.get(&restore_ver).cloned()
+                    {
+                        self.verify_fleet_policy(&eff_bundle)?;
+                    }
+                    for nid in &active_ids {
+                        if let Some(node) = self.enterprise.fleet_nodes.get_mut(nid) {
+                            node.target_policy_version = Some(restore_ver.clone());
+                            if let Some(store) = self.store.as_ref() {
+                                store.upsert_fleet_node(node)?;
+                            }
+                        }
+                    }
+                    self.enterprise.active_fleet_policy_version = Some(restore_ver.clone());
+                    if let Some(store) = self.store.as_ref() {
+                        store.save_enterprise_kv("active_fleet_policy_version", &restore_ver)?;
+                    }
+                    (restore_ver, active_ids)
+                }
+                None => {
+                    // Initial canary/wave with no prior active policy: clear ONLY nodes assigned to
+                    // the aborted target_policy_version and keep active_fleet_policy_version = None.
+                    let mut cleared_ids = Vec::new();
+                    for nid in &active_ids {
+                        if let Some(node) = self.enterprise.fleet_nodes.get_mut(nid) {
+                            if node.target_policy_version.as_deref() == Some(target_policy_version)
+                            {
+                                node.target_policy_version = None;
+                                if let Some(store) = self.store.as_ref() {
+                                    store.upsert_fleet_node(node)?;
+                                }
+                                cleared_ids.push(nid.clone());
+                            }
+                        }
+                    }
+                    self.enterprise.active_fleet_policy_version = None;
+                    if let Some(store) = self.store.as_ref() {
+                        store.delete_enterprise_kv("active_fleet_policy_version")?;
+                    }
+                    (String::new(), cleared_ids)
+                }
+            };
+            let plan = FleetRolloutPlan {
+                rollout_id: rid.clone(),
+                target_policy_version: effective_ver.clone(),
+                previous_policy_version: prev_ver,
+                stage,
+                target_node_ids: affected_ids,
+                updated_at: now_unix_secs(),
+            };
+            if let Some(store) = self.store.as_ref() {
+                store.upsert_fleet_rollout(&plan)?;
+            }
+            self.enterprise.fleet_rollouts.insert(rid.clone(), plan.clone());
+            self.record_enterprise_audit(
+                &actor.tenant_id,
+                &actor.subject,
+                actor.role.as_str(),
+                "fleet.rollout",
+                &format!("rollout:{rid}"),
+                "allowed",
+                &serde_json::json!({
+                    "stage": "rolled_back",
+                    "aborted_policy": target_policy_version,
+                    "effective_policy": if effective_ver.is_empty() { "none" } else { &effective_ver },
+                    "nodes": plan.target_node_ids.len(),
+                }),
+            )?;
+            return Ok(plan);
+        }
+
         let count = match stage {
             FleetRolloutStage::Canary => (active_ids.len() / 20).max(1).min(active_ids.len()),
             FleetRolloutStage::Wave => (active_ids.len() / 4).max(1).min(active_ids.len()),
             FleetRolloutStage::Full | FleetRolloutStage::RolledBack => active_ids.len(),
         };
-        let effective_ver = if stage == FleetRolloutStage::RolledBack {
-            prev_ver
-                .clone()
-                .unwrap_or_else(|| target_policy_version.to_string())
-        } else {
-            target_policy_version.to_string()
-        };
-        if let Some(eff_bundle) = self.enterprise.fleet_policies.get(&effective_ver).cloned() {
-            self.verify_fleet_policy(&eff_bundle)?;
-        }
+        let effective_ver = target_policy_version.to_string();
         let target_node_ids: Vec<String> = active_ids.into_iter().take(count).collect();
         for nid in &target_node_ids {
             if let Some(node) = self.enterprise.fleet_nodes.get_mut(nid) {
@@ -512,7 +595,7 @@ impl HiveNode {
                 }
             }
         }
-        if matches!(stage, FleetRolloutStage::Full | FleetRolloutStage::RolledBack) {
+        if stage == FleetRolloutStage::Full {
             self.enterprise.active_fleet_policy_version = Some(effective_ver.clone());
             if let Some(store) = self.store.as_ref() {
                 store.save_enterprise_kv("active_fleet_policy_version", &effective_ver)?;
@@ -675,6 +758,16 @@ impl HiveNode {
         tenant_filter: Option<&str>,
         requested_k_min: Option<usize>,
     ) -> HiveResult<LearningAnalyticsReport> {
+        self.compute_learning_analytics_checked(actor, tenant_filter, requested_k_min, false)
+    }
+
+    pub fn compute_learning_analytics_checked(
+        &self,
+        actor: &EnterprisePrincipal,
+        tenant_filter: Option<&str>,
+        requested_k_min: Option<usize>,
+        require_authenticated_ingested_by: bool,
+    ) -> HiveResult<LearningAnalyticsReport> {
         let eff_tenant =
             self.authorize_principal(actor, EnterprisePermission::AnalyticsRead, tenant_filter)?;
         // Fail-closed k-anonymity floor: caller can NEVER lower k below 5!
@@ -707,10 +800,14 @@ impl HiveNode {
                 .map(|s| s.trim().to_ascii_lowercase())
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "general".to_string());
-            // Derive contributor strictly from server-authenticated `ingested_by` principal whenever present
-            // (prevents caller-supplied `provenance.author_agent` spoofing to bypass k >= 5) (M-03).
+            // Derive contributor strictly from server-authenticated `ingested_by` principal whenever present.
+            // Under --enterprise-auth (`require_authenticated_ingested_by`), unattributed records map to a
+            // single fixed "unattributed" bucket so untrusted/legacy `author_agent` strings can never
+            // inflate `distinct_contributors` to bypass `k >= 5` (M-03/N6/NEW-M1).
             let contributor = if let Some(auth_subj) = e.ingested_by.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 auth_subj.to_ascii_lowercase()
+            } else if require_authenticated_ingested_by {
+                "unattributed".to_string()
             } else if !e.provenance.author_agent.trim().is_empty()
                 && e.provenance.author_agent != "unknown"
             {

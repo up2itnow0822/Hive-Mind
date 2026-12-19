@@ -396,7 +396,7 @@ impl HiveNode {
         let plaintext = format!("{prefix}_{secret_hex}");
         let key_hash = sha256_hex_str(&plaintext);
         let now = now_unix_secs();
-        let expires_at = ttl_secs.map(|s| now + s.max(1));
+        let expires_at = ttl_secs.map(|s| now.saturating_add(s.max(1)));
         let key_id = format!("key-{}", uuid::Uuid::new_v4());
         let rec = EnterpriseApiKeyRecord {
             key_id: key_id.clone(),

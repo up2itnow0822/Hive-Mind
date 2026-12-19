@@ -406,7 +406,7 @@ pub(crate) async fn bootstrap_peers_once(state: &AppState, peer_list: &[String],
             let url = format!("{}/v1/federation/manifest", peer_url.trim_end_matches('/'));
             match state
                 .egress
-                .governed_get(
+                .governed_signed_get(
                     state,
                     OutboundGate::PeerDiscovery,
                     "bootstrap_peer_discovery",

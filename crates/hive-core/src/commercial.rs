@@ -890,6 +890,15 @@ impl HiveNode {
         id: &str,
         req: ResolveContradictionRequest,
     ) -> HiveResult<ContradictionResolution> {
+        self.resolve_contradiction_by(id, req, None)
+    }
+
+    pub fn resolve_contradiction_by(
+        &mut self,
+        id: &str,
+        req: ResolveContradictionRequest,
+        ingested_by: Option<&str>,
+    ) -> HiveResult<ContradictionResolution> {
         let existing = self
             .contradictions
             .get(id)
@@ -997,7 +1006,7 @@ impl HiveNode {
                         }
                     }
                 }
-                let merged_actor = self.ingest(IngestRequest {
+                let mut merged_actor = self.ingest(IngestRequest {
                     content: merged_text,
                     abstract_form: None,
                     kind: MemoryKind::Fact,
@@ -1021,6 +1030,15 @@ impl HiveNode {
                     }),
                     tenant_id: Some(existing.tenant_id.clone()),
                 })?;
+                if let Some(subj) = ingested_by {
+                    merged_actor.ingested_by = Some(subj.to_string());
+                    if let Some(stored) = self.engrams.get_mut(&merged_actor.id) {
+                        stored.ingested_by = Some(subj.to_string());
+                        if let Some(store) = &self.store {
+                            store.upsert_engram(stored)?;
+                        }
+                    }
+                }
                 // Mark both competing records superseded by merged record — preserving both intact!
                 for eid in [&existing.engram_a_id, &existing.engram_b_id] {
                     if let Some(mut orig) = self.engrams.get(eid).cloned() {
@@ -1287,13 +1305,32 @@ impl HiveNode {
         )
     }
 
-    /// Tenant-scoped provenance & lineage admission check (B05 / E2 closure).
+    /// Tenant-scoped provenance & lineage admission check (B05 / E2 / N1 / NEW-H1 closure).
     pub fn check_provenance_and_peer_admission_for_tenant(
         &self,
         prov: &MemoryProvenance,
         source_peer: Option<&str>,
         extra_edges: &[EngramEdge],
         tenant_id: &str,
+    ) -> HiveResult<()> {
+        self.check_provenance_and_peer_admission_with_bundle(
+            prov,
+            source_peer,
+            extra_edges,
+            tenant_id,
+            None,
+        )
+    }
+
+    /// Full admission check rejecting revoked ancestry, cross-tenant parents, AND unresolved/dangling
+    /// `derived_from_ids` / `EdgeType::DerivedFrom` targets (outside `bundle_allowed_ids`) (N1/NEW-H1).
+    pub fn check_provenance_and_peer_admission_with_bundle(
+        &self,
+        prov: &MemoryProvenance,
+        source_peer: Option<&str>,
+        extra_edges: &[EngramEdge],
+        tenant_id: &str,
+        bundle_allowed_ids: Option<&HashSet<String>>,
     ) -> HiveResult<()> {
         if !prov.has_canonical_verification_status() {
             return Err(HiveError::Security(format!(
@@ -1375,53 +1412,67 @@ impl HiveNode {
                         queue.push_back(ed.target_id.clone());
                     }
                 }
+            } else if bundle_allowed_ids.is_none_or(|allowed| !allowed.contains(&ancestor_id)) {
+                return Err(HiveError::Security(format!(
+                    "unresolved/dangling derivation ancestor '{ancestor_id}' rejected for tenant '{tenant_id}'"
+                )));
             }
         }
         Ok(())
     }
 
     /// Crash-recovery convergence pass executed on startup (`open_persistent_full`).
+    /// Strictly scopes transitive derivation closure per `tenant_id` (N1/NEW-H1).
     pub fn reconcile_revoked_sources(&mut self) -> HiveResult<usize> {
         if self.revoked_sources.is_empty() {
             return Ok(0);
         }
         let now = now_unix_secs();
-        let mut all_affected: HashSet<String> = self
-            .engrams
-            .values()
-            .filter(|e| {
-                e.provenance.revoked
-                    || self
-                        .is_source_or_peer_revoked_for_tenant(
-                            &e.provenance.source_id,
-                            e.source_peer.as_deref(),
-                            &e.tenant_id,
-                        )
-                        .is_some()
-            })
-            .map(|e| e.id.clone())
-            .collect();
+        let mut affected_by_tenant: HashMap<String, HashSet<String>> = HashMap::new();
+        for e in self.engrams.values() {
+            if e.provenance.revoked
+                || self
+                    .is_source_or_peer_revoked_for_tenant(
+                        &e.provenance.source_id,
+                        e.source_peer.as_deref(),
+                        &e.tenant_id,
+                    )
+                    .is_some()
+            {
+                affected_by_tenant
+                    .entry(e.tenant_id.clone())
+                    .or_default()
+                    .insert(e.id.clone());
+            }
+        }
 
         loop {
             let mut added_any = false;
-            let new_children: Vec<String> = self
+            let new_children: Vec<(String, String)> = self
                 .engrams
                 .values()
-                .filter(|e| !all_affected.contains(&e.id))
                 .filter(|e| {
+                    !affected_by_tenant
+                        .get(&e.tenant_id)
+                        .is_some_and(|s| s.contains(&e.id))
+                })
+                .filter(|e| {
+                    let Some(tenant_affected) = affected_by_tenant.get(&e.tenant_id) else {
+                        return false;
+                    };
                     e.provenance
                         .derived_from_ids
                         .iter()
-                        .any(|pid| all_affected.contains(pid))
+                        .any(|pid| tenant_affected.contains(pid))
                         || e.edges.iter().any(|ed| {
                             ed.edge_type == EdgeType::DerivedFrom
-                                && all_affected.contains(&ed.target_id)
+                                && tenant_affected.contains(&ed.target_id)
                         })
                 })
-                .map(|e| e.id.clone())
+                .map(|e| (e.tenant_id.clone(), e.id.clone()))
                 .collect();
-            for cid in new_children {
-                if all_affected.insert(cid) {
+            for (tid, cid) in new_children {
+                if affected_by_tenant.entry(tid).or_default().insert(cid) {
                     added_any = true;
                 }
             }
@@ -1429,6 +1480,10 @@ impl HiveNode {
                 break;
             }
         }
+        let all_affected: HashSet<String> = affected_by_tenant
+            .into_values()
+            .flatten()
+            .collect();
 
         let mut healed: Vec<EngramActor> = Vec::new();
         for eid in &all_affected {
@@ -1490,11 +1545,15 @@ impl HiveNode {
         Ok(healed.len())
     }
 
-    /// Cycle-safe breadth-first traversal of a memory's full derivation lineage.
+    /// Cycle-safe breadth-first traversal of a memory's full derivation lineage,
+    /// strictly enforcing same-tenant ownership on every traversed ancestor (N1/NEW-H1).
     pub fn get_provenance_chain(&self, engram_id: &str) -> HiveResult<Vec<ProvenanceChainNode>> {
-        if !self.engrams.contains_key(engram_id) {
-            return Err(HiveError::NotFound(engram_id.to_string()));
-        }
+        let root_tenant = self
+            .engrams
+            .get(engram_id)
+            .ok_or_else(|| HiveError::NotFound(engram_id.to_string()))?
+            .tenant_id
+            .clone();
         let mut visited: HashSet<String> = HashSet::new();
         let mut queue: VecDeque<(String, usize)> = VecDeque::new();
         let mut chain = Vec::new();
@@ -1506,6 +1565,9 @@ impl HiveNode {
                 continue;
             }
             if let Some(actor) = self.engrams.get(&curr_id) {
+                if actor.tenant_id != root_tenant {
+                    continue;
+                }
                 chain.push(ProvenanceChainNode {
                     engram_id: actor.id.clone(),
                     depth,
@@ -2023,6 +2085,14 @@ impl HiveNode {
     }
 
     pub fn import_migration(&mut self, req: MigrationImportRequest) -> HiveResult<MigrationJobRecord> {
+        self.import_migration_by(req, None)
+    }
+
+    pub fn import_migration_by(
+        &mut self,
+        req: MigrationImportRequest,
+        ingested_by: Option<&str>,
+    ) -> HiveResult<MigrationJobRecord> {
         let now = now_unix_secs();
         let payload_sha256 = sha256_hex_str(&req.payload);
         let parsed = parse_migration_payload(req.format, &req.payload)?;
@@ -2040,8 +2110,10 @@ impl HiveNode {
             .filter(|s| !s.is_empty());
 
         let (job_id, mut job, is_resuming) = if let Some(rid) = resume_requested {
-            if let Some(existing) = self.migration_jobs.get(rid).cloned() {
-                // Check tenant ownership FIRST and return uniform NotFound without leaking job metadata/SHA-256 (H-05)
+            // Strictly scope lookup to (import_tenant, rid) via composite map key so tenants can NEVER
+            // probe or collide with another tenant's job IDs at ANY resume_offset (N4/NEW-L1).
+            let lookup_key = crate::store::migration_job_map_key(&import_tenant, rid);
+            if let Some(existing) = self.migration_jobs.get(&lookup_key).cloned() {
                 if existing.tenant_id != import_tenant {
                     return Err(HiveError::NotFound(format!(
                         "migration job '{rid}' not found"
@@ -2112,7 +2184,7 @@ impl HiveNode {
                 (rid.to_string(), fresh, false)
             } else {
                 return Err(HiveError::NotFound(format!(
-                    "migration resume_job_id '{rid}' not found for non-zero resume_offset"
+                    "migration job '{rid}' not found"
                 )));
             }
         } else {
@@ -2165,7 +2237,13 @@ impl HiveNode {
         let batch_cap = req.max_items_per_batch.unwrap_or(total_records).max(1);
         let end_offset = start_offset.saturating_add(batch_cap).min(total_records);
 
-        // Full-bundle transitive revocation closure (B05) BEFORE chunk processing.
+        // Full-bundle transitive revocation closure (B05/N1/NEW-H1) BEFORE chunk processing.
+        let bundle_raw_ids: HashSet<String> = parsed
+            .engrams
+            .iter()
+            .map(|item| item.id.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
         let mut bundle_revoked_ids: HashSet<String> = HashSet::new();
         for item in &parsed.engrams {
             let mut probe_prov = item.provenance.clone();
@@ -2181,11 +2259,12 @@ impl HiveNode {
                     )
                     .is_some()
                 || self
-                    .check_provenance_and_peer_admission_for_tenant(
+                    .check_provenance_and_peer_admission_with_bundle(
                         &probe_prov,
                         None,
                         &item.edges,
                         &job.tenant_id,
+                        Some(&bundle_raw_ids),
                     )
                     .is_err()
             {
@@ -2227,6 +2306,8 @@ impl HiveNode {
         // - Resumed jobs MUST reuse persisted `job.id_mappings` verbatim (never recomputing) and
         //   fail closed if any payload ID is unbound or if any destination ID became occupied.
         let mut new_job_reservations: Vec<String> = Vec::new();
+        let job_map_key = crate::store::migration_job_map_key(&import_tenant, &job_id);
+        let legacy_default_job = import_tenant == crate::enterprise_types::DEFAULT_TENANT_ID;
         let complete_id_map: HashMap<String, String> = if is_resuming {
             for (idx, item) in parsed.engrams.iter().enumerate() {
                 let raw_id = item.id.trim();
@@ -2241,12 +2322,12 @@ impl HiveNode {
             let mut computed: HashMap<String, String> = HashMap::with_capacity(parsed.engrams.len());
             let mut reserved_ids: HashSet<String> = self.engrams.keys().cloned().collect();
             for (eid, holder) in &self.migration_reservations {
-                if holder != &job_id {
+                if holder != &job_map_key && !(legacy_default_job && holder == &job_id) {
                     reserved_ids.insert(eid.clone());
                 }
             }
-            for (other_jid, other_job) in &self.migration_jobs {
-                if other_jid != &job_id && other_job.status == "in_progress" {
+            for (other_key, other_job) in &self.migration_jobs {
+                if other_key != &job_map_key && other_job.status == "in_progress" {
                     for mapped_dest in other_job.id_mappings.values() {
                         reserved_ids.insert(mapped_dest.clone());
                     }
@@ -2351,16 +2432,17 @@ impl HiveNode {
             }
             item.provenance.enforce_canonical_verification_status();
 
-            // 3. Shared full-lineage revocation policy (B05)
+            // 3. Shared full-lineage revocation + same-tenant/non-dangling derivation admission (B05/N1/NEW-H1)
             let revoked_by_bundle =
                 !item.id.trim().is_empty() && bundle_revoked_ids.contains(&item.id);
             if revoked_by_bundle
                 || self
-                    .check_provenance_and_peer_admission_for_tenant(
+                    .check_provenance_and_peer_admission_with_bundle(
                         &item.provenance,
                         None,
                         &item.edges,
                         &job.tenant_id,
+                        Some(&bundle_raw_ids),
                     )
                     .is_err()
             {
@@ -2451,7 +2533,7 @@ impl HiveNode {
                 )));
             }
             if let Some(holder) = self.migration_reservations.get(&assigned_id) {
-                if holder != &job_id {
+                if holder != &job_map_key && !(legacy_default_job && holder == &job_id) {
                     return Err(HiveError::InvalidTransition(format!(
                         "migration job '{job_id}' cannot claim destination engram ID '{assigned_id}' reserved by active job '{holder}'"
                     )));
@@ -2507,6 +2589,7 @@ impl HiveNode {
             actor.access_count = item.access_count;
             actor.corroboration_count = item.corroboration_count;
             actor.tenant_id = import_tenant.clone();
+            actor.ingested_by = ingested_by.map(str::to_string);
             actor.quarantined = item.quarantined;
             actor.is_active = item.is_active;
             actor.deleted_at = item.deleted_at;
@@ -2691,7 +2774,7 @@ impl HiveNode {
                 )?;
             }
             for rid in reserve_for_tx {
-                self.migration_reservations.insert(rid, job.job_id.clone());
+                self.migration_reservations.insert(rid, job_map_key.clone());
             }
             for actor in pending_actors {
                 let id = actor.id.clone();
@@ -2702,10 +2785,11 @@ impl HiveNode {
                 self.contradictions.insert(c.id.clone(), c);
             }
             if completed {
-                self.migration_reservations
-                    .retain(|_, holder| holder != &job.job_id);
+                self.migration_reservations.retain(|_, holder| {
+                    holder != &job_map_key && !(legacy_default_job && holder == &job.job_id)
+                });
             }
-            self.migration_jobs.insert(job.job_id.clone(), job.clone());
+            self.migration_jobs.insert(job_map_key, job.clone());
             self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
         }
         Ok(job)
@@ -2716,11 +2800,43 @@ impl HiveNode {
         job_id: &str,
         actor_name: &str,
     ) -> HiveResult<MigrationJobRecord> {
-        let mut job = self
-            .migration_jobs
-            .get(job_id)
-            .cloned()
-            .ok_or_else(|| HiveError::NotFound(job_id.to_string()))?;
+        self.rollback_migration_job_for_tenant(job_id, actor_name, None)
+    }
+
+    pub fn rollback_migration_job_for_tenant(
+        &mut self,
+        job_id: &str,
+        actor_name: &str,
+        tenant_id: Option<&str>,
+    ) -> HiveResult<MigrationJobRecord> {
+        let (job_map_key, mut job) = if let Some(tid) = tenant_id {
+            let k = crate::store::migration_job_map_key(tid, job_id);
+            let j = self
+                .migration_jobs
+                .get(&k)
+                .cloned()
+                .ok_or_else(|| HiveError::NotFound(format!("migration job '{job_id}' not found")))?;
+            (k, j)
+        } else {
+            let def_key = crate::store::migration_job_map_key(
+                crate::enterprise_types::DEFAULT_TENANT_ID,
+                job_id,
+            );
+            if let Some(j) = self.migration_jobs.get(&def_key).cloned() {
+                (def_key, j)
+            } else if let Some((k, j)) = self
+                .migration_jobs
+                .iter()
+                .find(|(_, v)| v.job_id == job_id)
+                .map(|(k, v)| (k.clone(), v.clone()))
+            {
+                (k, j)
+            } else {
+                return Err(HiveError::NotFound(format!(
+                    "migration job '{job_id}' not found"
+                )));
+            }
+        };
         if job.status == "rolled_back" {
             return Err(HiveError::InvalidTransition(format!(
                 "migration job '{job_id}' was already rolled back"
@@ -2732,10 +2848,12 @@ impl HiveNode {
             )));
         }
 
-        // Fail-closed ownership verification BEFORE modifying or deleting any record (B10):
+        // Fail-closed ownership verification BEFORE modifying or deleting any record (B10/N4):
         for eid in &job.imported_engram_ids {
             if let Some(existing) = self.engrams.get(eid) {
-                if existing.owner_migration_job_id.as_deref() != Some(job_id) {
+                if existing.tenant_id != job.tenant_id
+                    || existing.owner_migration_job_id.as_deref() != Some(job_id)
+                {
                     return Err(HiveError::Security(format!(
                         "refused migration rollback for job '{job_id}': engram '{eid}' is owned by '{}' rather than '{job_id}'",
                         existing
@@ -2818,9 +2936,10 @@ impl HiveNode {
         for cid in &job.imported_contradiction_ids {
             self.contradictions.remove(cid);
         }
+        let legacy_default = job.tenant_id == crate::enterprise_types::DEFAULT_TENANT_ID;
         self.migration_reservations
-            .retain(|_, holder| holder != job_id);
-        self.migration_jobs.insert(job.job_id.clone(), job.clone());
+            .retain(|_, holder| holder != &job_map_key && !(legacy_default && holder == job_id));
+        self.migration_jobs.insert(job_map_key, job.clone());
         self.mutation_audit.insert(0, audit);
         if self.mutation_audit.len() > 1024 {
             self.mutation_audit.truncate(1024);
@@ -4277,8 +4396,10 @@ mod tests {
             .unwrap()
             .upsert_migration_job(&legacy_job)
             .unwrap();
-        dst.migration_jobs
-            .insert(legacy_job.job_id.clone(), legacy_job);
+        dst.migration_jobs.insert(
+            crate::store::migration_job_map_key(&legacy_job.tenant_id, &legacy_job.job_id),
+            legacy_job,
+        );
         let err_legacy = dst.import_migration(MigrationImportRequest {
             format: MigrationFormat::HivePortableV1,
             payload: export.payload.clone(),
@@ -4455,7 +4576,7 @@ mod tests {
         assert_eq!(ja1.id_mappings.get("probe-next").map(String::as_str), Some("probe-next"));
         assert_eq!(
             node.migration_reservations.get("probe-next").map(String::as_str),
-            Some("job-a")
+            Some(crate::store::migration_job_map_key("default", "job-a").as_str())
         );
 
         // True cold restart #1 (Weak::strong_count == 0)
@@ -4466,7 +4587,7 @@ mod tests {
         let mut node = HiveNode::open_persistent("b10-s1", &db1).unwrap();
         assert_eq!(
             node.migration_reservations.get("probe-next").map(String::as_str),
-            Some("job-a"),
+            Some(crate::store::migration_job_map_key("default", "job-a").as_str()),
             "durable destination-ID reservation must survive true cold restart"
         );
 
@@ -4675,7 +4796,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             n3.migration_reservations.get("probe-next").map(String::as_str),
-            Some("partial-a")
+            Some(crate::store::migration_job_map_key("default", "partial-a").as_str())
         );
         n3.rollback_migration_job("partial-a", "tester").unwrap();
         assert!(!n3.migration_reservations.contains_key("probe-next"));
@@ -4743,11 +4864,12 @@ mod tests {
             n4.engrams["probe-next"].content,
             "Protected out-of-band operator memory"
         );
-        assert_eq!(n4.migration_jobs["oob-a"].status, "in_progress");
+        let oob_key = crate::store::migration_job_map_key("default", "oob-a");
+        assert_eq!(n4.migration_jobs[&oob_key].status, "in_progress");
 
         // Tamper `oob-a.imported_engram_ids` to claim `probe-next` -> rollback MUST FAIL CLOSED!
         {
-            let j = n4.migration_jobs.get_mut("oob-a").unwrap();
+            let j = n4.migration_jobs.get_mut(&oob_key).unwrap();
             j.imported_engram_ids.push("probe-next".into());
             let snap = j.clone();
             n4.store_ref().unwrap().upsert_migration_job(&snap).unwrap();
@@ -4942,7 +5064,10 @@ mod tests {
             })
             .unwrap();
         assert_eq!(ja1.status, "in_progress");
-        assert_eq!(n1.migration_reservations.get("probe-next").map(String::as_str), Some("ws-a"));
+        assert_eq!(
+            n1.migration_reservations.get("probe-next").map(String::as_str),
+            Some(crate::store::migration_job_map_key("default", "ws-a").as_str())
+        );
 
         let jb = n1
             .import_migration(MigrationImportRequest {

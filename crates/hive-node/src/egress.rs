@@ -138,6 +138,34 @@ pub struct GovernedHttpClient {
     pre_send_hook: Arc<std::sync::Mutex<Option<PreSendHook>>>,
 }
 
+/// Fail-closed custom DNS resolver that ONLY resolves the exact pre-validated hostname
+/// (normalizing trailing FQDN dots) to its pre-validated SocketAddrs, with ZERO fallback to
+/// system `GaiResolver` — eliminating trailing-dot & DNS-rebinding TOCTOU SSRF (NEW-M2).
+struct PinnedOnlyResolver {
+    allowed_host: String,
+    addrs: Vec<std::net::SocketAddr>,
+}
+
+impl reqwest::dns::Resolve for PinnedOnlyResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let req_host = name.as_str().trim_end_matches('.').to_ascii_lowercase();
+        if req_host == self.allowed_host {
+            let addrs = self.addrs.clone();
+            Box::pin(async move {
+                let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+                Ok(iter)
+            })
+        } else {
+            Box::pin(async move {
+                Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("PinnedOnlyResolver rejected unpinned DNS lookup for '{req_host}'"),
+                )) as Box<dyn std::error::Error + Send + Sync>)
+            })
+        }
+    }
+}
+
 impl GovernedHttpClient {
     pub fn new() -> Self {
         let (revoke_tx, revoke_rx) = watch::channel(0u64);
@@ -152,10 +180,14 @@ impl GovernedHttpClient {
     }
 
     fn pinned_client(host: &str, addrs: &[std::net::SocketAddr]) -> Result<reqwest::Client, EgressError> {
+        let resolver = Arc::new(PinnedOnlyResolver {
+            allowed_host: host.trim_end_matches('.').to_ascii_lowercase(),
+            addrs: addrs.to_vec(),
+        });
         reqwest::Client::builder()
             .timeout(Duration::from_millis(2500))
             .redirect(reqwest::redirect::Policy::none())
-            .resolve_to_addrs(host, addrs)
+            .dns_resolver(resolver)
             .build()
             .map_err(|e| EgressError::Network(e.to_string()))
     }
@@ -294,8 +326,10 @@ impl GovernedHttpClient {
         Ok(resp)
     }
 
-    /// Executes a governed outbound HTTP GET (e.g., peer manifest discovery or gossip status fetch).
-    pub async fn governed_get(
+    /// Executes a governed, Ed25519-signed peer-to-peer HTTP GET (enables `--enterprise-auth`
+    /// federation bootstrap, peer discovery, manifest refresh & gossip FL status sync, N5).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn governed_signed_get(
         &self,
         state: &AppState,
         gate: OutboundGate,
@@ -305,13 +339,29 @@ impl GovernedHttpClient {
         payload_preview: &str,
         allow_private: bool,
     ) -> Result<reqwest::Response, EgressError> {
+        self.governed_get_inner(state, gate, kind, target_peer, url, payload_preview, allow_private, true)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn governed_get_inner(
+        &self,
+        state: &AppState,
+        gate: OutboundGate,
+        kind: &str,
+        target_peer: &str,
+        url: &str,
+        payload_preview: &str,
+        allow_private: bool,
+        sign_peer_headers: bool,
+    ) -> Result<reqwest::Response, EgressError> {
         validate_outbound_url(url, allow_private).map_err(EgressError::InvalidUrl)?;
 
         let _dispatch_guard = self.dispatch_gate.read().await;
         let mut revoke_rx = self.revoke_tx.subscribe();
         let admitted_epoch = *revoke_rx.borrow_and_update();
 
-        let audit_id = {
+        let (audit_id, pinned_host, pinned_addrs, signed_headers) = {
             let mut node = state.node.write().await;
             if let Err(reason) = gate.check(&node.federation_policy) {
                 let audit_res = node.record_egress_blocked(EgressAuditEntry {
@@ -341,8 +391,27 @@ impl GovernedHttpClient {
                 }
                 return Err(EgressError::ConsentDenied(reason));
             }
+            let signed_headers = if sign_peer_headers {
+                let ts = now_unix_secs();
+                let nonce = uuid::Uuid::new_v4().to_string();
+                let parsed_path = reqwest::Url::parse(url)
+                    .map(|u| u.path().to_string())
+                    .unwrap_or_else(|_| "/".to_string());
+                let sig = node
+                    .signer
+                    .sign_http_request_with_nonce("GET", &parsed_path, ts, &nonce, b"");
+                Some((
+                    node.node_id.clone(),
+                    node.signer.public_key_hex().to_string(),
+                    ts.to_string(),
+                    nonce,
+                    sig,
+                ))
+            } else {
+                None
+            };
             drop(node);
-            // Fail-closed DNS resolution & IP pinning eliminates DNS-rebinding TOCTOU (M-04)
+            // Fail-closed DNS resolution & IP pinning eliminates DNS-rebinding TOCTOU (M-04/NEW-M2)
             let (pinned_host, pinned_addrs) =
                 resolve_and_validate_outbound_url(url, allow_private).map_err(EgressError::InvalidUrl)?;
             let mut node = state.node.write().await;
@@ -365,13 +434,20 @@ impl GovernedHttpClient {
                     tenant_id: None,
                 })
                 .map_err(|e| EgressError::AuditUnavailable(e.to_string()))?;
-            (audit_id, pinned_host, pinned_addrs)
+            (audit_id, pinned_host, pinned_addrs, signed_headers)
         };
-        let (audit_id, pinned_host, pinned_addrs) = audit_id;
         state.flush_events().await;
 
         let pinned_client = Self::pinned_client(&pinned_host, &pinned_addrs)?;
-        let req = pinned_client.get(url);
+        let mut req = pinned_client.get(url);
+        if let Some((nid, pk, ts, nonce, sig)) = signed_headers {
+            req = req
+                .header("X-Hive-Node-Id", nid)
+                .header("X-Hive-PubKey", pk)
+                .header("X-Hive-Timestamp", ts)
+                .header("X-Hive-Nonce", nonce)
+                .header("X-Hive-Signature", sig);
+        }
         self.execute_with_revocation_guard(state, &audit_id, admitted_epoch, &mut revoke_rx, req.send())
             .await
     }
@@ -598,5 +674,39 @@ impl GovernedHttpClient {
 
         self.execute_with_revocation_guard(state, &audit_id, admitted_epoch, &mut revoke_rx, req.send())
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reqwest::dns::Resolve;
+    use std::str::FromStr;
+
+    #[tokio::test]
+    async fn pinned_only_resolver_handles_trailing_dot_fqdn_and_rejects_mismatched_hosts() {
+        let pinned_addr: std::net::SocketAddr = "93.184.216.34:443".parse().unwrap();
+        let resolver = PinnedOnlyResolver {
+            allowed_host: "rebind.example.test".to_string(),
+            addrs: vec![pinned_addr],
+        };
+
+        // Trailing-dot FQDN normalizes and resolves strictly to the pre-validated IP (ZERO GaiResolver fallback!)
+        let trailing_name = reqwest::dns::Name::from_str("rebind.example.test.").unwrap();
+        let resolved: Vec<std::net::SocketAddr> = resolver
+            .resolve(trailing_name)
+            .await
+            .expect("trailing-dot pinned host must resolve cleanly")
+            .collect();
+        assert_eq!(resolved, vec![pinned_addr]);
+
+        // Unpinned / mismatched hostname MUST fail closed with PermissionDenied (never falls back to system DNS)
+        let other_name = reqwest::dns::Name::from_str("evil.example.test").unwrap();
+        let err = resolver
+            .resolve(other_name)
+            .await
+            .err()
+            .expect("mismatched host must fail closed");
+        assert!(err.to_string().contains("PinnedOnlyResolver rejected"));
     }
 }

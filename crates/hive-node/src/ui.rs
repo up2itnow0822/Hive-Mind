@@ -716,7 +716,7 @@ async function openInspectorDetail(id) {
         ${s.deleted_at || s.quarantined
           ? `<button class="sec good" data-action="restore" data-id="${esc(s.id)}">Restore</button>`
           : `<button class="sec danger" data-action="soft-delete" data-id="${esc(s.id)}">Soft Delete</button>`}
-        <button class="sec" onclick="document.getElementById('inspectorDetail').style.display='none'">Close</button>
+        <button class="sec" data-action="close-detail">Close</button>
       </div>
     </div>
     <div style="margin-top:8px;">
@@ -886,6 +886,10 @@ document.addEventListener('click', async (ev) => {
   if (!btn) return;
   const action = btn.getAttribute('data-action');
   const id = btn.getAttribute('data-id');
+  if (action === 'close-detail') {
+    document.getElementById('inspectorDetail').style.display = 'none';
+    return;
+  }
   if (action === 'hard-switch') {
     const target = btn.getAttribute('data-target');
     const quarantine = btn.getAttribute('data-quarantine') === 'true';
@@ -1020,8 +1024,13 @@ async function runRecall() {
 async function loadContradictions() {
   const status = document.getElementById('conflictStatusFilter').value;
   const url = status ? `/v1/contradictions?status=${encodeURIComponent(status)}` : '/v1/contradictions';
-  const list = await apiFetch(url).then(r => r.json());
+  const r = await apiFetch(url);
   const el = document.getElementById('conflictList');
+  if (!r.ok) {
+    el.innerHTML = `<div class="muted">Contradictions unavailable (HTTP ${r.status}).</div>`;
+    return;
+  }
+  const list = await r.json();
   if (!list.length) {
     el.innerHTML = '<div class="muted">No contradictions recorded matching filter. Click "Scan Active Memories" to scan.</div>';
     return;
@@ -1068,8 +1077,8 @@ async function loadContradictions() {
 // Provenance & Revocations tab
 async function loadProvenanceTab() {
   const [revs, muts] = await Promise.all([
-    apiFetch('/v1/provenance/revocations').then(r => r.json()),
-    apiFetch('/v1/audit/mutations?limit=30').then(r => r.json()),
+    apiFetch('/v1/provenance/revocations').then(r => r.ok ? r.json() : []),
+    apiFetch('/v1/audit/mutations?limit=30').then(r => r.ok ? r.json() : []),
   ]);
   document.getElementById('revokedSourcesList').innerHTML = revs.length === 0
     ? '<div class="event-item ok">No sources have been revoked.</div>'
@@ -1087,7 +1096,12 @@ async function loadProvenanceTab() {
 
 // ROI tab
 async function loadRoiTab() {
-  const rep = await apiFetch('/v1/analytics/roi').then(r => r.json());
+  const r = await apiFetch('/v1/analytics/roi');
+  if (!r.ok) {
+    document.getElementById('roiPricingNote').textContent = `ROI telemetry unavailable (HTTP ${r.status}).`;
+    return;
+  }
+  const rep = await r.json();
   lastRoiJson = rep;
   const p = rep.pricing || {};
   document.getElementById('roiPricingNote').textContent =
@@ -1115,7 +1129,12 @@ async function loadRoiTab() {
 
 // Migration tab
 async function loadMigrationJobs() {
-  const jobs = await apiFetch('/v1/migrate/jobs').then(r => r.json());
+  const r = await apiFetch('/v1/migrate/jobs');
+  if (!r.ok) {
+    document.getElementById('migJobsList').innerHTML = `<div class="event-item">Migration jobs unavailable (HTTP ${r.status}).</div>`;
+    return;
+  }
+  const jobs = await r.json();
   document.getElementById('migJobsList').innerHTML = jobs.length === 0
     ? '<div class="event-item">No migration jobs recorded yet.</div>'
     : jobs.map(j => `<div class="event-item ${j.status === 'completed' ? 'ok' : j.status === 'rolled_back' ? 'reconfig' : ''}">
@@ -1332,7 +1351,16 @@ async function hardSwitch(id, target, quarantine) {
 }
 
 async function triggerSleep() {
-  const res = await apiFetch('/v1/sleep', { method: 'POST' }).then(r => r.json());
+  const r = await apiFetch('/v1/sleep', { method: 'POST' });
+  if (!r.ok) {
+    const feed = document.getElementById('eventFeed');
+    const el = document.createElement('div');
+    el.className = 'event-item threat';
+    el.textContent = `[sleep] denied or failed (HTTP ${r.status})`;
+    feed.prepend(el);
+    return;
+  }
+  const res = await r.json();
   const feed = document.getElementById('eventFeed');
   const el = document.createElement('div');
   el.className = 'event-item reconfig';

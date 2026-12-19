@@ -409,7 +409,7 @@ export class HiveMcpServer {
               },
               serverInfo: {
                 name: "hive-mind-mcp",
-                version: "2.0.1",
+                version: "2.0.2",
               },
             },
           };

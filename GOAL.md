@@ -1,11 +1,11 @@
 <!-- ue:goal v1 -->
-# Goal: HIVE MIND Commercial & Enterprise Readiness (v1.1.8 → v1.2.0–v1.2.6 → v2.0.0 → v2.0.1)
+# Goal: HIVE MIND Commercial & Enterprise Readiness (v1.1.8 → v1.2.0–v1.2.6 → v2.0.0 → v2.0.2)
 
 **Status:** active
 **Phase:** iterating
-**Current version:** v2.0.1 (Enterprise Security & Quality Hardening implemented & locally verified across 37/37 canonical thresholds, 70/70 Rust tests, 12/12 TS tests, 191 fixture + 193 property validator checks, 32/32 verbatim README checks; closing all 13 Code Critic and 14 Security Auditor findings from v2.0.0 audit)
+**Current version:** v2.0.2 (Final Dual-Critic Closure implemented & locally verified across 37/37 canonical thresholds, 72/72 Rust tests, 12/12 TS tests, 191 fixture + 193 property validator checks, 32/32 verbatim README checks; closing all remaining High/Medium/Low findings from v2.0.1 audit)
 **Empty review rounds:** 0
-**Next review:** Independent Dual-Critic Final Sign-Off (Code Critic + Security Auditor + Live Published-Binary Enterprise Adversarial Harness) on published immutable Release v2.0.1 (target >= 90/100, 0 Critical/High/Medium)
+**Next review:** Independent Dual-Critic Final Sign-Off (Code Critic + Security Auditor + Live Published-Binary Enterprise Adversarial Harness) on published immutable Release v2.0.2 (target >= 90/100, 0 Critical/High/Medium)
 **Schedule reviews:** per release checkpoint
 **Set:** 2026-12-12
 
@@ -17,8 +17,8 @@ Multi-milestone commercial & enterprise delivery plan gated by independent adver
 2. **`v1.2.0` → `v1.2.6` — Commercial Release & Acceptance Closure (PUBLISHED & UNANIMOUS GO):**
    - Immutable Releases `v1.2.0` (`480513787`) through `v1.2.6` (`488585174`, PR #40 `1dd84c9f`, all preserved unmodified) closed all P1.1–P1.5 commercial blockers.
    - Checkpoint #3F achieved unanimous Dual-Critic **`GO FOR v2.0.0`** (Code Critic `96/100` GO; Security Auditor `0` Critical/High/Medium findings; live published binary passed).
-3. **`v2.0.0` — Enterprise Release (PUBLISHED, ID `488625209`, preserved unmodified):** Implemented E1–E3 + P2.1–P2.3; independent Dual-Critic audit (`eval_v2_0_0.md`) returned Code Critic `65/100` & Security Auditor `35/100` (`NO-GO`, requiring `v2.0.1` security & quality hardening patch).
-4. **`v2.0.1` — Enterprise Security & Quality Hardening Closure:** Closes every Critical, High, Medium, and Low finding from the `v2.0.0` Dual-Critic audit (mandatory peer-auth + restricted exempt routes under `--enterprise-auth`, complete multi-tenant isolation across feedback/mitosis/sleep/forage/contradictions/import/metrics/egress, tightened `tenant_admin` scope, fail-closed OIDC with `iss`/`aud` + live WS revocation, trusted-pubkey checkpoint verification + checkpoint triggers, atomic SQLite migration + composite PKs + injective revocation keys, signed fleet heartbeats + persisted policy versions, canonical marketplace scope allowlist + strict SemVer 2.0, `ingested_by` `k >= 5` attribution, IPv6 IMDS/DNS-pinning SSRF + `hive_ent_*`/JWT scrubbing, CLI/SDK/MCP/UI/workflow fixes) → immutable Release `v2.0.1` → **Final Dual-Critic Sign-Off (target ≥90/100, 0 C/H/M)**.
+3. **`v2.0.0` & `v2.0.1` — Enterprise Release & Hardening (PUBLISHED, IDs `488625209` & `488661833`, preserved unmodified):** Implemented E1–E3 + P2.1–P2.3 (`v2.0.0`), eliminated all Critical findings and closed 26/34 prior findings in `v2.0.1` (Code Critic `78/100`, Security Auditor `78/100`, `0` Critical, converging on 12 surgical residual/regression items).
+4. **`v2.0.2` — Dual-Critic Final Closure:** Closes every remaining High, Medium, and Low finding (`N1`–`N9`, `NEW-H1`, `NEW-M1`–`NEW-M2`, `NEW-L1`–`NEW-L4`) — cross-tenant provenance/dangling-derivation/reconciliation/contradiction guards, safe initial-canary fleet rollback, exact `1x` `/metrics`, composite-PK zero-oracle `migration_jobs` (`404`), signed Ed25519 peer discovery/gossip GETs under `--enterprise-auth`, complete `ingested_by` anti-spoofing + `"unattributed"` fallback, fail-closed `PinnedOnlyResolver` (Rust) & pinned-IP single-lookup `@hive-mind/forager` (TS), pre-limit tenant egress filtering, zero inline `/ui` `onclick`, self-origin antibody verification, overflow-safe timestamp/TTL math, env-var `HIVE_API_TOKEN` in `install-node.sh`, fail-closed compliance audit logging, and live WS `1008` + 2-node enterprise federation integration tests → immutable Release `v2.0.2` → **Final Dual-Critic Sign-Off (target ≥90/100, 0 C/H/M)**.
 
 ## Versions
 ### v1.0.0 – v1.1.8 — Core Platform & Independent P0 Trust Closure (published immutable `v1.1.5`–`v1.1.8` preserved unmodified)
@@ -27,16 +27,15 @@ Multi-milestone commercial & enterprise delivery plan gated by independent adver
 ### v1.2.0 – v1.2.6 — Commercial Release & Acceptance Closure (published immutable `v1.2.0`–`v1.2.6` preserved unmodified)
 - [x] `v1.2.0` (`480513787`) through `v1.2.6` (`488585174`, PR #40 `1dd84c9f`): Checkpoint #3F unanimous Dual-Critic **`GO FOR v2.0.0`** (`96/100` Code Critic + `0` Security Auditor findings).
 
-### v2.0.0 — Enterprise Release (published immutable ID `488625209`, preserved unmodified)
-- [x] Implemented & published E1–E3 + P2.1–P2.3 via PR #41 (`a900e8b6`).
-- [x] Audited by independent fresh-context Dual Critics (`eval_v2_0_0.md`): 13 Code Critic + 14 Security Auditor findings queued into `v2.0.1`.
+### v2.0.0 – v2.0.1 — Enterprise Release & Hardening (published immutable IDs `488625209`, `488661833`, preserved unmodified)
+- [x] Published immutable `v2.0.0` (PR #41) and `v2.0.1` (PR #42, `0` Critical findings; both critics `78/100`).
 
-### v2.0.1 — Enterprise Security & Quality Hardening Closure (Ready for PR #42, Immutable Release & Final Sign-Off)
-- [x] Closed all `C1`–`C3`, `H1`–`H6`, `M1`–`M4`, `L1`–`L3` (Code Critic) and `C-01`–`C-03`, `H-01`–`H-05`, `M-01`–`M-06`, `L-01`–`L-04` (Security Auditor) with permanent positive & negative regression tests (`70/70` Rust, `12/12` TS).
-- [x] Generated `benchmarks/evidence-v2.0.1.json` (`37/37` canonical thresholds passed).
-- [ ] Merge PR #42, publish immutable Release `v2.0.1`, and obtain **Final Dual-Critic Sign-Off (≥90/100, 0 Critical/High/Medium)**.
+### v2.0.2 — Dual-Critic Final Closure (Ready for PR #43, Immutable Release & Final Sign-Off)
+- [x] Closed all `N1`–`N9` (Code Critic) and `NEW-H1`, `NEW-M1`–`NEW-M2`, `NEW-L1`–`NEW-L4` (Security Auditor) with permanent positive & negative regression tests (`72/72` Rust, `12/12` TS).
+- [x] Generated `benchmarks/evidence-v2.0.2.json` (`37/37` canonical thresholds passed).
+- [ ] Merge PR #43, publish immutable Release `v2.0.2`, and obtain **Final Dual-Critic Sign-Off (≥90/100, 0 Critical/High/Medium)**.
 
 ## Work log
 - 2026-12-12 — Completed v1.0.0 (`32/100`) through v1.1.3 (`70/100`).
 - 2026-12-13 — Shipped v1.1.4–v1.1.8 (`79/100` CP2H GO) and immutable v1.2.0–v1.2.3 (`480513787`–`480843222`).
-- 2026-12-18 — Published immutable `v1.2.4`–`v1.2.6` (`488585174`, CP3F unanimous GO for `v2.0.0`), published immutable `v2.0.0` (`488625209`, PR #41), audited `v2.0.0` with independent fresh-context Dual Critics, and implemented full `v2.0.1` enterprise security & quality hardening closure.
+- 2026-12-18 — Published immutable `v1.2.4`–`v1.2.6` (`488585174`, CP3F unanimous GO for `v2.0.0`), immutable `v2.0.0` (`488625209`, PR #41), immutable `v2.0.1` (`488661833`, PR #42, `0` Critical), and implemented complete `v2.0.2` Dual-Critic final closure (`72/72` Rust, `12/12` TS, `37/37` gates).

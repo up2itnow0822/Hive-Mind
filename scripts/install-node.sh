@@ -64,7 +64,7 @@ if [[ "$ADVERTISE_HOST" != "127.0.0.1" ]]; then
     chmod 600 "$TOKEN_FILE"
     echo "[hive-install] Generated 0600 API bearer token for non-loopback host at ${TOKEN_FILE}"
   fi
-  AUTH_ARGS+=(--api-token "$API_TOKEN")
+  export HIVE_API_TOKEN="$API_TOKEN"
 fi
 
 echo "[hive-install] Starting hived ($NODE_ID) bound to ${ADVERTISE_HOST}:${PORT} (UI: http://${ADVERTISE_HOST}:${PORT}/ui)"
