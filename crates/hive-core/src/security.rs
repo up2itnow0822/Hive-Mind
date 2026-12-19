@@ -644,7 +644,7 @@ impl ProvenanceSigner {
         now_secs: i64,
         max_skew_secs: i64,
     ) -> bool {
-        if (now_secs - timestamp_secs).abs() > max_skew_secs.max(5) {
+        if now_secs.abs_diff(timestamp_secs) > (max_skew_secs.max(5) as u64) {
             return false;
         }
         let body_hash = hex::encode(Sha256::digest(body));

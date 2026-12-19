@@ -185,6 +185,68 @@ impl HiveStore {
             )?;
         }
 
+        // 1d. Upgrade `migration_jobs` PK from (job_id) -> composite (tenant_id, job_id) (N4/NEW-L1)
+        // so separate tenants can never collide or infer each other's job IDs at any resume_offset.
+        let mig_pk_cols: Vec<String> = {
+            let mut stmt = tx.prepare("PRAGMA table_info(migration_jobs)")?;
+            let mut pk_pairs: Vec<(i64, String)> = stmt
+                .query_map([], |r| Ok((r.get::<_, i64>(5)?, r.get::<_, String>(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?
+                .into_iter()
+                .filter(|(pk, _)| *pk > 0)
+                .collect();
+            pk_pairs.sort_by_key(|(pk, _)| *pk);
+            pk_pairs.into_iter().map(|(_, name)| name).collect()
+        };
+        if mig_pk_cols != vec!["tenant_id".to_string(), "job_id".to_string()] {
+            tx.execute_batch(
+                "
+                CREATE TABLE migration_jobs_v202 (
+                    tenant_id TEXT NOT NULL DEFAULT 'default',
+                    job_id TEXT NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    PRIMARY KEY (tenant_id, job_id)
+                );
+                ",
+            )?;
+            let legacy_migs: Vec<(String, i64, String, String)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT job_id, updated_at, payload_json, tenant_id FROM migration_jobs",
+                )?;
+                let rows = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                })?;
+                rows.collect::<Result<Vec<_>, _>>()?
+            };
+            for (jid, updated_at, payload_json, col_tid) in legacy_migs {
+                let tid = serde_json::from_str::<crate::types::MigrationJobRecord>(&payload_json)
+                    .map(|j| j.tenant_id)
+                    .unwrap_or(col_tid);
+                tx.execute(
+                    "INSERT INTO migration_jobs_v202 (tenant_id, job_id, updated_at, payload_json)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(tenant_id, job_id) DO UPDATE SET
+                       updated_at = excluded.updated_at,
+                       payload_json = excluded.payload_json",
+                    params![tid, jid, updated_at, payload_json],
+                )?;
+            }
+            tx.execute_batch(
+                "
+                DROP TABLE migration_jobs;
+                ALTER TABLE migration_jobs_v202 RENAME TO migration_jobs;
+                CREATE INDEX IF NOT EXISTS idx_migration_jobs_ts ON migration_jobs(updated_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_migration_jobs_tenant ON migration_jobs(tenant_id);
+                ",
+            )?;
+        }
+
         // 2. Enterprise control-plane tables + append-only triggers (on BOTH audit chain AND checkpoints!)
         tx.execute_batch(
             "

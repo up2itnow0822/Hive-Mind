@@ -1042,16 +1042,16 @@ def main():
     benchmarks_dir = os.path.join(REPO_ROOT, "benchmarks")
     manifest = mod.load_manifest(os.path.join(benchmarks_dir, "MANIFEST.sha256"))
     corpus_specs = mod.load_corpus_specs(benchmarks_dir, manifest)
-    base = make_valid_fixture(manifest, corpus_specs, "2.0.1")
+    base = make_valid_fixture(manifest, corpus_specs, "2.0.2")
 
-    results = run_all_adversarial_mutations(base, "2.0.1", manifest, corpus_specs)
+    results = run_all_adversarial_mutations(base, "2.0.2", manifest, corpus_specs)
     total_checks = 1 + len(results)
-    errs = mod.validate_evidence(base, "2.0.1", manifest, 100_000, corpus_specs=corpus_specs, expected_queries=200)
-    assert errs == [], f"Valid v2.0.1 fixture failed: {errs}"
-    print(f"[1/{total_checks} PASS] Valid complete consistent v2.0.1 fixture accepted (37 canonical gates)")
+    errs = mod.validate_evidence(base, "2.0.2", manifest, 100_000, corpus_specs=corpus_specs, expected_queries=200)
+    assert errs == [], f"Valid v2.0.2 fixture failed: {errs}"
+    print(f"[1/{total_checks} PASS] Valid complete consistent v2.0.2 fixture accepted (37 canonical gates)")
 
-    # Confirm backward-compatibility with historical v1.1.8 (22 gates), v1.2.0–v1.2.6 (31 gates), v2.0.0 (37 gates) formats
-    for hist_ver in ("1.1.8", "1.2.0", "1.2.1", "1.2.2", "1.2.3", "1.2.4", "1.2.5", "1.2.6", "2.0.0"):
+    # Confirm backward-compatibility with historical v1.1.8 (22 gates), v1.2.0–v1.2.6 (31 gates), v2.0.0–v2.0.1 (37 gates) formats
+    for hist_ver in ("1.1.8", "1.2.0", "1.2.1", "1.2.2", "1.2.3", "1.2.4", "1.2.5", "1.2.6", "2.0.0", "2.0.1"):
         hist_base = make_valid_fixture(manifest, corpus_specs, hist_ver)
         hist_errs = mod.validate_evidence(hist_base, hist_ver, manifest, 100_000, corpus_specs=corpus_specs, expected_queries=200)
         assert hist_errs == [], f"Backward-compatible v{hist_ver} fixture failed: {hist_errs}"
@@ -1060,9 +1060,9 @@ def main():
         assert len(mut_errs) > 0, f"Malformed fixture #{idx-1} ('{name}') WAS INCORRECTLY ACCEPTED!"
         print(f"[{idx}/{total_checks} PASS] Malformed #{idx-1}: {name} rejected ({len(mut_errs)} err)")
 
-    prop_count = run_invariant_property_tests(base, "2.0.1", manifest, corpus_specs)
+    prop_count = run_invariant_property_tests(base, "2.0.2", manifest, corpus_specs)
     print(
-        f"ALL {total_checks} FIXTURE CHECKS (1 valid v2.0.1 + v1.1.8-v2.0.0 compat + {len(results)} malformed) + "
+        f"ALL {total_checks} FIXTURE CHECKS (1 valid v2.0.2 + v1.1.8-v2.0.1 compat + {len(results)} malformed) + "
         f"{prop_count} INVARIANT/BOUNDARY/TYPE-SAFETY PROPERTY CHECKS PASSED!"
     )
 

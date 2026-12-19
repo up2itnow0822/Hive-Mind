@@ -110,9 +110,10 @@ impl AuthContext {
         job_id: &str,
     ) -> Result<(), (StatusCode, String)> {
         if let Some(tid) = self.scoped_tenant() {
+            let key = hive_core::store::migration_job_map_key(tid, job_id);
             let allowed = node
                 .migration_jobs
-                .get(job_id)
+                .get(&key)
                 .is_some_and(|j| j.tenant_id == tid);
             if !allowed {
                 return Err((
@@ -325,8 +326,12 @@ pub async fn enterprise_auth_middleware(
     };
 
     // Public/UI/health routes and Ed25519 peer-authenticated federation routes bypass operator Bearer auth.
-    // Under --enterprise-auth, /v1/status and /v1/federation/manifest are NOT exempt (require StatusRead / FederationManage) (C1/C-02/L3).
-    // Peer-to-peer routes still fail closed in their handlers via require_peer_auth + LocalOnly consent guard.
+    // Under --enterprise-auth, /v1/status and /v1/federation/manifest are NOT exempt for unauthenticated callers
+    // (require Bearer StatusRead / FederationManage), EXCEPT when a pinned peer presents signed Ed25519
+    // X-Hive-Node-Id + X-Hive-Signature headers (strictly verified in the handlers + blocked under LocalOnly) (C1/N5).
+    let has_peer_sig_headers = req.headers().get("x-hive-node-id").is_some()
+        && req.headers().get("x-hive-signature").is_some()
+        && req.headers().get(header::AUTHORIZATION).is_none();
     let is_peer_p2p_route = matches!(
         path.as_str(),
         "/v1/federation/auction"
@@ -334,7 +339,10 @@ pub async fn enterprise_auth_middleware(
             | "/v1/federation/apply-policy"
             | "/v1/immune/revocations"
             | "/v1/immune/vaccines/attest"
-    ) || (path == "/v1/immune/antibodies" && method == Method::POST);
+    ) || (path == "/v1/immune/antibodies" && method == Method::POST)
+        || (method == Method::GET
+            && has_peer_sig_headers
+            && matches!(path.as_str(), "/v1/federation/manifest" | "/v1/status"));
 
     let is_exempt = matches!(path.as_str(), "/" | "/ui" | "/health")
         || is_peer_p2p_route
@@ -797,7 +805,7 @@ async fn learning_analytics(
     let tid = q.tenant_id.as_deref().or_else(|| auth.scoped_tenant());
     let node = state.node.read().await;
     let rep = node
-        .compute_learning_analytics(&auth.principal, tid, q.k_min)
+        .compute_learning_analytics_checked(&auth.principal, tid, q.k_min, state.enterprise_auth)
         .map_err(map_hive_err)?;
     Ok(Json(rep))
 }
@@ -1565,6 +1573,7 @@ mod tests {
             .unwrap();
         assert!(ui_html.contains("Enterprise Control Plane"));
         assert!(!ui_html.contains("?token="));
+        assert!(!ui_html.contains("onclick="), "embedded /ui must contain zero inline onclick handlers (N8)");
 
         // 13. v2.0.1 Live HTTP Hardening checks (C1/C-02/C-03/C2/M2/L3)
         // Unauthenticated /v1/status, /v1/federation/*, /v1/immune/* MUST be blocked (401/403)
@@ -1712,6 +1721,358 @@ mod tests {
         assert!(ta_metrics.contains("hive_engrams_total"));
         assert!(!ta_metrics.contains("hive_egress_confirmed_bytes_total"));
         assert!(!ta_metrics.contains("hive_marketplace_installed_total"));
+
+        // 14. v2.0.2 Live HTTP/WS/Enterprise-Federation Regression Closure (N3/N4/N5/N6/N7/L2/NEW-L2)
+        // 14a. N3: Recall metrics MUST count exactly 1x (NOT 2x double-counted for FleetAdmin!)
+        let parse_metric = |body: &str, name: &str| -> u64 {
+            body.lines()
+                .find(|l| l.starts_with(name) && !l.starts_with('#'))
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(u64::MAX)
+        };
+        let fleet_before = client
+            .get(format!("{base}/metrics"))
+            .bearer_auth(&admin_tok)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let alpha_before = client
+            .get(format!("{base}/metrics"))
+            .bearer_auth(&alpha_auditor)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let f_before = parse_metric(&fleet_before, "hive_recall_requests_total");
+        let a_before = parse_metric(&alpha_before, "hive_recall_requests_total");
+        for i in 0..3 {
+            assert_eq!(
+                client
+                    .post(format!("{base}/v1/recall"))
+                    .bearer_auth(&alpha_ta)
+                    .json(&serde_json::json!({"query_text": format!("metric check {i}"), "top_k": 3}))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                reqwest::StatusCode::OK
+            );
+        }
+        let fleet_after = client
+            .get(format!("{base}/metrics"))
+            .bearer_auth(&admin_tok)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let alpha_after = client
+            .get(format!("{base}/metrics"))
+            .bearer_auth(&alpha_auditor)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(
+            parse_metric(&fleet_after, "hive_recall_requests_total") - f_before,
+            3,
+            "FleetAdmin /metrics must count HTTP recalls exactly 1x (not 2x)"
+        );
+        assert_eq!(
+            parse_metric(&alpha_after, "hive_recall_requests_total") - a_before,
+            3
+        );
+
+        // 14b. N4 / NEW-L1: Cross-tenant migration resume_job_id returns uniform 404 (not 400) & zero oracle
+        let beta_ta_k: serde_json::Value = client
+            .post(format!("{base}/v1/enterprise/keys"))
+            .bearer_auth(&admin_tok)
+            .json(&serde_json::json!({"tenant_id": "beta", "role": "tenant_admin", "label": "bta"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let beta_ta = beta_ta_k["plaintext_api_key"].as_str().unwrap().to_string();
+        let md_payload = "## Memory One\nAlpha chunk one\n\n## Memory Two\nAlpha chunk two\n";
+        let alpha_mig = client
+            .post(format!("{base}/v1/migrate/import"))
+            .bearer_auth(&alpha_ta)
+            .json(&serde_json::json!({
+                "format": "claude_code",
+                "payload": md_payload,
+                "resume_job_id": "shared-mig-name",
+                "resume_offset": 0,
+                "max_items_per_batch": 1
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(alpha_mig.status(), reqwest::StatusCode::OK);
+        // Beta probing same job ID at offset=1 MUST get identical 404 status & message as a truly missing job ID
+        let beta_probe_existing = client
+            .post(format!("{base}/v1/migrate/import"))
+            .bearer_auth(&beta_ta)
+            .json(&serde_json::json!({
+                "format": "claude_code",
+                "payload": md_payload,
+                "resume_job_id": "shared-mig-name",
+                "resume_offset": 1,
+                "max_items_per_batch": 1
+            }))
+            .send()
+            .await
+            .unwrap();
+        let beta_probe_missing = client
+            .post(format!("{base}/v1/migrate/import"))
+            .bearer_auth(&beta_ta)
+            .json(&serde_json::json!({
+                "format": "claude_code",
+                "payload": md_payload,
+                "resume_job_id": "truly-missing-job",
+                "resume_offset": 1,
+                "max_items_per_batch": 1
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(beta_probe_existing.status(), reqwest::StatusCode::NOT_FOUND);
+        assert_eq!(beta_probe_missing.status(), reqwest::StatusCode::NOT_FOUND);
+        let msg_ex = beta_probe_existing.text().await.unwrap();
+        let msg_ms = beta_probe_missing.text().await.unwrap();
+        assert_eq!(
+            msg_ex.replace("shared-mig-name", "<ID>"),
+            msg_ms.replace("truly-missing-job", "<ID>"),
+            "cross-tenant resume_job_id error must be indistinguishable from nonexistent ID"
+        );
+        // Beta starting its OWN fresh job with the same name at offset=0 succeeds cleanly (zero oracle!)
+        let beta_own = client
+            .post(format!("{base}/v1/migrate/import"))
+            .bearer_auth(&beta_ta)
+            .json(&serde_json::json!({
+                "format": "claude_code",
+                "payload": "## Beta Own\nBeta independent migration note\n",
+                "resume_job_id": "shared-mig-name",
+                "resume_offset": 0
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(beta_own.status(), reqwest::StatusCode::OK);
+
+        // 14c. N6 / NEW-M1: Single-caller migrate/import with 6 spoofed author_agents MUST NOT bypass k >= 5!
+        let spoof_lines: Vec<String> = (1..=6)
+            .map(|i| {
+                serde_json::json!({
+                    "id": format!("spoof-mig-{i}"),
+                    "memory": format!("Spoofed migration insight #{i}"),
+                    "agent_id": format!("forged-agent-{i}"),
+                    "categories": ["cohort:mig-spoof"]
+                })
+                .to_string()
+            })
+            .collect();
+        assert_eq!(
+            client
+                .post(format!("{base}/v1/migrate/import"))
+                .bearer_auth(&alpha_ta)
+                .json(&serde_json::json!({
+                    "format": "mem0_jsonl",
+                    "payload": spoof_lines.join("\n")
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::OK
+        );
+        let ana_spoof: serde_json::Value = client
+            .get(format!("{base}/v1/enterprise/analytics/learning?k_min=1"))
+            .bearer_auth(&alpha_auditor)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            !ana_spoof["published_cohorts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["cohort_tag"].as_str() == Some("cohort:mig-spoof")),
+            "migrate/import spoofed author_agent must NOT bypass k >= 5"
+        );
+
+        // 14d. N7: Tenant-scoped /v1/audit/egress filters BEFORE applying limit
+        assert_eq!(
+            client
+                .post(format!("{base}/v1/recall"))
+                .bearer_auth(&alpha_ta)
+                .json(&serde_json::json!({"query_text": "alpha egress probe", "include_peers": true}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::OK
+        );
+        for i in 0..3 {
+            assert_eq!(
+                client
+                    .post(format!("{base}/v1/recall"))
+                    .bearer_auth(&beta_ta)
+                    .json(&serde_json::json!({"query_text": format!("beta egress flood {i}"), "include_peers": true}))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                reqwest::StatusCode::OK
+            );
+        }
+        let alpha_egress: serde_json::Value = client
+            .get(format!("{base}/v1/audit/egress?limit=1"))
+            .bearer_auth(&alpha_auditor)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            alpha_egress["count"].as_u64(),
+            Some(1),
+            "sibling-tenant egress traffic must NOT crowd out alpha's egress audit page"
+        );
+
+        // 14e. L2 / N9: Live WebSocket /v1/events MUST close with 1008 after API key revocation
+        let ws_key_resp: serde_json::Value = client
+            .post(format!("{base}/v1/enterprise/keys"))
+            .bearer_auth(&admin_tok)
+            .json(&serde_json::json!({"tenant_id": "alpha", "role": "viewer", "label": "ws-rev"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let ws_key_id = ws_key_resp["record"]["key_id"].as_str().unwrap().to_string();
+        let ws_key = ws_key_resp["plaintext_api_key"].as_str().unwrap().to_string();
+        {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let host_port = base.trim_start_matches("http://");
+            let mut stream = tokio::net::TcpStream::connect(host_port).await.unwrap();
+            let req = format!(
+                "GET /v1/events HTTP/1.1\r\nHost: {host_port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nAuthorization: Bearer {ws_key}\r\n\r\n"
+            );
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut hs_buf = [0u8; 512];
+            let n = tokio::time::timeout(std::time::Duration::from_secs(3), stream.read(&mut hs_buf))
+                .await
+                .unwrap()
+                .unwrap();
+            let hs = String::from_utf8_lossy(&hs_buf[..n]);
+            assert!(hs.starts_with("HTTP/1.1 101"), "expected WS 101 upgrade, got: {hs}");
+
+            // Revoke the live WS key -> server MUST send Close frame with RFC 6455 status code 1008!
+            assert_eq!(
+                client
+                    .post(format!("{base}/v1/enterprise/keys/{ws_key_id}/revoke"))
+                    .bearer_auth(&admin_tok)
+                    .json(&serde_json::json!({"reason": "ws-live-revoke"}))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                reqwest::StatusCode::OK
+            );
+            let mut close_buf = [0u8; 64];
+            let cn = tokio::time::timeout(std::time::Duration::from_secs(4), stream.read(&mut close_buf))
+                .await
+                .expect("WS stream must receive close frame after revocation")
+                .unwrap();
+            assert!(cn >= 4, "expected RFC 6455 close frame >= 4 bytes, got {cn}");
+            assert_eq!(close_buf[0] & 0x0f, 0x08, "expected WS Close opcode 0x8");
+            let code = u16::from_be_bytes([close_buf[2], close_buf[3]]);
+            assert_eq!(code, 1008, "expected WS Policy Violation close code 1008");
+        }
+
+        // 14f. N5: Live 2-node --enterprise-auth peer discovery (URL-only) & gossip manifest/FL status sync
+        {
+            let dir2 = std::env::temp_dir().join(format!("hive-v202-fed-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir2).unwrap();
+            let db_a = dir2.join("peer_a.db");
+            let db_b = dir2.join("peer_b.db");
+            let mut node_a = HiveNode::open_persistent("ent-peer-a", &db_a).unwrap();
+            let mut node_b = HiveNode::open_persistent("ent-peer-b", &db_b).unwrap();
+            node_a.set_federation_policy(hive_core::FederationPolicy::for_mode(FederationMode::MeshEnabled, "test")).unwrap();
+            node_b.set_federation_policy(hive_core::FederationPolicy::for_mode(FederationMode::MeshEnabled, "test")).unwrap();
+            let pk_a = node_a.signer.public_key_hex().to_string();
+            let pk_b = node_b.signer.public_key_hex().to_string();
+            node_a.pin_trusted_peer("ent-peer-b", &pk_b).unwrap();
+            node_b.pin_trusted_peer("ent-peer-a", &pk_a).unwrap();
+
+            let lis_a = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr_a = lis_a.local_addr().unwrap();
+            let lis_b = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr_b = lis_b.local_addr().unwrap();
+            let ep_a = format!("http://{addr_a}");
+            let ep_b = format!("http://{addr_b}");
+
+            let mut st_a = AppState::new(node_a, ep_a.clone());
+            st_a.enterprise_auth = true;
+            st_a.require_peer_auth = true;
+            st_a.allow_private_net = true;
+            st_a.api_token = Some("fed-tok-a".into());
+
+            let mut st_b = AppState::new(node_b, ep_b.clone());
+            st_b.enterprise_auth = true;
+            st_b.require_peer_auth = true;
+            st_b.allow_private_net = true;
+            st_b.api_token = Some("fed-tok-b".into());
+
+            let app_a = build_router(st_a.clone());
+            let app_b = build_router(st_b.clone());
+            tokio::spawn(async move { axum::serve(lis_a, app_a).await.unwrap(); });
+            tokio::spawn(async move { axum::serve(lis_b, app_b).await.unwrap(); });
+            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+
+            // Unauthenticated callers on peer B STILL get 401
+            assert_eq!(client.get(format!("{ep_b}/v1/federation/manifest")).send().await.unwrap().status(), reqwest::StatusCode::UNAUTHORIZED);
+            assert_eq!(client.get(format!("{ep_b}/v1/status")).send().await.unwrap().status(), reqwest::StatusCode::UNAUTHORIZED);
+
+            // URL-only POST /v1/federation/peers from peer A -> peer B uses governed_signed_get and succeeds!
+            let reg = client
+                .post(format!("{ep_a}/v1/federation/peers"))
+                .bearer_auth("fed-tok-a")
+                .json(&serde_json::json!({ "endpoint": ep_b }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(reg.status(), reqwest::StatusCode::OK, "URL-only peer discovery between --enterprise-auth nodes must succeed");
+
+            // Gossip loop (manifest refresh + FL status sync) succeeds cleanly between --enterprise-auth nodes!
+            crate::gossip::gossip_once(&st_a).await;
+            let a_egress = st_a.node.read().await.recent_egress_audit(20).unwrap();
+            assert!(
+                a_egress.iter().any(|e| e.kind == "gossip_manifest_fetch" && e.http_status == Some(200)),
+                "gossip manifest fetch between --enterprise-auth nodes must return HTTP 200"
+            );
+            assert!(
+                a_egress.iter().any(|e| e.kind == "gossip_fl_status_fetch" && e.http_status == Some(200)),
+                "gossip FL status fetch between --enterprise-auth nodes must return HTTP 200"
+            );
+            let _ = std::fs::remove_dir_all(&dir2);
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

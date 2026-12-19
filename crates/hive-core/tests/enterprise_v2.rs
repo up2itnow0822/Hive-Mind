@@ -1144,3 +1144,194 @@ fn v201_security_hardening_regression_suite() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn v202_dual_critic_final_closure_regression_suite() {
+    let dir = std::env::temp_dir().join(format!("hive-v202-reg-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("v202.db");
+    let now = now_unix_secs();
+
+    {
+        let mut node = HiveNode::open_persistent("v202-core", &db_path).unwrap();
+        let admin = admin_principal();
+        node.create_tenant("alpha", "Alpha", &admin).unwrap();
+        node.create_tenant("beta", "Beta", &admin).unwrap();
+
+        // 1. N1 / NEW-H1: Direct ingest rejects dangling/unresolved derived_from_ids fail-closed
+        let mut dangling_req = make_ingest("Beta tries pre-planting dangling parent", "beta", "doc:beta", "op-b", vec![]);
+        dangling_req.provenance.as_mut().unwrap().derived_from_ids = vec!["future-alpha-id".into()];
+        assert!(
+            node.ingest(dangling_req).is_err(),
+            "dangling/unresolved derived_from_ids MUST be rejected fail-closed"
+        );
+
+        // Even if a legacy/upgraded DB has a cross-tenant derived_from_ids or DerivedFrom edge,
+        // get_provenance_chain, reconcile_revoked_sources, and local_auction MUST enforce tenant boundaries!
+        let a_secret = node
+            .ingest(make_ingest("ALPHA_TOP_SECRET_LINEAGE_99", "alpha", "doc:alpha-secret", "op-a", vec![]))
+            .unwrap();
+        let b_child = node
+            .ingest(make_ingest("Beta normal note", "beta", "doc:beta-normal", "op-b", vec![]))
+            .unwrap();
+        {
+            let b_mut = node.engrams.get_mut(&b_child.id).unwrap();
+            b_mut.provenance.derived_from_ids.push(a_secret.id.clone());
+            b_mut.upsert_edge(a_secret.id.clone(), EdgeType::DerivedFrom, 1.0, 16);
+            b_mut.upsert_edge(a_secret.id.clone(), EdgeType::Contradicts, 1.0, 16);
+        }
+        let chain = node.get_provenance_chain(&b_child.id).unwrap();
+        assert_eq!(chain.len(), 1, "get_provenance_chain MUST NEVER traverse cross-tenant ancestors");
+        assert!(!chain.iter().any(|c| c.engram_id == a_secret.id || c.content_preview.contains("ALPHA_TOP_SECRET")));
+
+        // Revoking alpha's source + running crash-recovery reconcile_revoked_sources MUST NOT touch beta's record
+        node.revoke_source_for_tenant("doc:alpha-secret", "retracted", "sec", "alpha")
+            .unwrap();
+        node.reconcile_revoked_sources().unwrap();
+        assert!(
+            !node.engrams[&b_child.id].provenance.revoked && node.engrams[&b_child.id].is_active,
+            "reconcile_revoked_sources MUST NOT propagate revocations across tenants"
+        );
+
+        // 2. N2: Fleet rollback of initial Canary (active_fleet_policy_version == None) MUST clear ONLY
+        // canary nodes and MUST NEVER promote broken policy to 100% of fleet or persist to enterprise_kv!
+        let n1_signer = ProvenanceSigner::generate_ephemeral("fn-1");
+        let n2_signer = ProvenanceSigner::generate_ephemeral("fn-2");
+        for (nid, s) in [("fn-1", &n1_signer), ("fn-2", &n2_signer)] {
+            let sig = s.sign_raw_bytes(&fleet_enroll_signing_bytes(
+                nid,
+                "alpha",
+                s.public_key_hex(),
+                now,
+            ));
+            node.enroll_fleet_node(
+                FleetEnrollRequest {
+                    node_id: nid.into(),
+                    tenant_id: "alpha".into(),
+                    pubkey_hex: s.public_key_hex().into(),
+                    enrolled_at: now,
+                    enrollment_sig_hex: sig,
+                },
+                &admin,
+            )
+            .unwrap();
+        }
+        // Verify NEW-L4: enroll_fleet_node appends to enterprise_audit_chain
+        let audit_rows = node.list_enterprise_audit(&admin, None, 50, 0).unwrap();
+        assert!(
+            audit_rows.iter().any(|r| r.resource == "/v1/enterprise/fleet/enroll"),
+            "enroll_fleet_node must record enterprise audit entry"
+        );
+
+        node.publish_fleet_policy("pol-bad-canary", FederationMode::LocalOnly, PrivacyTier::LocalOnly, true, 30, &admin)
+            .unwrap();
+        let canary = node
+            .apply_fleet_rollout(Some("r-init"), "pol-bad-canary", FleetRolloutStage::Canary, &admin)
+            .unwrap();
+        assert_eq!(canary.target_node_ids.len(), 1);
+        assert!(node.enterprise.active_fleet_policy_version.is_none());
+
+        let rb = node
+            .apply_fleet_rollout(Some("r-init"), "pol-bad-canary", FleetRolloutStage::RolledBack, &admin)
+            .unwrap();
+        assert!(rb.target_policy_version.is_empty());
+        assert_eq!(rb.target_node_ids.len(), 1);
+        assert!(
+            node.enterprise.active_fleet_policy_version.is_none(),
+            "rolling back initial canary must leave active_fleet_policy_version = None"
+        );
+        assert!(
+            node.enterprise.fleet_nodes.values().all(|n| n.target_policy_version.is_none()),
+            "rolling back initial canary must NOT promote broken policy to fleet nodes"
+        );
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            let kv_count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM enterprise_kv WHERE key = 'active_fleet_policy_version'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                kv_count, 0,
+                "active_fleet_policy_version must not be persisted in enterprise_kv after initial canary rollback"
+            );
+        }
+
+        // Self-rollback after Full without prior rollout_id MUST fail closed
+        node.publish_fleet_policy("pol-good-1", FederationMode::LocalOnly, PrivacyTier::LocalOnly, true, 30, &admin)
+            .unwrap();
+        node.apply_fleet_rollout(Some("r-full"), "pol-good-1", FleetRolloutStage::Full, &admin)
+            .unwrap();
+        assert!(
+            node.apply_fleet_rollout(None, "pol-good-1", FleetRolloutStage::RolledBack, &admin)
+                .is_err(),
+            "self-rollback of active Full policy onto itself without prior rollout_id must fail closed"
+        );
+
+        // 3. NEW-L2: Forged self-origin antibody MUST be rejected even when origin_node == self.node_id
+        let forged_self_ab = hive_core::DefensiveAntibody {
+            antibody_id: "ab-self-spoof".into(),
+            origin_node: node.node_id.clone(),
+            threat_category: "prompt_injection".into(),
+            fingerprint: "fp-self-spoof".into(),
+            pattern_regex: "forged_self_trigger_xyz".into(),
+            severity: "high".into(),
+            created_at: chrono::Utc::now(),
+            attesting_nodes: vec!["peer-b".into()],
+            signature: "00".repeat(64),
+            tlp: hive_core::TlpMarking::TlpAmber,
+        };
+        assert!(
+            node.receive_federated_antibody_checked(forged_self_ab, true).is_err(),
+            "forged self-origin antibody must fail Ed25519 signature verification"
+        );
+
+        // 4. NEW-L3: Extreme signed integer timestamps (i64::MIN / i64::MAX) must NOT overflow or panic
+        assert!(!ProvenanceSigner::verify_http_request_with_nonce(
+            n1_signer.public_key_hex(),
+            "fn-1",
+            "POST",
+            "/v1/federation/auction",
+            i64::MIN,
+            "nonce-min",
+            b"{}",
+            &"00".repeat(64),
+            now,
+            60,
+        ));
+        assert!(node
+            .enroll_fleet_node(
+                FleetEnrollRequest {
+                    node_id: "fn-min".into(),
+                    tenant_id: "alpha".into(),
+                    pubkey_hex: n1_signer.public_key_hex().into(),
+                    enrolled_at: i64::MIN,
+                    enrollment_sig_hex: "00".repeat(64),
+                },
+                &admin,
+            )
+            .is_err());
+        assert!(node
+            .fleet_heartbeat_checked(
+                FleetHeartbeatRequest {
+                    node_id: "fn-1".into(),
+                    applied_policy_version: Some("pol-good-1".into()),
+                    applied_policy_sha256: None,
+                    engram_count: 1,
+                    timestamp: Some(i64::MIN),
+                    heartbeat_sig_hex: Some("00".repeat(64)),
+                },
+                &admin,
+                true,
+            )
+            .is_err());
+        let max_ttl_resp = node
+            .create_enterprise_api_key("alpha", EnterpriseRole::Viewer, "max-ttl", Some(i64::MAX), &admin)
+            .unwrap();
+        assert_eq!(max_ttl_resp.record.expires_at, Some(i64::MAX));
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

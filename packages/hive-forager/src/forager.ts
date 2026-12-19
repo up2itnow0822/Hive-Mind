@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
 import { lookup } from "node:dns/promises";
+import * as http from "node:http";
+import * as https from "node:https";
 import { isIP } from "node:net";
 import type { ForageCandidate, MemoryKind } from "@hive-mind/sdk";
 import type { WebFetcher, WebPage } from "./types.js";
@@ -110,8 +112,29 @@ function isPrivateOrMetadataIp(ip: string): boolean {
   return true;
 }
 
-/** Validates that a URL is public HTTP(S) and resolves strictly to non-private, non-metadata IPs. */
-export async function assertSafePublicUrl(rawUrl: string, allowPrivateNet = false): Promise<URL | null> {
+export type DnsLookupFn = (
+  hostname: string,
+  opts: { all: true; verbatim: true }
+) => Promise<Array<{ address: string; family: number }>>;
+
+export interface PinnedUrlResolution {
+  parsed: URL;
+  host: string;
+  address: string;
+  family: 4 | 6;
+}
+
+/**
+ * Validates AND resolves an outbound URL fail-closed, returning the exact pinned IP address so
+ * `LiveHttpFetcher` connects directly to the validated socket address with ZERO second DNS lookup
+ * (eliminating DNS-rebinding TOCTOU SSRF) AND enforces cloud metadata IP blocking even when
+ * `allowPrivateNet=true` (M-04/NEW-M2).
+ */
+export async function resolveAndValidatePublicUrl(
+  rawUrl: string,
+  allowPrivateNet = false,
+  lookupFn: DnsLookupFn = lookup as unknown as DnsLookupFn
+): Promise<PinnedUrlResolution | null> {
   let parsed: URL;
   try {
     parsed = new URL(rawUrl);
@@ -120,7 +143,7 @@ export async function assertSafePublicUrl(rawUrl: string, allowPrivateNet = fals
   } catch {
     return null;
   }
-  const host = parsed.hostname.replace(/^\[|\]$/g, "").replace(/\.$/, "").toLowerCase();
+  const host = parsed.hostname.replace(/^\[|\]$/g, "").replace(/\.+$/, "").toLowerCase();
   if (!host) return null;
   // Always block cloud metadata hostnames & IPv4/IPv6 IMDS/NAT64/compat addresses even if allowPrivateNet is enabled
   if (
@@ -131,112 +154,174 @@ export async function assertSafePublicUrl(rawUrl: string, allowPrivateNet = fals
   ) {
     return null;
   }
-  if (isIP(host)) {
+  const ipKind = isIP(host);
+  if (ipKind === 4 || ipKind === 6) {
     if (isAlwaysBlockedMetadataIp(host)) return null;
     if (!allowPrivateNet && isPrivateOrMetadataIp(host)) return null;
-    return parsed;
+    return { parsed, host, address: host, family: ipKind };
   }
-  if (allowPrivateNet) return parsed;
   if (
-    host === "localhost" ||
-    host.endsWith(".localhost") ||
-    host.endsWith(".local") ||
-    host.endsWith(".internal")
+    !allowPrivateNet &&
+    (host === "localhost" ||
+      host.endsWith(".localhost") ||
+      host.endsWith(".local") ||
+      host.endsWith(".internal"))
   ) {
     return null;
   }
   try {
-    const records = await lookup(host, { all: true, verbatim: true });
+    const records = await lookupFn(host, { all: true, verbatim: true });
     if (records.length === 0) return null;
     for (const r of records) {
-      if (isPrivateOrMetadataIp(r.address)) return null;
+      if (isAlwaysBlockedMetadataIp(r.address)) return null;
+      if (!allowPrivateNet && isPrivateOrMetadataIp(r.address)) return null;
     }
-    return parsed;
+    const first = records[0];
+    const fam = first.family === 6 || isIP(first.address) === 6 ? 6 : 4;
+    return { parsed, host, address: first.address, family: fam };
   } catch {
     return null;
   }
 }
 
-async function readResponseWithCap(resp: Response, maxBytes: number): Promise<string> {
-  if (!resp.body) {
-    return (await resp.text()).slice(0, maxBytes);
-  }
-  const reader = resp.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let received = 0;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value) {
-        const remaining = maxBytes - received;
-        if (value.byteLength >= remaining) {
-          chunks.push(value.subarray(0, remaining));
-          received += remaining;
-          await reader.cancel();
-          break;
-        }
-        chunks.push(value);
-        received += value.byteLength;
+/** Validates that a URL is public HTTP(S) and resolves strictly to non-private, non-metadata IPs. */
+export async function assertSafePublicUrl(
+  rawUrl: string,
+  allowPrivateNet = false,
+  lookupFn?: DnsLookupFn
+): Promise<URL | null> {
+  const res = await resolveAndValidatePublicUrl(rawUrl, allowPrivateNet, lookupFn);
+  return res ? res.parsed : null;
+}
+
+function pinnedHttpGet(
+  resolved: PinnedUrlResolution,
+  userAgent: string,
+  maxBytes: number,
+  timeoutMs: number
+): Promise<{ status: number; body: string } | null> {
+  return new Promise((resolve) => {
+    const isHttps = resolved.parsed.protocol === "https:";
+    const defaultPort = isHttps ? 443 : 80;
+    const port = resolved.parsed.port ? Number(resolved.parsed.port) : defaultPort;
+    const pathAndQuery = `${resolved.parsed.pathname || "/"}${resolved.parsed.search || ""}`;
+    const pinnedLookup: http.ClientRequestArgs["lookup"] = ((
+      _hostname: string,
+      options: unknown,
+      callback?: (...args: unknown[]) => void
+    ) => {
+      const cb = typeof options === "function" ? (options as (...args: unknown[]) => void) : callback;
+      const wantsAll = typeof options === "object" && options !== null && Boolean((options as { all?: boolean }).all);
+      if (!cb) return;
+      if (wantsAll) {
+        cb(null, [{ address: resolved.address, family: resolved.family }]);
+      } else {
+        cb(null, resolved.address, resolved.family);
       }
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  const combined = new Uint8Array(received);
-  let offset = 0;
-  for (const c of chunks) {
-    combined.set(c, offset);
-    offset += c.byteLength;
-  }
-  return new TextDecoder("utf-8", { fatal: false }).decode(combined);
+    }) as http.ClientRequestArgs["lookup"];
+
+    let settled = false;
+    const finish = (val: { status: number; body: string } | null) => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        resolve(val);
+      }
+    };
+
+    const reqOpts: https.RequestOptions = {
+      protocol: resolved.parsed.protocol,
+      hostname: resolved.host,
+      port,
+      path: pathAndQuery,
+      method: "GET",
+      lookup: pinnedLookup,
+      headers: {
+        host: resolved.parsed.host,
+        "user-agent": userAgent,
+        accept: "text/html,text/plain,application/json",
+      },
+      ...(isHttps ? { servername: resolved.host } : {}),
+    };
+
+    const req = (isHttps ? https : http).request(reqOpts, (res) => {
+      const status = res.statusCode ?? 0;
+      if (status < 200 || status >= 300) {
+        res.resume();
+        finish(null);
+        return;
+      }
+      const chunks: Buffer[] = [];
+      let received = 0;
+      res.on("data", (chunk: Buffer) => {
+        if (settled) return;
+        const remaining = maxBytes - received;
+        if (chunk.byteLength >= remaining) {
+          chunks.push(chunk.subarray(0, remaining));
+          received += remaining;
+          res.destroy();
+          finish({ status, body: Buffer.concat(chunks, received).toString("utf8") });
+          return;
+        }
+        chunks.push(chunk);
+        received += chunk.byteLength;
+      });
+      res.on("end", () => {
+        finish({ status, body: Buffer.concat(chunks, received).toString("utf8") });
+      });
+      res.on("error", () => finish(null));
+    });
+
+    const timer = setTimeout(() => {
+      req.destroy();
+      finish(null);
+    }, timeoutMs);
+
+    req.on("error", () => finish(null));
+    req.end();
+  });
 }
 
 /**
- * Live HTTP WebFetcher with DNS/IP SSRF defense, redirect blocking, streaming byte-size cap,
- * timeout, and lightweight HTML text + link extraction.
+ * Live HTTP WebFetcher with pinned-IP DNS/IP SSRF defense (zero DNS-rebinding TOCTOU),
+ * redirect blocking, streaming byte-size cap, timeout, and lightweight HTML text + link extraction.
  */
 export class LiveHttpFetcher implements WebFetcher {
   private readonly maxBytes: number;
   private readonly userAgent: string;
   private readonly allowPrivateNet: boolean;
+  private readonly lookupFn?: DnsLookupFn;
 
-  constructor(opts?: { maxBytes?: number; userAgent?: string; allowPrivateNet?: boolean }) {
+  constructor(opts?: {
+    maxBytes?: number;
+    userAgent?: string;
+    allowPrivateNet?: boolean;
+    lookupFn?: DnsLookupFn;
+  }) {
     this.maxBytes = opts?.maxBytes ?? 250_000;
     this.userAgent = opts?.userAgent ?? "HiveMindForager/1.1 (+defensive-research-bot)";
     this.allowPrivateNet = opts?.allowPrivateNet ?? false;
+    this.lookupFn = opts?.lookupFn;
   }
 
   async fetchPage(url: string, timeoutMs: number): Promise<WebPage | null> {
-    const parsed = await assertSafePublicUrl(url, this.allowPrivateNet);
-    if (!parsed) return null;
+    const resolved = await resolveAndValidatePublicUrl(url, this.allowPrivateNet, this.lookupFn);
+    if (!resolved) return null;
 
-    const ac = new AbortController();
-    const timer = setTimeout(() => ac.abort(), timeoutMs);
-    try {
-      const resp = await fetch(parsed.toString(), {
-        signal: ac.signal,
-        redirect: "manual",
-        headers: { "user-agent": this.userAgent, accept: "text/html,text/plain,application/json" },
-      });
-      if (!resp.ok || (resp.status >= 300 && resp.status < 400)) return null;
-      const raw = await readResponseWithCap(resp, this.maxBytes);
-      const titleMatch = raw.match(/<title[^>]*>([^<]{1,200})<\/title>/i);
-      const title = titleMatch ? titleMatch[1].trim() : parsed.hostname;
-      const outboundLinks = extractLinks(raw, parsed);
-      const bodyText = stripHtml(raw);
-      return {
-        url: parsed.toString(),
-        domain: parsed.hostname,
-        title,
-        bodyText,
-        outboundLinks,
-      };
-    } catch {
-      return null;
-    } finally {
-      clearTimeout(timer);
-    }
+    const resp = await pinnedHttpGet(resolved, this.userAgent, this.maxBytes, timeoutMs);
+    if (!resp) return null;
+    const raw = resp.body;
+    const titleMatch = raw.match(/<title[^>]*>([^<]{1,200})<\/title>/i);
+    const title = titleMatch ? titleMatch[1].trim() : resolved.parsed.hostname;
+    const outboundLinks = extractLinks(raw, resolved.parsed);
+    const bodyText = stripHtml(raw);
+    return {
+      url: resolved.parsed.toString(),
+      domain: resolved.parsed.hostname,
+      title,
+      bodyText,
+      outboundLinks,
+    };
   }
 }
 

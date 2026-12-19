@@ -1988,8 +1988,10 @@ pub fn bench_p1_5_migration_audit(quiet: bool) -> MigrationAuditReport {
             privacy_widening_blocked: 0,
             tenant_id: "default".into(),
         };
-        gn.migration_jobs
-            .insert(legacy_job.job_id.clone(), legacy_job);
+        gn.migration_jobs.insert(
+            hive_core::store::migration_job_map_key(&legacy_job.tenant_id, &legacy_job.job_id),
+            legacy_job,
+        );
         let legacy_rej = gn
             .import_migration(MigrationImportRequest {
                 format: MigrationFormat::HivePortableV1,
@@ -2271,7 +2273,7 @@ pub fn bench_p1_5_migration_audit(quiet: bool) -> MigrationAuditReport {
         && cold_sup_cleaned
         && dst
             .migration_jobs
-            .get("bench-10k-job")
+            .get(&hive_core::store::migration_job_map_key("default", "bench-10k-job"))
             .is_some_and(|j| j.status == "rolled_back");
     let surviving_inbound_edges_cleaned = live_inbound_cleaned && cold_inbound_cleaned;
     let surviving_superseded_by_cleaned = live_sup_cleaned && cold_sup_cleaned;
@@ -2573,7 +2575,7 @@ pub fn bench_p1_5_migration_audit(quiet: bool) -> MigrationAuditReport {
         let content_untouched = no.engrams.get("probe-next").map(|e| e.content.as_str())
             == Some("Protected foreign occupant memory");
         no.migration_jobs
-            .get_mut("oob-a")
+            .get_mut(&hive_core::store::migration_job_map_key("default", "oob-a"))
             .unwrap()
             .imported_engram_ids
             .push("probe-next".into());

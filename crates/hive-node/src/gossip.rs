@@ -70,7 +70,7 @@ pub async fn gossip_once(state: &AppState) {
         let manifest_url = format!("{}/v1/federation/manifest", ep.trim_end_matches('/'));
         match state
             .egress
-            .governed_get(
+            .governed_signed_get(
                 state,
                 OutboundGate::Gossip,
                 "gossip_manifest_fetch",
@@ -110,7 +110,7 @@ pub async fn gossip_once(state: &AppState) {
             let status_url = format!("{}/v1/status", ep.trim_end_matches('/'));
             if let Ok(resp) = state
                 .egress
-                .governed_get(
+                .governed_signed_get(
                     state,
                     OutboundGate::GossipFl,
                     "gossip_fl_status_fetch",

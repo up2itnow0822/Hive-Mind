@@ -485,6 +485,27 @@ impl HiveNode {
         Ok(self.egress_audit.iter().take(cap).cloned().collect())
     }
 
+    /// Loads up to `limit` most-recent egress entries strictly filtered to `tenant_id` BEFORE
+    /// applying the page limit, returning `(entries, total_matching)` for accurate pagination (N7).
+    pub fn recent_egress_audit_for_tenant(
+        &self,
+        tenant_id: &str,
+        limit: usize,
+    ) -> HiveResult<(Vec<EgressAuditEntry>, usize)> {
+        let cap = limit.clamp(1, 1000);
+        if let Some(store) = &self.store {
+            return store.load_recent_egress_audit_for_tenant(tenant_id, cap);
+        }
+        let matching: Vec<EgressAuditEntry> = self
+            .egress_audit
+            .iter()
+            .filter(|e| e.tenant_id.as_deref() == Some(tenant_id))
+            .cloned()
+            .collect();
+        let total = matching.len();
+        Ok((matching.into_iter().take(cap).collect(), total))
+    }
+
     fn push_event(&mut self, ev: HiveEvent) {
         if self.events.len() >= MAX_BUFFERED_EVENTS {
             let overflow = self.events.len() + 1 - MAX_BUFFERED_EVENTS;
@@ -612,7 +633,8 @@ impl HiveNode {
         }
         node.usage_telemetry = store.load_all_usage_telemetry()?;
         for j in store.load_all_migration_jobs()? {
-            node.migration_jobs.insert(j.job_id.clone(), j);
+            let key = crate::store::migration_job_map_key(&j.tenant_id, &j.job_id);
+            node.migration_jobs.insert(key, j);
         }
         node.migration_reservations = store.load_migration_reservations()?;
         node.mutation_audit = store.load_mutation_audit(None, MAX_INMEM_MUTATION_AUDIT)?;
@@ -1238,7 +1260,8 @@ impl HiveNode {
                 .filter(|e| e.edge_type == EdgeType::Contradicts)
                 .filter_map(|e| self.engrams.get(&e.target_id))
                 .filter(|other| {
-                    other.is_active
+                    other.tenant_id == actor.tenant_id
+                        && other.is_active
                         && !other.quarantined
                         && other.deleted_at.is_none()
                         && !other.provenance.revoked
@@ -1365,12 +1388,12 @@ impl HiveNode {
         }
 
         let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
-        self.enterprise.total_recall_requests =
-            self.enterprise.total_recall_requests.saturating_add(1);
-        if self.enterprise.recent_recall_latencies_ms.len() >= 1024 {
-            self.enterprise.recent_recall_latencies_ms.remove(0);
-        }
-        self.enterprise.recent_recall_latencies_ms.push(latency_ms);
+        // Record global + per-tenant recall metric ONCE inside local_auction (fixes 2x double-count N3).
+        let metric_tenant = query
+            .tenant_id
+            .as_deref()
+            .unwrap_or(crate::enterprise_types::DEFAULT_TENANT_ID);
+        self.record_recall_metric_for_tenant(metric_tenant, latency_ms);
 
         // Feed telemetry into HomeostaticController for live self-reconfiguration
         if let Some(decision) = self.controller.observe_and_reconfigure(TelemetrySample {
@@ -2877,20 +2900,23 @@ impl HiveNode {
                 antibody.pattern_regex
             )));
         }
-        if antibody.origin_node != self.node_id {
-            if let Some(pk) = self.peer_public_keys.get(&antibody.origin_node) {
-                let payload = antibody.canonical_signing_payload();
-                if !ProvenanceSigner::verify_with_public_key(
-                    pk,
-                    &antibody.origin_node,
-                    &payload,
-                    &antibody.signature,
-                ) {
-                    return Err(HiveError::Security(format!(
-                        "invalid Ed25519 antibody signature from peer '{}'",
-                        antibody.origin_node
-                    )));
-                }
+        let verify_pk = if antibody.origin_node == self.node_id {
+            Some(self.signer.public_key_hex().to_string())
+        } else {
+            self.peer_public_keys.get(&antibody.origin_node).cloned()
+        };
+        if let Some(pk) = verify_pk {
+            let payload = antibody.canonical_signing_payload();
+            if !ProvenanceSigner::verify_with_public_key(
+                &pk,
+                &antibody.origin_node,
+                &payload,
+                &antibody.signature,
+            ) {
+                return Err(HiveError::Security(format!(
+                    "invalid Ed25519 antibody signature from origin '{}'",
+                    antibody.origin_node
+                )));
             }
         }
         let added = self
@@ -3095,6 +3121,15 @@ impl HiveNode {
         path: impl AsRef<Path>,
         tenant_id: Option<&str>,
     ) -> HiveResult<usize> {
+        self.import_memory_system_db_for_tenant_by(path, tenant_id, None)
+    }
+
+    pub fn import_memory_system_db_for_tenant_by(
+        &mut self,
+        path: impl AsRef<Path>,
+        tenant_id: Option<&str>,
+        ingested_by: Option<&str>,
+    ) -> HiveResult<usize> {
         let entries = read_memory_system_db(path)?;
         let mut count = 0;
         for entry in entries {
@@ -3119,18 +3154,29 @@ impl HiveNode {
                 }),
                 tenant_id: tenant_id.map(str::to_string),
             })?;
+            let mut needs_persist = false;
+            if let Some(subj) = ingested_by {
+                actor.ingested_by = Some(subj.to_string());
+                if let Some(stored) = self.engrams.get_mut(&actor.id) {
+                    stored.ingested_by = Some(subj.to_string());
+                }
+                needs_persist = true;
+            }
             if !entry.is_active {
                 actor.is_active = false;
                 actor.tier = MemoryTier::Archived;
                 if let Some(stored) = self.engrams.get_mut(&actor.id) {
                     stored.is_active = false;
                     stored.tier = MemoryTier::Archived;
-                    if let Some(store) = &self.store {
-                        store.upsert_engram(stored)?;
-                    }
                 }
                 self.hnsw.remove(&actor.id);
                 self.token_index.remove(&actor.id);
+                needs_persist = true;
+            }
+            if needs_persist {
+                if let (Some(store), Some(stored)) = (&self.store, self.engrams.get(&actor.id)) {
+                    store.upsert_engram(stored)?;
+                }
             }
             count += 1;
         }
@@ -3146,10 +3192,19 @@ impl HiveNode {
         markdown: &str,
         tenant_id: Option<&str>,
     ) -> HiveResult<usize> {
+        self.import_memory_md_for_tenant_by(markdown, tenant_id, None)
+    }
+
+    pub fn import_memory_md_for_tenant_by(
+        &mut self,
+        markdown: &str,
+        tenant_id: Option<&str>,
+        ingested_by: Option<&str>,
+    ) -> HiveResult<usize> {
         let entries = parse_memory_md(markdown);
         let mut count = 0;
         for entry in entries {
-            self.ingest(IngestRequest {
+            let actor = self.ingest(IngestRequest {
                 content: entry.content,
                 abstract_form: None,
                 kind: entry.kind,
@@ -3170,6 +3225,14 @@ impl HiveNode {
                 }),
                 tenant_id: tenant_id.map(str::to_string),
             })?;
+            if let Some(subj) = ingested_by {
+                if let Some(stored) = self.engrams.get_mut(&actor.id) {
+                    stored.ingested_by = Some(subj.to_string());
+                    if let Some(store) = &self.store {
+                        store.upsert_engram(stored)?;
+                    }
+                }
+            }
             count += 1;
         }
         Ok(count)
