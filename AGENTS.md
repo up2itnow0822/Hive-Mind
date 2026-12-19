@@ -27,12 +27,12 @@ HIVE MIND is a **Rust + TypeScript** federated agent-memory and swarm architectu
    - Every allowed or blocked outbound payload must be recorded in the persistent `egress_audit` log.
    - Raw per-memory embeddings must never be transmitted across federated nodes (publish only DP-noised coarse routing centroids in `CoarseRoutingManifest`).
    - External/foraged content must pass through the Rust Guard-Bee Quarantine Gate and land only in `Temp` or corroborated `Short` — never directly into `Medium`, `Long`, or `Perm`.
-4. **Enterprise Identity, Zero Query-String Tokens & Multi-Tenant Boundaries (`v2.0.0`):**
+4. **Enterprise Identity, Zero Query-String Tokens & Multi-Tenant Boundaries (`v2.0.1`):**
    - Never accept or emit credentials in URL query strings (`?token=`, `?api_key=`, `?access_token=`, etc.) — `enterprise_auth_middleware` rejects them with HTTP `401`.
-   - Every new REST or WebSocket route MUST be mapped explicitly in `route_required_permission()` (`crates/hive-node/src/enterprise_api.rs`); unmapped routes are denied fail-closed (`403`).
-   - Tenant-scoped operations MUST enforce `AuthContext::scoped_tenant()` / `write_tenant()` / `ensure_engram_tenant()` across storage, secondary indexes, revocations, exports, consolidation, and WebSocket events.
-   - `enterprise_audit_chain` is strictly append-only (protected by SQLite `BEFORE UPDATE`/`BEFORE DELETE` triggers + SHA-256 chain + Ed25519 signatures + checkpoints).
-   - Organizational learning analytics MUST clamp `k_min >= 5` fail-closed and exclude revoked/deleted memories.
+   - Every new REST or WebSocket route MUST be mapped explicitly in `route_required_permission()` (`crates/hive-node/src/enterprise_api.rs`); unmapped routes are denied fail-closed (`403`). Under `--enterprise-auth`, `--require-peer-auth` is forced `true`, `/v1/status` and `/v1/federation/manifest` are RBAC-gated (not exempt), and OIDC verification fails closed unless `--oidc-issuer-pubkey` is explicitly configured (supporting `--oidc-expected-iss` and `--oidc-expected-aud`).
+   - Tenant-scoped operations MUST enforce `AuthContext::scoped_tenant()` / `write_tenant()` / `ensure_engram_tenant()` across storage, secondary indexes, feedback/mitosis/sleep/forage, revocations, exports, `/metrics`, egress audit, consolidation, and live WebSocket revocation checks (`1008`).
+   - Both `enterprise_audit_chain` and `enterprise_audit_checkpoints` are strictly append-only (protected by SQLite `BEFORE UPDATE`/`BEFORE DELETE` triggers + SHA-256 chain + Ed25519 signatures verified strictly against the node's trusted public key).
+   - Organizational learning analytics MUST clamp `k_min >= 5` fail-closed, derive contributors from server-authenticated `ingested_by` when present, and exclude revoked/deleted memories. Marketplace manifests enforce a canonical scope allowlist and strict 3-segment SemVer 2.0; fleet heartbeats require fresh Ed25519 signatures under `--enterprise-auth`.
 
 ---
 

@@ -236,5 +236,14 @@ describe("HiveMcpServer live JSON-RPC integration against hived", () => {
       integration_id: "claude-code-enterprise",
     });
     expect(installed.enabled).toBe(true);
+
+    // M4: author_agent passed alone without source_id/location MUST be preserved
+    const authorOnly = await callTool(37, "hive_ingest", {
+      content: "Author-only MCP provenance preservation test",
+      tier: "short",
+      author_agent: "specialist-reviewer-9",
+    });
+    const authorDetail = await callTool(38, "hive_inspect", { engram_id: authorOnly.id });
+    expect(authorDetail.summary.provenance.author_agent).toBe("specialist-reviewer-9");
   });
 });

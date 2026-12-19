@@ -22,7 +22,9 @@ pub mod vaccine;
 
 pub use enterprise::{b64url_decode, b64url_encode, compute_audit_entry_hash, ct_eq, OidcJwtClaims};
 pub use enterprise_p2::{
-    fleet_enroll_signing_bytes, fleet_policy_sha256, marketplace_manifest_sha256,
+    fleet_enroll_signing_bytes, fleet_heartbeat_signing_bytes, fleet_policy_sha256,
+    fleet_policy_signing_bytes, marketplace_manifest_sha256, marketplace_manifest_signing_bytes,
+    ALLOWED_MARKETPLACE_SCOPES,
 };
 pub use enterprise_types::{
     default_tenant_id, validate_tenant_id, AuditChainVerificationReport, CreatedApiKeyResponse,
@@ -58,8 +60,9 @@ pub use node::{
 };
 pub use reconfig::{HomeostaticController, IndexStrategy, RuntimeProfile, TelemetrySummary};
 pub use security::{
-    compile_safe_regex, is_overly_broad_regex, validate_outbound_url, DefensiveAntibody,
-    DifferentialPrivacy, ImmuneRegistry, PrivacySentry, PromptInjectionGuard, ProvenanceSigner,
+    compile_safe_regex, is_overly_broad_regex, resolve_and_validate_outbound_url,
+    validate_outbound_url, DefensiveAntibody, DifferentialPrivacy, ImmuneRegistry, PrivacySentry,
+    PromptInjectionGuard, ProvenanceSigner,
 };
 pub use stigmergy::{StigmergyField, WaggleSignal};
 pub use store::{HiveStore, ImportedMemoryEntry};

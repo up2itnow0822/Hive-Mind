@@ -93,6 +93,14 @@ const VALUE_FLAGS = new Set([
   "--status",
   "--privacy-ceiling",
   "--job-id",
+  "--tenant",
+  "--id",
+  "--name",
+  "--role",
+  "--label",
+  "--ttl",
+  "--key-id",
+  "--k-min",
 ]);
 const BOOL_FLAGS = new Set([
   "--quarantine",
@@ -119,13 +127,13 @@ const BOOL_FLAGS = new Set([
 ]);
 const VALID_TIERS = new Set(["archived", "temp", "short", "medium", "long", "perm"]);
 
-interface ParsedCliArgs {
+export interface ParsedCliArgs {
   positional: string[];
   flags: Map<string, string>;
   bools: Set<string>;
 }
 
-function parseCliArgs(args: string[]): ParsedCliArgs {
+export function parseCliArgs(args: string[]): ParsedCliArgs {
   const positional: string[] = [];
   const flags = new Map<string, string>();
   const bools = new Set<string>();
@@ -1175,6 +1183,12 @@ async function main(): Promise<void> {
           console.log(
             JSON.stringify(await entClient.installMarketplaceIntegration({ integration_id: id }), null, 2)
           );
+        } else if (act === "uninstall") {
+          const id = parsed.positional[2] ?? parsed.flags.get("--id");
+          if (!id) throw new Error("Usage: hive enterprise marketplace uninstall <integration_id>");
+          console.log(
+            JSON.stringify(await entClient.uninstallMarketplaceIntegration(id), null, 2)
+          );
         } else if (act === "revoke") {
           const id = parsed.positional[2] ?? parsed.flags.get("--id");
           if (!id) throw new Error("Usage: hive enterprise marketplace revoke <integration_id> [--reason R]");
@@ -1200,7 +1214,7 @@ async function main(): Promise<void> {
     default: {
       console.log(
         [
-          "HIVE MIND CLI (v2.0.0)",
+          "HIVE MIND CLI (v2.0.1)",
           "Commands:",
           "  init [--port 7701] [--no-mcp]                  Start local-only hived & auto-wire AI clients (Claude/Grok/Cursor)",
           "  tour [--auto]                                  Run 60-second interactive first-run walkthrough",
@@ -1230,11 +1244,13 @@ async function main(): Promise<void> {
   }
 }
 
-main().catch((err) => {
-  const msg = err instanceof Error ? err.message : String(err);
-  console.error(`Error: ${msg}`);
-  if (process.env.DEBUG) {
-    console.error(err);
-  }
-  process.exit(1);
-});
+if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))) {
+  main().catch((err) => {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.error(`Error: ${msg}`);
+    if (process.env.DEBUG) {
+      console.error(err);
+    }
+    process.exit(1);
+  });
+}

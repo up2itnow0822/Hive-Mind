@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# HIVE MIND — Fail-Closed Deterministic Installer (v2.0.0)
+# HIVE MIND — Fail-Closed Deterministic Installer (v2.0.1)
 #
 # Recommended failure-propagating version-pinned install:
-#   curl -fsSL https://github.com/up2itnow0822/Hive-Mind/releases/download/v2.0.0/install.sh -o install.sh \
-#     && curl -fsSL https://github.com/up2itnow0822/Hive-Mind/releases/download/v2.0.0/SHA256SUMS.txt -o SHA256SUMS.txt \
+#   curl --proto '=https' --tlsv1.2 -fsSL https://github.com/up2itnow0822/Hive-Mind/releases/download/v2.0.1/install.sh -o install.sh \
+#     && curl --proto '=https' --tlsv1.2 -fsSL https://github.com/up2itnow0822/Hive-Mind/releases/download/v2.0.1/SHA256SUMS.txt -o SHA256SUMS.txt \
 #     && grep " install.sh$" SHA256SUMS.txt | (command -v sha256sum >/dev/null && sha256sum -c - || shasum -a 256 -c -) \
-#     && bash install.sh --version v2.0.0
+#     && bash install.sh --version v2.0.1
 #
 # Options:
 #   --version <vX.Y.Z|latest>   Exact release tag to install (default: latest)
@@ -86,7 +86,7 @@ resolve_release_tag() {
     return 0
   fi
   local tag
-  tag="$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" \
+  tag="$(curl --proto '=https' --tlsv1.2 -fsSL "https://api.github.com/repos/${REPO}/releases/latest" \
     | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
     | head -n 1)"
   if [[ -z "$tag" ]]; then
@@ -211,8 +211,12 @@ install_prebuilt_verified() {
   tmp_dir="$(mktemp -d)"
   trap 'rm -rf "$tmp_dir"' RETURN
 
+  local curl_tls_args=()
+  if [[ "$base_url" == https://* ]]; then
+    curl_tls_args=(--proto '=https' --tlsv1.2)
+  fi
   log "Downloading SHA256SUMS.txt and ${archive} (${tag})..."
-  curl -fsSL "${base_url}/SHA256SUMS.txt" -o "${tmp_dir}/SHA256SUMS.txt" \
+  curl "${curl_tls_args[@]}" -fsSL "${base_url}/SHA256SUMS.txt" -o "${tmp_dir}/SHA256SUMS.txt" \
     || fail "Failed to download ${base_url}/SHA256SUMS.txt (verify tag '${tag}' exists)."
 
   expected="$(awk -v f="$archive" '$2 == f {print $1}' "${tmp_dir}/SHA256SUMS.txt" | head -n 1)"
@@ -220,7 +224,7 @@ install_prebuilt_verified() {
     fail "Archive '${archive}' is missing from ${tag} SHA256SUMS.txt; refusing unverified installation."
   fi
 
-  curl -fsSL "${base_url}/${archive}" -o "${tmp_dir}/${archive}" \
+  curl "${curl_tls_args[@]}" -fsSL "${base_url}/${archive}" -o "${tmp_dir}/${archive}" \
     || fail "Failed to download ${base_url}/${archive}."
 
   actual="$(compute_sha256 "${tmp_dir}/${archive}")"

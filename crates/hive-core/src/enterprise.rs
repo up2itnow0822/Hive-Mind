@@ -116,6 +116,8 @@ pub struct OidcJwtClaims {
     pub nbf: Option<i64>,
     #[serde(default)]
     pub iss: Option<String>,
+    #[serde(default)]
+    pub aud: Option<serde_json::Value>,
 }
 
 /// Computes canonical collision-free SHA-256 digest of an audit chain entry.
@@ -200,7 +202,6 @@ impl HiveNode {
             self.enterprise.fleet_nodes.insert(n.node_id.clone(), n);
         }
         for p in store.load_all_fleet_policies()? {
-            self.enterprise.active_fleet_policy_version = Some(p.version.clone());
             self.enterprise.fleet_policies.insert(p.version.clone(), p);
         }
         for r in store.load_all_fleet_rollouts()? {
@@ -208,6 +209,10 @@ impl HiveNode {
                 .fleet_rollouts
                 .insert(r.rollout_id.clone(), r);
         }
+        // Hydrate active_fleet_policy_version ONLY from durable KV (never overwrite with draft/rolled-back policies!)
+        self.enterprise.active_fleet_policy_version = store
+            .load_enterprise_kv("active_fleet_policy_version")?
+            .filter(|v| !v.is_empty() && self.enterprise.fleet_policies.contains_key(v));
         for m in store.load_all_marketplace_installs()? {
             self.enterprise.marketplace_installs.insert(m.id.clone(), m);
         }
@@ -289,6 +294,68 @@ impl HiveNode {
 
     pub fn set_oidc_issuer_pubkey(&mut self, pubkey_hex: Option<String>) {
         self.enterprise.oidc_issuer_pubkey_hex = pubkey_hex;
+    }
+
+    pub fn set_oidc_expected_iss(&mut self, iss: Option<String>) {
+        self.enterprise.oidc_expected_iss = iss.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    }
+
+    pub fn set_oidc_expected_aud(&mut self, aud: Option<String>) {
+        self.enterprise.oidc_expected_aud = aud.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    }
+
+    pub fn set_marketplace_publisher_pubkey(&mut self, pubkey_hex: Option<String>) {
+        self.enterprise.marketplace_publisher_pubkey_hex =
+            pubkey_hex.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    }
+
+    /// Re-verifies that an already-authenticated principal (e.g. long-lived WebSocket session)
+    /// has not been revoked, expired, or had its tenant deactivated (H-04).
+    pub fn is_principal_still_valid(&self, principal: &EnterprisePrincipal) -> bool {
+        if principal.auth_method == "local_unauth" || principal.auth_method == "static_api_token" {
+            return true;
+        }
+        let now = now_unix_secs();
+        if let Some(exp) = principal.expires_at {
+            if now >= exp {
+                return false;
+            }
+        }
+        if self.ensure_tenant_active(&principal.tenant_id).is_err() {
+            return false;
+        }
+        match principal.auth_method.as_str() {
+            "api_key" => {
+                let Some(kid) = principal.key_id.as_deref() else {
+                    return false;
+                };
+                let Some(rec) = self.enterprise.api_keys_by_id.get(kid) else {
+                    return false;
+                };
+                if rec.revoked_at.is_some()
+                    || self.enterprise.revoked_tokens.contains_key(&rec.key_hash_sha256)
+                {
+                    return false;
+                }
+                if let Some(exp) = rec.expires_at {
+                    if now >= exp {
+                        return false;
+                    }
+                }
+                true
+            }
+            "oidc_jwt" => {
+                let Some(jti) = principal
+                    .token_jti
+                    .as_deref()
+                    .or(principal.key_id.as_deref())
+                else {
+                    return false;
+                };
+                !self.enterprise.revoked_tokens.contains_key(jti.trim())
+            }
+            _ => false,
+        }
     }
 
     pub fn create_enterprise_api_key(
@@ -385,19 +452,25 @@ impl HiveNode {
     }
 
     /// Immediately revokes an enterprise API key in SQLite + RAM (`<1ms`, persistent across restarts).
+    /// Returns uniform `NotFound` (`404`) when a non-cross-tenant caller references another tenant's key ID (L-03).
     pub fn revoke_enterprise_api_key(
         &mut self,
         key_id: &str,
         reason: &str,
         actor: &EnterprisePrincipal,
     ) -> HiveResult<EnterpriseApiKeyRecord> {
+        self.authorize_principal(actor, EnterprisePermission::KeyManage, None)?;
         let existing = self
             .enterprise
             .api_keys_by_id
             .get(key_id)
             .cloned()
             .ok_or_else(|| HiveError::NotFound(format!("enterprise key '{key_id}' not found")))?;
-        self.authorize_principal(actor, EnterprisePermission::KeyManage, Some(&existing.tenant_id))?;
+        if !actor.role.is_cross_tenant() && existing.tenant_id != actor.tenant_id {
+            return Err(HiveError::NotFound(format!(
+                "enterprise key '{key_id}' not found"
+            )));
+        }
         let now = now_unix_secs();
         let mut updated = existing;
         updated.revoked_at = Some(now);
@@ -430,6 +503,7 @@ impl HiveNode {
     }
 
     /// Immediately revokes an OIDC JWT `jti` or token SHA-256 hash.
+    /// Restricted strictly to `FleetAdmin` so single-tenant admins cannot DoS global/cross-tenant tokens (C-03).
     pub fn revoke_enterprise_token(
         &mut self,
         token_id: &str,
@@ -437,6 +511,11 @@ impl HiveNode {
         actor: &EnterprisePrincipal,
     ) -> HiveResult<RevokedTokenRecord> {
         self.authorize_principal(actor, EnterprisePermission::KeyManage, None)?;
+        if !actor.role.is_cross_tenant() {
+            return Err(HiveError::Security(
+                "arbitrary token/jti revocation requires fleet_admin role".into(),
+            ));
+        }
         let tid = token_id.trim();
         if tid.is_empty() {
             return Err(HiveError::InvalidTransition("token_id cannot be empty".into()));
@@ -516,6 +595,8 @@ impl HiveNode {
                 tenant_id: rec.tenant_id.clone(),
                 role: rec.role,
                 auth_method: "api_key".into(),
+                token_jti: None,
+                expires_at: rec.expires_at,
             });
         }
 
@@ -536,11 +617,17 @@ impl HiveNode {
             }
             let sig_hex = hex::encode(&sig_bytes);
             let signing_input = format!("{}.{}", parts[0], parts[1]);
+            // Fail closed: require explicit OIDC issuer public key (never fall back to multi-purpose node signer key) (H-04)
             let pubkey = self
                 .enterprise
                 .oidc_issuer_pubkey_hex
                 .as_deref()
-                .unwrap_or_else(|| self.signer.public_key_hex());
+                .ok_or_else(|| {
+                    HiveError::Security(
+                        "OIDC issuer public key is not configured; JWT authentication is disabled"
+                            .into(),
+                    )
+                })?;
             if !ProvenanceSigner::verify_raw_bytes(pubkey, signing_input.as_bytes(), &sig_hex) {
                 return Err(HiveError::Security("invalid EdDSA JWT signature".into()));
             }
@@ -549,6 +636,23 @@ impl HiveNode {
                 .map_err(|_| HiveError::Security("malformed JWT claims".into()))?;
             if claims.sub.trim().is_empty() || claims.jti.trim().is_empty() {
                 return Err(HiveError::Security("JWT missing sub or jti".into()));
+            }
+            if let Some(expected_iss) = self.enterprise.oidc_expected_iss.as_deref() {
+                if claims.iss.as_deref().map(str::trim) != Some(expected_iss) {
+                    return Err(HiveError::Security("JWT iss claim mismatch".into()));
+                }
+            }
+            if let Some(expected_aud) = self.enterprise.oidc_expected_aud.as_deref() {
+                let aud_ok = match &claims.aud {
+                    Some(serde_json::Value::String(s)) => s.trim() == expected_aud,
+                    Some(serde_json::Value::Array(arr)) => arr
+                        .iter()
+                        .any(|v| v.as_str().map(str::trim) == Some(expected_aud)),
+                    _ => false,
+                };
+                if !aud_ok {
+                    return Err(HiveError::Security("JWT aud claim mismatch".into()));
+                }
             }
             if now >= claims.exp {
                 return Err(HiveError::Security("JWT has expired".into()));
@@ -563,12 +667,15 @@ impl HiveNode {
             }
             let role = EnterpriseRole::from_str_strict(&claims.role)?;
             let tid = self.ensure_tenant_active(&claims.tenant_id)?;
+            let jti_clean = claims.jti.trim().to_string();
             return Ok(EnterprisePrincipal {
                 subject: claims.sub,
-                key_id: Some(claims.jti),
+                key_id: Some(jti_clean.clone()),
                 tenant_id: tid,
                 role,
                 auth_method: "oidc_jwt".into(),
+                token_jti: Some(jti_clean),
+                expires_at: Some(claims.exp),
             });
         }
 
@@ -721,6 +828,11 @@ impl HiveNode {
         actor: &EnterprisePrincipal,
     ) -> HiveResult<EnterpriseAuditCheckpoint> {
         self.authorize_principal(actor, EnterprisePermission::AuditVerify, None)?;
+        if !actor.role.is_cross_tenant() {
+            return Err(HiveError::Security(
+                "creating global audit checkpoints requires fleet_admin role".into(),
+            ));
+        }
         let all = if let Some(store) = self.store.as_ref() {
             store.load_all_enterprise_audit()?
         } else {
@@ -818,8 +930,15 @@ impl HiveNode {
                 &cp.tip_hash,
                 cp.created_at,
             );
+            // Anchor strictly to the node's trusted Ed25519 pubkey — NEVER trust untrusted DB signer_pubkey! (H6/H-02)
+            if cp.signer_pubkey != pubkey {
+                errors.push(format!(
+                    "checkpoint '{}' signer_pubkey mismatch (stored {} != trusted node key {})",
+                    cp.checkpoint_id, cp.signer_pubkey, pubkey
+                ));
+            }
             if !ProvenanceSigner::verify_raw_bytes(
-                &cp.signer_pubkey,
+                pubkey,
                 &signing_bytes,
                 &cp.ed25519_sig,
             ) {
@@ -857,11 +976,63 @@ impl HiveNode {
         })
     }
 
+    /// Tenant-aware audit chain verification wrapper (M-06): verifies the complete underlying
+    /// cryptographic chain, then scopes returned operational metadata for non-cross-tenant roles.
+    pub fn verify_enterprise_audit_chain_for_principal(
+        &self,
+        actor: &EnterprisePrincipal,
+    ) -> HiveResult<AuditChainVerificationReport> {
+        self.authorize_principal(actor, EnterprisePermission::AuditVerify, None)?;
+        let full = self.verify_enterprise_audit_chain()?;
+        if actor.role.is_cross_tenant() {
+            return Ok(full);
+        }
+        let entries = if let Some(store) = self.store.as_ref() {
+            store.load_all_enterprise_audit()?
+        } else {
+            self.enterprise.audit_chain_cache.clone()
+        };
+        let tenant_entries: Vec<&EnterpriseAuditEntry> = entries
+            .iter()
+            .filter(|e| e.tenant_id == actor.tenant_id)
+            .collect();
+        let tenant_latest_seq = tenant_entries.last().map(|e| e.seq).unwrap_or(0);
+        let tenant_tip_hash = tenant_entries
+            .last()
+            .map(|e| e.entry_hash.clone())
+            .unwrap_or_else(|| "0".repeat(64));
+        let sanitized_errors = if full.errors.is_empty() {
+            Vec::new()
+        } else {
+            vec![format!(
+                "audit chain integrity verification failed ({} violation(s) detected; contact fleet_admin)",
+                full.errors.len()
+            )]
+        };
+        Ok(AuditChainVerificationReport {
+            verified: full.verified,
+            entries_checked: tenant_entries.len(),
+            checkpoints_checked: full.checkpoints_checked,
+            latest_seq: tenant_latest_seq,
+            tip_hash: tenant_tip_hash,
+            signer_pubkey: full.signer_pubkey,
+            errors: sanitized_errors,
+        })
+    }
+
     /// Probes SQLite `BEFORE UPDATE` and `BEFORE DELETE` immutability triggers on `enterprise_audit_chain`.
     pub fn probe_audit_chain_sql_immutability(&self) -> (bool, bool) {
         self.store
             .as_ref()
             .map(|s| s.probe_audit_chain_sql_immutability())
+            .unwrap_or((false, false))
+    }
+
+    /// Probes SQLite `BEFORE UPDATE` and `BEFORE DELETE` immutability triggers on `enterprise_audit_checkpoints`.
+    pub fn probe_audit_checkpoints_sql_immutability(&self) -> (bool, bool) {
+        self.store
+            .as_ref()
+            .map(|s| s.probe_audit_checkpoints_sql_immutability())
             .unwrap_or((false, false))
     }
 }

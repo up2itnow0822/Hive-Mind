@@ -185,9 +185,13 @@ impl HiveNode {
             .map(Self::engram_to_summary)
             .collect();
         let returned = items.len();
+        let total_in_store = match filter.tenant_id.as_deref() {
+            Some(tid) => self.engrams.values().filter(|e| e.tenant_id == tid).count(),
+            None => self.engrams.len(),
+        };
         Ok(EngramListPage {
             total_matching,
-            total_in_store: self.engrams.len(),
+            total_in_store,
             limit,
             offset,
             has_more: offset.saturating_add(returned) < total_matching,
@@ -238,9 +242,15 @@ impl HiveNode {
         let mut dependencies: Vec<EngramDependencyRef> = actor
             .edges
             .iter()
-            .map(|ed| {
+            .filter_map(|ed| {
                 let target = self.engrams.get(&ed.target_id);
-                EngramDependencyRef {
+                // Strictly block cross-tenant dependency hydration (C2/C-01)
+                if let Some(t) = target {
+                    if t.tenant_id != actor.tenant_id {
+                        return None;
+                    }
+                }
+                Some(EngramDependencyRef {
                     direction: "outgoing".to_string(),
                     engram_id: ed.target_id.clone(),
                     edge_type: ed.edge_type,
@@ -248,11 +258,15 @@ impl HiveNode {
                     content_preview: target
                         .map(|t| t.content.chars().take(120).collect())
                         .unwrap_or_else(|| "[missing target]".into()),
-                }
+                })
             })
             .collect();
 
-        for other in self.engrams.values().filter(|o| o.id != id) {
+        for other in self
+            .engrams
+            .values()
+            .filter(|o| o.id != id && o.tenant_id == actor.tenant_id)
+        {
             if let Some(ed) = other.edges.iter().find(|ed| ed.target_id == id) {
                 dependencies.push(EngramDependencyRef {
                     direction: "incoming".to_string(),
@@ -272,9 +286,10 @@ impl HiveNode {
             .contradictions
             .values()
             .filter(|c| {
-                c.engram_a_id == id
-                    || c.engram_b_id == id
-                    || c.merged_engram_id.as_deref() == Some(id)
+                c.tenant_id == actor.tenant_id
+                    && (c.engram_a_id == id
+                        || c.engram_b_id == id
+                        || c.merged_engram_id.as_deref() == Some(id))
             })
             .cloned()
             .collect();
@@ -798,12 +813,22 @@ impl HiveNode {
             })
             .map(|c| ContradictionSideBySide {
                 resolution: c.clone(),
-                engram_a: self.engrams.get(&c.engram_a_id).map(Self::engram_to_summary),
-                engram_b: self.engrams.get(&c.engram_b_id).map(Self::engram_to_summary),
+                // Defense-in-depth: NEVER hydrate cross-tenant engrams into contradiction summaries (C3/C-01)
+                engram_a: self
+                    .engrams
+                    .get(&c.engram_a_id)
+                    .filter(|e| e.tenant_id == c.tenant_id)
+                    .map(Self::engram_to_summary),
+                engram_b: self
+                    .engrams
+                    .get(&c.engram_b_id)
+                    .filter(|e| e.tenant_id == c.tenant_id)
+                    .map(Self::engram_to_summary),
                 merged_engram: c
                     .merged_engram_id
                     .as_deref()
                     .and_then(|mid| self.engrams.get(mid))
+                    .filter(|e| e.tenant_id == c.tenant_id)
                     .map(Self::engram_to_summary),
             })
             .collect();
@@ -870,6 +895,16 @@ impl HiveNode {
             .get(id)
             .cloned()
             .ok_or_else(|| HiveError::NotFound(id.to_string()))?;
+        // Defense-in-depth: fail closed if either referenced engram belongs to a different tenant (C3/C-01)
+        for eid in [&existing.engram_a_id, &existing.engram_b_id] {
+            if let Some(e) = self.engrams.get(eid) {
+                if e.tenant_id != existing.tenant_id {
+                    return Err(HiveError::Security(format!(
+                        "cross-tenant contradiction mutation refused for engram '{eid}'"
+                    )));
+                }
+            }
+        }
         let now = now_unix_secs();
         let actor_name = req
             .actor
@@ -1174,12 +1209,10 @@ impl HiveNode {
         }
     }
 
+    /// Collision-free injective map key `(tenant_id, source_id)` using explicit tenant length prefix (H3/H-05).
+    /// Unconditionally prefixes ALL tenants including `"default"` so no `source_id` can collide across tenants.
     pub(crate) fn revocation_map_key(tenant_id: &str, source_id: &str) -> String {
-        if tenant_id == crate::enterprise_types::DEFAULT_TENANT_ID {
-            source_id.to_string()
-        } else {
-            format!("tenant:{tenant_id}::{source_id}")
-        }
+        format!("{}:{tenant_id}:{source_id}", tenant_id.len())
     }
 
     pub fn engram_belongs_to_tenant(&self, engram_id: &str, tenant_id: &str) -> bool {
@@ -2008,6 +2041,12 @@ impl HiveNode {
 
         let (job_id, mut job, is_resuming) = if let Some(rid) = resume_requested {
             if let Some(existing) = self.migration_jobs.get(rid).cloned() {
+                // Check tenant ownership FIRST and return uniform NotFound without leaking job metadata/SHA-256 (H-05)
+                if existing.tenant_id != import_tenant {
+                    return Err(HiveError::NotFound(format!(
+                        "migration job '{rid}' not found"
+                    )));
+                }
                 if existing.status != "in_progress" {
                     return Err(HiveError::InvalidTransition(format!(
                         "cannot resume migration job '{rid}' in status '{}' (must be 'in_progress')",
@@ -2041,12 +2080,6 @@ impl HiveNode {
                     return Err(HiveError::Security(format!(
                         "resume_job_id '{rid}' total_records mismatch: job={}, payload={total_records}",
                         existing.total_records
-                    )));
-                }
-                if existing.tenant_id != import_tenant {
-                    return Err(HiveError::Security(format!(
-                        "resume_job_id '{rid}' belongs to tenant '{}', cannot resume from tenant '{import_tenant}'",
-                        existing.tenant_id
                     )));
                 }
                 (rid.to_string(), existing, true)
@@ -2230,8 +2263,11 @@ impl HiveNode {
                 } else {
                     item.provenance.content_digest.clone()
                 };
+                // Scope duplicate detection strictly to `import_tenant` (eliminates cross-tenant existence oracle, C3/H-05)
                 let is_existing_identical_dup = self.engrams.get(raw_id).is_some_and(|ex| {
-                    ex.deleted_at.is_none() && ex.provenance.content_digest == digest
+                    ex.tenant_id == import_tenant
+                        && ex.deleted_at.is_none()
+                        && ex.provenance.content_digest == digest
                 });
                 let assigned = if is_existing_identical_dup {
                     raw_id.to_string()
@@ -2266,7 +2302,7 @@ impl HiveNode {
             } else {
                 self.engrams
                     .values()
-                    .filter(|e| e.deleted_at.is_none())
+                    .filter(|e| e.tenant_id == import_tenant && e.deleted_at.is_none())
                     .map(|e| {
                         (
                             e.provenance.content_digest.clone(),
@@ -2367,10 +2403,11 @@ impl HiveNode {
             };
             let dup_key = (digest.clone(), item.provenance.source_id.clone());
             let exact_id_dup = !raw_id.is_empty()
-                && self
-                    .engrams
-                    .get(&raw_id)
-                    .is_some_and(|ex| ex.deleted_at.is_none() && ex.provenance.content_digest == digest);
+                && self.engrams.get(&raw_id).is_some_and(|ex| {
+                    ex.tenant_id == import_tenant
+                        && ex.deleted_at.is_none()
+                        && ex.provenance.content_digest == digest
+                });
             let external_dup = req.format != MigrationFormat::HivePortableV1
                 && existing_digest_keys.contains(&dup_key);
             if exact_id_dup || external_dup {
@@ -2476,6 +2513,16 @@ impl HiveNode {
             actor.superseded_by = item
                 .superseded_by
                 .map(|sup| complete_id_map.get(&sup).cloned().unwrap_or(sup));
+            // Enforce tenant ownership on superseded_by (C-01)
+            if let Some(ref sup_id) = actor.superseded_by {
+                if let Some(target) = self.engrams.get(sup_id) {
+                    if target.tenant_id != import_tenant {
+                        return Err(HiveError::Security(format!(
+                            "cross-tenant superseded_by reference '{sup_id}' rejected during migration import"
+                        )));
+                    }
+                }
+            }
             actor.created_at = item.created_at;
             actor.last_activated_at = item.last_activated_at;
             actor.last_tier_change_at = item.last_tier_change_at;
@@ -2490,18 +2537,23 @@ impl HiveNode {
                     *pid = mapped.clone();
                 }
             }
-            // EXACT lossless edge restoration (B02): preserve exact target_id, edge_type,
-            // weight (including weak < 0.08 edges), and historical updated_at timestamp!
-            actor.edges = item
-                .edges
-                .into_iter()
-                .map(|mut ed| {
-                    if let Some(mapped) = complete_id_map.get(&ed.target_id) {
-                        ed.target_id = mapped.clone();
+            // EXACT lossless edge restoration (B02) + strict cross-tenant edge blocking across ALL EdgeTypes (C-01)
+            let mut restored_edges = Vec::with_capacity(item.edges.len());
+            for mut ed in item.edges {
+                if let Some(mapped) = complete_id_map.get(&ed.target_id) {
+                    ed.target_id = mapped.clone();
+                }
+                if let Some(target) = self.engrams.get(&ed.target_id) {
+                    if target.tenant_id != import_tenant {
+                        return Err(HiveError::Security(format!(
+                            "cross-tenant edge target '{}' rejected during migration import",
+                            ed.target_id
+                        )));
                     }
-                    ed
-                })
-                .collect();
+                }
+                restored_edges.push(ed);
+            }
+            actor.edges = restored_edges;
 
             batch_imported_ids.push(assigned_id.clone());
             job.imported_engram_ids.push(assigned_id);
@@ -2513,6 +2565,13 @@ impl HiveNode {
         if !req.dry_run && completed {
             let batch_id_set: HashSet<&str> =
                 batch_imported_ids.iter().map(|s| s.as_str()).collect();
+            let belongs_to_import_tenant = |eid: &str| -> bool {
+                batch_id_set.contains(eid)
+                    || self
+                        .engrams
+                        .get(eid)
+                        .is_some_and(|e| e.tenant_id == import_tenant)
+            };
             for mut c in parsed.contradictions {
                 if contradiction_contains_credential(&c)? {
                     job.rejected_secrets_or_revoked += 1;
@@ -2523,6 +2582,8 @@ impl HiveNode {
                     });
                     continue;
                 }
+                // Always force imported contradiction into `import_tenant` (C3/C-01)
+                c.tenant_id = import_tenant.clone();
                 c.engram_a_id = complete_id_map
                     .get(&c.engram_a_id)
                     .cloned()
@@ -2565,11 +2626,35 @@ impl HiveNode {
                         );
                     }
                 }
-                let a_present = self.engrams.contains_key(&c.engram_a_id)
-                    || batch_id_set.contains(c.engram_a_id.as_str());
-                let b_present = self.engrams.contains_key(&c.engram_b_id)
-                    || batch_id_set.contains(c.engram_b_id.as_str());
-                if a_present && b_present && !self.contradictions.contains_key(&c.id) {
+                let a_owned = belongs_to_import_tenant(&c.engram_a_id);
+                let b_owned = belongs_to_import_tenant(&c.engram_b_id);
+                let win_owned = c
+                    .winning_engram_id
+                    .as_deref()
+                    .is_none_or(&belongs_to_import_tenant);
+                let merged_owned = c
+                    .merged_engram_id
+                    .as_deref()
+                    .is_none_or(&belongs_to_import_tenant);
+                if !a_owned || !b_owned || !win_owned || !merged_owned {
+                    let cross_tenant_ref = [&c.engram_a_id, &c.engram_b_id]
+                        .into_iter()
+                        .chain(c.winning_engram_id.iter())
+                        .chain(c.merged_engram_id.iter())
+                        .any(|eid| {
+                            self.engrams
+                                .get(eid)
+                                .is_some_and(|e| e.tenant_id != import_tenant)
+                        });
+                    if cross_tenant_ref {
+                        return Err(HiveError::Security(format!(
+                            "cross-tenant contradiction reference rejected for conflict '{}'",
+                            c.id
+                        )));
+                    }
+                    continue;
+                }
+                if !self.contradictions.contains_key(&c.id) {
                     job.imported_contradiction_ids.push(c.id.clone());
                     job.contradiction_count += 1;
                     pending_contradictions.push(c);

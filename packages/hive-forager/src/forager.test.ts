@@ -4,6 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { HiveClient } from "@hive-mind/sdk";
 import { ForagerCoordinator } from "./coordinator.js";
+import { assertSafePublicUrl } from "./forager.js";
 import { MockWebNetwork } from "./mockWeb.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -80,5 +81,10 @@ describe("ForagerCoordinator swarm + Waggle Dance + Rust Guard-Bee quarantine", 
     // Immune registry logged defensive antibodies for blocked injection traps
     const antibodies = await client.listAntibodies();
     expect(antibodies.length).toBeGreaterThanOrEqual(4);
+
+    // M-04: SSRF guard unconditionally blocks AWS IPv6 IMDS, NAT64, and IPv4-compat metadata even with allowPrivateNet=true
+    expect(await assertSafePublicUrl("http://[fd00:ec2::254]/latest/meta-data", true)).toBeNull();
+    expect(await assertSafePublicUrl("http://[64:ff9b::169.254.169.254]/latest/meta-data", true)).toBeNull();
+    expect(await assertSafePublicUrl("http://[::169.254.169.254]/latest/meta-data", true)).toBeNull();
   });
 });

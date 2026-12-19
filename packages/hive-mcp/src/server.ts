@@ -409,7 +409,7 @@ export class HiveMcpServer {
               },
               serverInfo: {
                 name: "hive-mind-mcp",
-                version: "2.0.0",
+                version: "2.0.1",
               },
             },
           };
@@ -501,6 +501,7 @@ export class HiveMcpServer {
           typeof args.source_id === "string" ||
           typeof args.source_type === "string" ||
           typeof args.location === "string" ||
+          typeof args.author_agent === "string" ||
           Array.isArray(args.derived_from_ids);
         return this.client.ingest({
           content: String(args.content ?? ""),

@@ -13,6 +13,22 @@ use crate::node::HiveNode;
 use crate::security::ProvenanceSigner;
 use crate::types::{now_unix_secs, FederationMode, HiveError, HiveResult, MemoryTier, PrivacyTier};
 
+/// Strict canonical least-privilege scope allowlist for signed commercial marketplace integrations (H4/M-02).
+/// Wildcards (`*`) and administrative/security/cross-tenant capabilities are unconditionally forbidden.
+pub const ALLOWED_MARKETPLACE_SCOPES: &[&str] = &[
+    "status:read",
+    "engram:read",
+    "engram:write",
+    "recall:read",
+    "contradiction:read",
+    "provenance:read",
+    "roi:read",
+    "roi:write",
+    "migrate:execute",
+    "analytics:read",
+    "metrics:read",
+];
+
 /// Canonical signing bytes for Ed25519 fleet node enrollment verification.
 pub fn fleet_enroll_signing_bytes(
     node_id: &str,
@@ -26,6 +42,59 @@ pub fn fleet_enroll_signing_bytes(
         tenant_id,
         pubkey_hex,
         enrolled_at,
+    ]))
+    .unwrap_or_default()
+}
+
+/// Canonical signing bytes for Ed25519 fleet node heartbeat verification (M-01).
+pub fn fleet_heartbeat_signing_bytes(
+    node_id: &str,
+    applied_policy_version: Option<&str>,
+    applied_policy_sha256: Option<&str>,
+    engram_count: u64,
+    timestamp: i64,
+) -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!([
+        "hive-fleet-heartbeat-v2",
+        node_id,
+        applied_policy_version,
+        applied_policy_sha256,
+        engram_count,
+        timestamp,
+    ]))
+    .unwrap_or_default()
+}
+
+/// Canonical signing bytes for signed fleet policies (covers SHA-256 + metadata) (M-01).
+pub fn fleet_policy_signing_bytes(
+    version: &str,
+    policy_sha256: &str,
+    created_at: i64,
+    created_by: &str,
+) -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!([
+        "hive-fleet-policy-sig-v2",
+        version,
+        policy_sha256,
+        created_at,
+        created_by,
+    ]))
+    .unwrap_or_default()
+}
+
+/// Domain-separated signing bytes for signed commercial marketplace manifests (M-02).
+pub fn marketplace_manifest_signing_bytes(
+    manifest_sha256: &str,
+    id: &str,
+    version: &str,
+    publisher: &str,
+) -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!([
+        "hive-marketplace-sig-v2",
+        manifest_sha256,
+        id,
+        version,
+        publisher,
     ]))
     .unwrap_or_default()
 }
@@ -80,13 +149,42 @@ pub fn marketplace_manifest_sha256(
     hex::encode(h.finalize())
 }
 
-fn parse_semver(v: &str) -> Option<(u64, u64, u64)> {
+/// Strict SemVer 2.0 parser (`MAJOR.MINOR.PATCH[-prerelease][+build]`).
+/// Rejects malformed or extra-segment strings (e.g. `2.0.0.1`), strips `+build` metadata,
+/// and orders pre-release versions strictly below release (`(maj, min, pat, is_stable)`).
+fn parse_semver(v: &str) -> Option<(u64, u64, u64, bool)> {
     let clean = v.trim().trim_start_matches('v');
-    let mut parts = clean.split('.');
-    let major = parts.next()?.parse().ok()?;
-    let minor = parts.next()?.parse().ok()?;
-    let patch = parts.next()?.split('-').next()?.parse().ok()?;
-    Some((major, minor, patch))
+    if clean.is_empty() {
+        return None;
+    }
+    let without_build = clean.split('+').next()?;
+    let (core, has_prerelease) = match without_build.split_once('-') {
+        Some((c, pre)) => {
+            if pre.is_empty() {
+                return None;
+            }
+            (c, true)
+        }
+        None => (without_build, false),
+    };
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch = parts.next()?.parse::<u64>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch, !has_prerelease))
+}
+
+fn validate_marketplace_scope(raw: &str, integration_id: &str) -> HiveResult<String> {
+    let norm = raw.trim().to_ascii_lowercase();
+    if norm.is_empty() || norm.contains('*') || !ALLOWED_MARKETPLACE_SCOPES.contains(&norm.as_str()) {
+        return Err(HiveError::Security(format!(
+            "over-broad or disallowed scope '{raw}' forbidden for least-privilege marketplace integration '{integration_id}'"
+        )));
+    }
+    Ok(norm)
 }
 
 impl HiveNode {
@@ -94,7 +192,8 @@ impl HiveNode {
     // P2.1: Managed Fleet Administration (1,000+ Node Scale)
     // =====================================================================
 
-    /// Enrolls a fleet node after verifying its Ed25519 self-signature fail-closed.
+    /// Enrolls a fleet node after verifying its Ed25519 self-signature, timestamp freshness (`<= 300s`),
+    /// and non-overwrite key protection fail-closed (M-01).
     pub fn enroll_fleet_node(
         &mut self,
         req: FleetEnrollRequest,
@@ -103,6 +202,13 @@ impl HiveNode {
         let tid = self.ensure_tenant_active(&req.tenant_id)?;
         self.authorize_principal(actor, EnterprisePermission::FleetWrite, Some(&tid))?;
         let nid = validate_tenant_id(&req.node_id)?;
+        let now = now_unix_secs();
+        if (now - req.enrolled_at).abs() > 300 {
+            return Err(HiveError::Security(format!(
+                "fleet node '{nid}' enrollment timestamp {} outside fresh ±300s window",
+                req.enrolled_at
+            )));
+        }
         let signing_bytes =
             fleet_enroll_signing_bytes(&nid, &tid, &req.pubkey_hex, req.enrolled_at);
         if !ProvenanceSigner::verify_raw_bytes(
@@ -120,8 +226,12 @@ impl HiveNode {
                     "fleet node '{nid}' is revoked and cannot re-enroll"
                 )));
             }
+            if existing.pubkey_hex != req.pubkey_hex || existing.tenant_id != tid {
+                return Err(HiveError::Security(format!(
+                    "fleet node '{nid}' is already enrolled under a different key or tenant; revoke first to rotate"
+                )));
+            }
         }
-        let now = now_unix_secs();
         let rec = FleetNodeRecord {
             node_id: nid.clone(),
             tenant_id: tid.clone(),
@@ -143,12 +253,16 @@ impl HiveNode {
         Ok(rec)
     }
 
-    /// Processes a fleet node heartbeat; fails closed for unknown or revoked nodes.
-    pub fn fleet_heartbeat(
+    /// Processes a fleet node heartbeat; fails closed for unknown/revoked nodes, enforces Ed25519
+    /// node signature when `require_sig` is true (or signature is supplied), rejects future-forged
+    /// timestamps on authenticated HTTP heartbeats, and returns uniform `404` across tenants (M-01/L-03).
+    pub fn fleet_heartbeat_checked(
         &mut self,
         req: FleetHeartbeatRequest,
         actor: &EnterprisePrincipal,
+        require_sig: bool,
     ) -> HiveResult<FleetNodeRecord> {
+        self.authorize_principal(actor, EnterprisePermission::FleetWrite, None)?;
         let nid = req.node_id.trim();
         let existing = self
             .enterprise
@@ -156,15 +270,62 @@ impl HiveNode {
             .get(nid)
             .cloned()
             .ok_or_else(|| HiveError::NotFound(format!("fleet node '{nid}' is not enrolled")))?;
-        self.authorize_principal(actor, EnterprisePermission::FleetWrite, Some(&existing.tenant_id))?;
+        if !actor.role.is_cross_tenant() && existing.tenant_id != actor.tenant_id {
+            return Err(HiveError::NotFound(format!(
+                "fleet node '{nid}' is not enrolled"
+            )));
+        }
         if existing.status == FleetNodeStatus::Revoked || existing.revoked_at.is_some() {
             return Err(HiveError::Security(format!(
                 "fleet node '{nid}' is revoked; heartbeat and policy sync rejected"
             )));
         }
-        let now = req.timestamp.unwrap_or_else(now_unix_secs);
+        let server_now = now_unix_secs();
+        let ts = if require_sig {
+            let client_ts = req.timestamp.unwrap_or(server_now);
+            if client_ts > server_now + 60 || server_now - client_ts > 300 {
+                return Err(HiveError::Security(format!(
+                    "fleet node '{nid}' heartbeat timestamp {client_ts} outside allowed skew window"
+                )));
+            }
+            let sig_hex = req.heartbeat_sig_hex.as_deref().ok_or_else(|| {
+                HiveError::Security(format!(
+                    "fleet node '{nid}' heartbeat missing required Ed25519 heartbeat_sig_hex"
+                ))
+            })?;
+            let hb_bytes = fleet_heartbeat_signing_bytes(
+                nid,
+                req.applied_policy_version.as_deref(),
+                req.applied_policy_sha256.as_deref(),
+                req.engram_count,
+                client_ts,
+            );
+            if !ProvenanceSigner::verify_raw_bytes(&existing.pubkey_hex, &hb_bytes, sig_hex) {
+                return Err(HiveError::Security(format!(
+                    "fleet node '{nid}' heartbeat Ed25519 signature verification failed"
+                )));
+            }
+            server_now
+        } else {
+            if let Some(sig_hex) = req.heartbeat_sig_hex.as_deref() {
+                let sig_ts = req.timestamp.unwrap_or(server_now);
+                let hb_bytes = fleet_heartbeat_signing_bytes(
+                    nid,
+                    req.applied_policy_version.as_deref(),
+                    req.applied_policy_sha256.as_deref(),
+                    req.engram_count,
+                    sig_ts,
+                );
+                if !ProvenanceSigner::verify_raw_bytes(&existing.pubkey_hex, &hb_bytes, sig_hex) {
+                    return Err(HiveError::Security(format!(
+                        "fleet node '{nid}' heartbeat Ed25519 signature verification failed"
+                    )));
+                }
+            }
+            req.timestamp.unwrap_or(server_now).min(server_now + 60)
+        };
         let mut updated = existing;
-        updated.last_heartbeat_at = now;
+        updated.last_heartbeat_at = ts;
         updated.applied_policy_version = req.applied_policy_version;
         updated.applied_policy_sha256 = req.applied_policy_sha256;
         updated.engram_count = req.engram_count;
@@ -192,6 +353,15 @@ impl HiveNode {
         Ok(updated)
     }
 
+    /// Convenience wrapper for internal/unit callers (verifies signature whenever supplied).
+    pub fn fleet_heartbeat(
+        &mut self,
+        req: FleetHeartbeatRequest,
+        actor: &EnterprisePrincipal,
+    ) -> HiveResult<FleetNodeRecord> {
+        self.fleet_heartbeat_checked(req, actor, false)
+    }
+
     pub fn publish_fleet_policy(
         &mut self,
         version: &str,
@@ -203,6 +373,7 @@ impl HiveNode {
     ) -> HiveResult<FleetPolicyBundle> {
         self.authorize_principal(actor, EnterprisePermission::FleetWrite, None)?;
         let ver = validate_tenant_id(version)?;
+        let created_at = now_unix_secs();
         let sha = fleet_policy_sha256(
             &ver,
             federation_mode,
@@ -210,14 +381,15 @@ impl HiveNode {
             require_peer_auth,
             max_ttl_days,
         );
-        let sig = self.signer.sign_raw_bytes(sha.as_bytes());
+        let sig_bytes = fleet_policy_signing_bytes(&ver, &sha, created_at, &actor.subject);
+        let sig = self.signer.sign_raw_bytes(&sig_bytes);
         let bundle = FleetPolicyBundle {
             version: ver.clone(),
             federation_mode,
             privacy_ceiling,
             require_peer_auth,
             max_ttl_days,
-            created_at: now_unix_secs(),
+            created_at,
             created_by: actor.subject.clone(),
             policy_sha256: sha,
             signer_pubkey: self.signer.public_key_hex().to_string(),
@@ -241,6 +413,43 @@ impl HiveNode {
         Ok(bundle)
     }
 
+    /// Verifies a fleet policy bundle's Ed25519 signature against this node's trusted key (M-01).
+    pub fn verify_fleet_policy(&self, bundle: &FleetPolicyBundle) -> HiveResult<()> {
+        let trusted_pub = self.signer.public_key_hex();
+        if bundle.signer_pubkey != trusted_pub {
+            return Err(HiveError::Security(format!(
+                "fleet policy '{}' signer_pubkey mismatch",
+                bundle.version
+            )));
+        }
+        let expected_sha = fleet_policy_sha256(
+            &bundle.version,
+            bundle.federation_mode,
+            bundle.privacy_ceiling,
+            bundle.require_peer_auth,
+            bundle.max_ttl_days,
+        );
+        if bundle.policy_sha256 != expected_sha {
+            return Err(HiveError::Security(format!(
+                "fleet policy '{}' sha256 mismatch",
+                bundle.version
+            )));
+        }
+        let sig_bytes = fleet_policy_signing_bytes(
+            &bundle.version,
+            &bundle.policy_sha256,
+            bundle.created_at,
+            &bundle.created_by,
+        );
+        if !ProvenanceSigner::verify_raw_bytes(trusted_pub, &sig_bytes, &bundle.ed25519_sig) {
+            return Err(HiveError::Security(format!(
+                "fleet policy '{}' Ed25519 signature verification failed",
+                bundle.version
+            )));
+        }
+        Ok(())
+    }
+
     /// Starts or updates a staged rollout (`Canary` 5% -> `Wave` 25% -> `Full` 100%) or `RolledBack`.
     pub fn apply_fleet_rollout(
         &mut self,
@@ -250,15 +459,15 @@ impl HiveNode {
         actor: &EnterprisePrincipal,
     ) -> HiveResult<FleetRolloutPlan> {
         self.authorize_principal(actor, EnterprisePermission::FleetWrite, None)?;
-        if !self
+        let target_bundle = self
             .enterprise
             .fleet_policies
-            .contains_key(target_policy_version)
-        {
-            return Err(HiveError::NotFound(format!(
-                "fleet policy '{target_policy_version}' not found"
-            )));
-        }
+            .get(target_policy_version)
+            .cloned()
+            .ok_or_else(|| {
+                HiveError::NotFound(format!("fleet policy '{target_policy_version}' not found"))
+            })?;
+        self.verify_fleet_policy(&target_bundle)?;
         let rid = rollout_id
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
@@ -291,6 +500,9 @@ impl HiveNode {
         } else {
             target_policy_version.to_string()
         };
+        if let Some(eff_bundle) = self.enterprise.fleet_policies.get(&effective_ver).cloned() {
+            self.verify_fleet_policy(&eff_bundle)?;
+        }
         let target_node_ids: Vec<String> = active_ids.into_iter().take(count).collect();
         for nid in &target_node_ids {
             if let Some(node) = self.enterprise.fleet_nodes.get_mut(nid) {
@@ -302,6 +514,9 @@ impl HiveNode {
         }
         if matches!(stage, FleetRolloutStage::Full | FleetRolloutStage::RolledBack) {
             self.enterprise.active_fleet_policy_version = Some(effective_ver.clone());
+            if let Some(store) = self.store.as_ref() {
+                store.save_enterprise_kv("active_fleet_policy_version", &effective_ver)?;
+            }
         }
         let plan = FleetRolloutPlan {
             rollout_id: rid.clone(),
@@ -394,13 +609,18 @@ impl HiveNode {
         reason: &str,
         actor: &EnterprisePrincipal,
     ) -> HiveResult<FleetNodeRecord> {
+        self.authorize_principal(actor, EnterprisePermission::FleetWrite, None)?;
         let existing = self
             .enterprise
             .fleet_nodes
             .get(node_id)
             .cloned()
             .ok_or_else(|| HiveError::NotFound(format!("fleet node '{node_id}' not found")))?;
-        self.authorize_principal(actor, EnterprisePermission::FleetWrite, Some(&existing.tenant_id))?;
+        if !actor.role.is_cross_tenant() && existing.tenant_id != actor.tenant_id {
+            return Err(HiveError::NotFound(format!(
+                "fleet node '{node_id}' not found"
+            )));
+        }
         let mut updated = existing;
         updated.status = FleetNodeStatus::Revoked;
         updated.revoked_at = Some(now_unix_secs());
@@ -487,7 +707,11 @@ impl HiveNode {
                 .map(|s| s.trim().to_ascii_lowercase())
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "general".to_string());
-            let contributor = if !e.provenance.author_agent.trim().is_empty()
+            // Derive contributor strictly from server-authenticated `ingested_by` principal whenever present
+            // (prevents caller-supplied `provenance.author_agent` spoofing to bypass k >= 5) (M-03).
+            let contributor = if let Some(auth_subj) = e.ingested_by.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                auth_subj.to_ascii_lowercase()
+            } else if !e.provenance.author_agent.trim().is_empty()
                 && e.provenance.author_agent != "unknown"
             {
                 e.provenance.author_agent.trim().to_ascii_lowercase()
@@ -646,7 +870,9 @@ impl HiveNode {
                         true,
                         desc,
                     );
-                    let sig = self.signer.sign_raw_bytes(sha.as_bytes());
+                    let sig_bytes =
+                        marketplace_manifest_signing_bytes(&sha, id, ver, pub_name);
+                    let sig = self.signer.sign_raw_bytes(&sig_bytes);
                     MarketplaceIntegrationManifest {
                         id: id.into(),
                         name: name.into(),
@@ -682,7 +908,20 @@ impl HiveNode {
                 m.id
             )));
         }
-        let trusted_pub = self.signer.public_key_hex();
+        if m.required_scopes.is_empty() {
+            return Err(HiveError::Security(format!(
+                "marketplace integration '{}' must declare at least one least-privilege scope",
+                m.id
+            )));
+        }
+        for req_s in &m.required_scopes {
+            validate_marketplace_scope(req_s, &m.id)?;
+        }
+        let trusted_pub = self
+            .enterprise
+            .marketplace_publisher_pubkey_hex
+            .as_deref()
+            .unwrap_or_else(|| self.signer.public_key_hex());
         if m.signer_pubkey != trusted_pub {
             return Err(HiveError::Security(format!(
                 "untrusted marketplace signer_pubkey '{}'",
@@ -705,16 +944,14 @@ impl HiveNode {
                 "marketplace manifest_sha256 mismatch (tampered manifest)".into(),
             ));
         }
-        if !ProvenanceSigner::verify_raw_bytes(
-            trusted_pub,
-            m.manifest_sha256.as_bytes(),
-            &m.ed25519_sig,
-        ) {
+        let sig_bytes =
+            marketplace_manifest_signing_bytes(&m.manifest_sha256, &m.id, &m.version, &m.publisher);
+        if !ProvenanceSigner::verify_raw_bytes(trusted_pub, &sig_bytes, &m.ed25519_sig) {
             return Err(HiveError::Security(
                 "marketplace manifest Ed25519 signature verification failed".into(),
             ));
         }
-        let cur = parse_semver(env!("CARGO_PKG_VERSION")).unwrap_or((2, 0, 0));
+        let cur = parse_semver(env!("CARGO_PKG_VERSION")).unwrap_or((2, 0, 1, true));
         let min_v = parse_semver(&m.min_hive_version).ok_or_else(|| {
             HiveError::InvalidTransition("invalid min_hive_version in manifest".into())
         })?;
@@ -741,12 +978,25 @@ impl HiveNode {
     ) -> HiveResult<InstalledIntegrationRecord> {
         self.authorize_principal(actor, EnterprisePermission::MarketplaceManage, None)?;
         self.verify_marketplace_manifest(&manifest)?;
-        let granted_set: HashSet<String> = granted_scopes
+        let required_set: HashSet<String> = manifest
+            .required_scopes
             .iter()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
-        for req_s in &manifest.required_scopes {
+            .map(|s| validate_marketplace_scope(s, &manifest.id))
+            .collect::<HiveResult<_>>()?;
+        let mut granted_set: HashSet<String> = HashSet::new();
+        // Validate EVERY granted scope against strict least-privilege allowlist BEFORE checking required_set
+        // so wildcard/privileged grants always fail with explicit over-broad rejection (H4/M-02).
+        for raw_g in &granted_scopes {
+            let norm = validate_marketplace_scope(raw_g, &manifest.id)?;
+            if !required_set.contains(&norm) {
+                return Err(HiveError::Security(format!(
+                    "undeclared extra scope '{norm}' forbidden for least-privilege marketplace integration '{}'",
+                    manifest.id
+                )));
+            }
+            granted_set.insert(norm);
+        }
+        for req_s in &required_set {
             if !granted_set.contains(req_s) {
                 return Err(HiveError::Security(format!(
                     "missing required entitlement scope '{req_s}' for integration '{}'",
@@ -754,19 +1004,12 @@ impl HiveNode {
                 )));
             }
         }
-        // Reject wildcard or over-broad admin scope grants on least-privilege integrations
-        for g in &granted_set {
-            if g == "*" || g == "fleet:write" || g == "tenant:manage" || g == "key:manage" {
-                return Err(HiveError::Security(format!(
-                    "over-broad scope '{g}' forbidden for least-privilege marketplace integration '{}'",
-                    manifest.id
-                )));
-            }
-        }
+        let mut sorted_granted: Vec<String> = granted_set.into_iter().collect();
+        sorted_granted.sort();
         let rec = InstalledIntegrationRecord {
             id: manifest.id.clone(),
             version: manifest.version.clone(),
-            granted_scopes: granted_set.into_iter().collect(),
+            granted_scopes: sorted_granted,
             installed_at: now_unix_secs(),
             installed_by: actor.subject.clone(),
             manifest_sha256: manifest.manifest_sha256.clone(),
@@ -865,7 +1108,33 @@ impl HiveNode {
         Ok(rec)
     }
 
+    /// Records per-tenant and global recall request count + latency for tenant-scoped `/metrics` (M2/M-06).
+    pub fn record_recall_metric_for_tenant(&mut self, tenant_id: &str, latency_ms: f64) {
+        self.enterprise.total_recall_requests =
+            self.enterprise.total_recall_requests.saturating_add(1);
+        if self.enterprise.recent_recall_latencies_ms.len() >= 1024 {
+            self.enterprise.recent_recall_latencies_ms.remove(0);
+        }
+        self.enterprise.recent_recall_latencies_ms.push(latency_ms);
+        let cnt = self
+            .enterprise
+            .tenant_recall_requests
+            .entry(tenant_id.to_string())
+            .or_insert(0);
+        *cnt = cnt.saturating_add(1);
+        let t_lats = self
+            .enterprise
+            .tenant_recall_latencies_ms
+            .entry(tenant_id.to_string())
+            .or_default();
+        if t_lats.len() >= 1024 {
+            t_lats.remove(0);
+        }
+        t_lats.push(latency_ms);
+    }
+
     /// Renders Prometheus text exposition (`text/plain; version=0.0.4`) operational metrics.
+    /// Strictly tenant-scoped for non-`FleetAdmin` principals (zero cross-tenant telemetry leakage, M2/M-06).
     pub fn render_prometheus_metrics(&self, actor: &EnterprisePrincipal) -> HiveResult<String> {
         self.authorize_principal(actor, EnterprisePermission::MetricsRead, None)?;
         let cross = actor.role.is_cross_tenant();
@@ -884,7 +1153,24 @@ impl HiveNode {
         } else {
             1
         };
-        let mut lats = self.enterprise.recent_recall_latencies_ms.clone();
+        let recall_requests = if cross {
+            self.enterprise.total_recall_requests
+        } else {
+            self.enterprise
+                .tenant_recall_requests
+                .get(&actor.tenant_id)
+                .copied()
+                .unwrap_or(0)
+        };
+        let mut lats = if cross {
+            self.enterprise.recent_recall_latencies_ms.clone()
+        } else {
+            self.enterprise
+                .tenant_recall_latencies_ms
+                .get(&actor.tenant_id)
+                .cloned()
+                .unwrap_or_default()
+        };
         lats.sort_by(|a, b| a.total_cmp(b));
         let p50 = if lats.is_empty() {
             0.0
@@ -914,15 +1200,17 @@ impl HiveNode {
             .values()
             .filter(|n| (cross || n.tenant_id == actor.tenant_id) && n.status == FleetNodeStatus::Revoked)
             .count();
-        let audit_len = self.enterprise.audit_chain_cache.len();
-        let installed = self
-            .enterprise
-            .marketplace_installs
-            .values()
-            .filter(|m| m.enabled)
-            .count();
+        let audit_len = if cross {
+            self.enterprise.audit_chain_cache.len()
+        } else {
+            self.enterprise
+                .audit_chain_cache
+                .iter()
+                .filter(|e| e.tenant_id == actor.tenant_id)
+                .count()
+        };
 
-        Ok(format!(
+        let mut out = format!(
             "# HELP hive_engrams_total Total stored engrams visible to caller scope.\n\
              # TYPE hive_engrams_total gauge\n\
              hive_engrams_total {total_engrams}\n\
@@ -932,35 +1220,45 @@ impl HiveNode {
              # HELP hive_tenants_total Active enterprise tenants visible to caller scope.\n\
              # TYPE hive_tenants_total gauge\n\
              hive_tenants_total {tenants}\n\
-             # HELP hive_recall_requests_total Cumulative recall requests processed.\n\
+             # HELP hive_recall_requests_total Cumulative recall requests processed in caller scope.\n\
              # TYPE hive_recall_requests_total counter\n\
-             hive_recall_requests_total {}\n\
+             hive_recall_requests_total {recall_requests}\n\
              # HELP hive_recall_latency_ms_p50 Recent recall median latency in milliseconds.\n\
              # TYPE hive_recall_latency_ms_p50 gauge\n\
              hive_recall_latency_ms_p50 {p50:.4}\n\
              # HELP hive_recall_latency_ms_p95 Recent recall p95 latency in milliseconds.\n\
              # TYPE hive_recall_latency_ms_p95 gauge\n\
              hive_recall_latency_ms_p95 {p95:.4}\n\
-             # HELP hive_egress_confirmed_bytes_total Cumulative confirmed outbound egress bytes.\n\
-             # TYPE hive_egress_confirmed_bytes_total counter\n\
-             hive_egress_confirmed_bytes_total {}\n\
-             # HELP hive_audit_chain_length Append-only hash-chained enterprise audit log length.\n\
+             # HELP hive_audit_chain_length Append-only hash-chained enterprise audit log length in caller scope.\n\
              # TYPE hive_audit_chain_length counter\n\
              hive_audit_chain_length {audit_len}\n\
-             # HELP hive_fleet_nodes_online Enrolled online compliant fleet nodes.\n\
+             # HELP hive_fleet_nodes_online Enrolled online compliant fleet nodes in caller scope.\n\
              # TYPE hive_fleet_nodes_online gauge\n\
              hive_fleet_nodes_online {online}\n\
-             # HELP hive_fleet_nodes_drifted Enrolled drifted fleet nodes.\n\
+             # HELP hive_fleet_nodes_drifted Enrolled drifted fleet nodes in caller scope.\n\
              # TYPE hive_fleet_nodes_drifted gauge\n\
              hive_fleet_nodes_drifted {drifted}\n\
-             # HELP hive_fleet_nodes_revoked Revoked fleet nodes.\n\
+             # HELP hive_fleet_nodes_revoked Revoked fleet nodes in caller scope.\n\
              # TYPE hive_fleet_nodes_revoked gauge\n\
-             hive_fleet_nodes_revoked {revoked_nodes}\n\
-             # HELP hive_marketplace_installed_total Enabled signed commercial marketplace integrations.\n\
-             # TYPE hive_marketplace_installed_total gauge\n\
-             hive_marketplace_installed_total {installed}\n",
-            self.enterprise.total_recall_requests,
-            self.egress_stats.confirmed_bytes_sent,
-        ))
+             hive_fleet_nodes_revoked {revoked_nodes}\n"
+        );
+        if cross {
+            let installed = self
+                .enterprise
+                .marketplace_installs
+                .values()
+                .filter(|m| m.enabled)
+                .count();
+            out.push_str(&format!(
+                "# HELP hive_egress_confirmed_bytes_total Cumulative confirmed outbound egress bytes.\n\
+                 # TYPE hive_egress_confirmed_bytes_total counter\n\
+                 hive_egress_confirmed_bytes_total {}\n\
+                 # HELP hive_marketplace_installed_total Enabled signed commercial marketplace integrations.\n\
+                 # TYPE hive_marketplace_installed_total gauge\n\
+                 hive_marketplace_installed_total {installed}\n",
+                self.egress_stats.confirmed_bytes_sent,
+            ));
+        }
+        Ok(out)
     }
 }

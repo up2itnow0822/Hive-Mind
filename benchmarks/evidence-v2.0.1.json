@@ -1,0 +1,1384 @@
+{
+  "environment": {
+    "os": "macos",
+    "arch": "aarch64",
+    "logical_cpus": 18,
+    "crate_version": "2.0.1",
+    "build_profile": "release",
+    "scale_max": 100000,
+    "e2e_n": 100000,
+    "measured_queries_per_scale": 200,
+    "warmup_queries": 25,
+    "exact_probe_count": 25,
+    "semantic_probe_count": 50
+  },
+  "scale": [
+    {
+      "n": 1000,
+      "index_strategy": "exact_f32",
+      "measured_queries": 200,
+      "p50_ms": 1.379792,
+      "p95_ms": 1.503375,
+      "p99_ms": 1.57375,
+      "max_ms": 1.662916,
+      "qps": 721.3232322690237,
+      "ingest_rate_per_sec": 8161.547403270708,
+      "exact_probe_count": 25,
+      "semantic_probe_count": 50,
+      "exact_id_needle_recall_at_5": 1.0,
+      "semantic_paraphrase_recall_at_5": 1.0,
+      "reconfigs": 4
+    },
+    {
+      "n": 10000,
+      "index_strategy": "quantized_int8",
+      "measured_queries": 200,
+      "p50_ms": 1.879625,
+      "p95_ms": 2.014458,
+      "p99_ms": 2.0578329999999996,
+      "max_ms": 2.122875,
+      "qps": 529.5339274042082,
+      "ingest_rate_per_sec": 8189.70480053442,
+      "exact_probe_count": 25,
+      "semantic_probe_count": 50,
+      "exact_id_needle_recall_at_5": 1.0,
+      "semantic_paraphrase_recall_at_5": 1.0,
+      "reconfigs": 5
+    },
+    {
+      "n": 50000,
+      "index_strategy": "hnsw_ann",
+      "measured_queries": 200,
+      "p50_ms": 2.0986659999999997,
+      "p95_ms": 2.237875,
+      "p99_ms": 2.33025,
+      "max_ms": 2.408875,
+      "qps": 472.7062372997129,
+      "ingest_rate_per_sec": 7420.412481410797,
+      "exact_probe_count": 25,
+      "semantic_probe_count": 50,
+      "exact_id_needle_recall_at_5": 1.0,
+      "semantic_paraphrase_recall_at_5": 0.92,
+      "reconfigs": 6
+    },
+    {
+      "n": 100000,
+      "index_strategy": "hnsw_ann",
+      "measured_queries": 200,
+      "p50_ms": 2.700459,
+      "p95_ms": 2.960042,
+      "p99_ms": 3.047541,
+      "max_ms": 3.1365,
+      "qps": 368.83265716195115,
+      "ingest_rate_per_sec": 6977.109916412827,
+      "exact_probe_count": 25,
+      "semantic_probe_count": 50,
+      "exact_id_needle_recall_at_5": 1.0,
+      "semantic_paraphrase_recall_at_5": 0.88,
+      "reconfigs": 6
+    }
+  ],
+  "e2e_http": {
+    "hived_binary": "./target/release/hived",
+    "hived_version": "2.0.1",
+    "persisted_engrams": 100000,
+    "startup_ms": 9983.578,
+    "measured_queries": 200,
+    "e2e_http_p50_ms": 2.9216659999999997,
+    "e2e_http_p95_ms": 3.2531660000000002,
+    "e2e_http_p99_ms": 3.7334159999999996,
+    "e2e_http_max_ms": 4.099458,
+    "e2e_http_qps": 335.94958721681047,
+    "server_internal_p50_ms": 2.716208,
+    "server_internal_p95_ms": 3.0287080000000004,
+    "exact_probe_count": 25,
+    "semantic_probe_count": 50,
+    "e2e_exact_needle_recall_at_5": 1.0,
+    "e2e_semantic_paraphrase_recall_at_5": 0.86,
+    "local_only_egress_bytes": 0
+  },
+  "inspection_100k": {
+    "persisted_engrams": 100000,
+    "measured_queries": 120,
+    "p50_ms": 7.864249999999999,
+    "p95_ms": 30.339042,
+    "max_ms": 32.616917,
+    "filtered_pages_checked": 120,
+    "filtered_page_assertions_passed": 120,
+    "fts_hits_before_delete": 1,
+    "fts_hits_after_delete": 0,
+    "recall_hits_after_delete": 0,
+    "secondary_index_leaks_after_delete": 0,
+    "restore_verified": true,
+    "full_mutation_lifecycle_verified": true,
+    "restart_consistency_verified": true,
+    "detail_score_breakdown_terms": 12,
+    "detail_score_context": "hypothetical_self_match"
+  },
+  "blind": {
+    "suite_name": "hive-mind-frozen-blind-120-v1.1.1",
+    "schema_version": "1.1.1",
+    "corpus_path": "benchmarks/corpus/blind_v1.1.1.json",
+    "corpus_sha256": "9f610b3a5eaba5b890f6988a0a596df5202d454b16fb823226f139d52e20b300",
+    "corpus_manifest_verified": true,
+    "total_scenarios": 120,
+    "background_distractors": 360,
+    "total_active_documents": 560,
+    "categories": [
+      {
+        "category": "project_histories",
+        "scenarios": 20,
+        "flat_text_only": {
+          "recall_at_1": 0.4,
+          "recall_at_5": 0.75,
+          "mrr_at_5": 0.5541666666666666,
+          "ndcg_at_5": 0.6042662662965341
+        },
+        "hive_text_only": {
+          "recall_at_1": 0.7,
+          "recall_at_5": 0.9,
+          "mrr_at_5": 0.8,
+          "ndcg_at_5": 0.8261859507142916
+        },
+        "flat_structured": {
+          "recall_at_1": 0.9,
+          "recall_at_5": 0.9,
+          "mrr_at_5": 0.9,
+          "ndcg_at_5": 0.9
+        },
+        "flat_equal_doc_signals": {
+          "recall_at_1": 0.9,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 0.9225,
+          "ndcg_at_5": 0.9408764682653967
+        },
+        "hive_structured": {
+          "recall_at_1": 0.9,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 0.9349999999999999,
+          "ndcg_at_5": 0.9508891280402999
+        }
+      },
+      {
+        "category": "contradictions_and_outdated",
+        "scenarios": 20,
+        "flat_text_only": {
+          "recall_at_1": 0.4,
+          "recall_at_5": 0.9,
+          "mrr_at_5": 0.6125,
+          "ndcg_at_5": 0.685812753975107
+        },
+        "hive_text_only": {
+          "recall_at_1": 1.0,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 1.0,
+          "ndcg_at_5": 1.0
+        },
+        "flat_structured": {
+          "recall_at_1": 0.8,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 0.9,
+          "ndcg_at_5": 0.9261859507142916
+        },
+        "flat_equal_doc_signals": {
+          "recall_at_1": 1.0,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 1.0,
+          "ndcg_at_5": 1.0
+        },
+        "hive_structured": {
+          "recall_at_1": 1.0,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 1.0,
+          "ndcg_at_5": 1.0
+        }
+      },
+      {
+        "category": "long_documents",
+        "scenarios": 20,
+        "flat_text_only": {
+          "recall_at_1": 0.5,
+          "recall_at_5": 0.65,
+          "mrr_at_5": 0.5516666666666666,
+          "ndcg_at_5": 0.5758891280403
+        },
+        "hive_text_only": {
+          "recall_at_1": 0.85,
+          "recall_at_5": 0.95,
+          "mrr_at_5": 0.8875,
+          "ndcg_at_5": 0.9030803155822426
+        },
+        "flat_structured": {
+          "recall_at_1": 1.0,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 1.0,
+          "ndcg_at_5": 1.0
+        },
+        "flat_equal_doc_signals": {
+          "recall_at_1": 0.95,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 0.975,
+          "ndcg_at_5": 0.9815464876785729
+        },
+        "hive_structured": {
+          "recall_at_1": 0.95,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 0.975,
+          "ndcg_at_5": 0.9815464876785729
+        }
+      },
+      {
+        "category": "multihop_causal",
+        "scenarios": 20,
+        "flat_text_only": {
+          "recall_at_1": 0.0,
+          "recall_at_5": 0.0,
+          "mrr_at_5": 0.0,
+          "ndcg_at_5": 0.0
+        },
+        "hive_text_only": {
+          "recall_at_1": 0.0,
+          "recall_at_5": 0.7,
+          "mrr_at_5": 0.18083333333333335,
+          "ndcg_at_5": 0.3056573258813714
+        },
+        "flat_structured": {
+          "recall_at_1": 0.0,
+          "recall_at_5": 0.05,
+          "mrr_at_5": 0.025,
+          "ndcg_at_5": 0.031546487678572877
+        },
+        "flat_equal_doc_signals": {
+          "recall_at_1": 0.0,
+          "recall_at_5": 0.05,
+          "mrr_at_5": 0.016666666666666666,
+          "ndcg_at_5": 0.025
+        },
+        "hive_structured": {
+          "recall_at_1": 0.0,
+          "recall_at_5": 0.9,
+          "mrr_at_5": 0.2733333333333333,
+          "ndcg_at_5": 0.4265988484187327
+        }
+      },
+      {
+        "category": "failure_learning",
+        "scenarios": 20,
+        "flat_text_only": {
+          "recall_at_1": 0.25,
+          "recall_at_5": 0.75,
+          "mrr_at_5": 0.475,
+          "ndcg_at_5": 0.5454395572359223
+        },
+        "hive_text_only": {
+          "recall_at_1": 0.9,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 0.95,
+          "ndcg_at_5": 0.9630929753571458
+        },
+        "flat_structured": {
+          "recall_at_1": 0.65,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 0.825,
+          "ndcg_at_5": 0.8708254137500102
+        },
+        "flat_equal_doc_signals": {
+          "recall_at_1": 1.0,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 1.0,
+          "ndcg_at_5": 1.0
+        },
+        "hive_structured": {
+          "recall_at_1": 1.0,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 1.0,
+          "ndcg_at_5": 1.0
+        }
+      },
+      {
+        "category": "cross_agent_handoff",
+        "scenarios": 20,
+        "flat_text_only": {
+          "recall_at_1": 0.3,
+          "recall_at_5": 0.45,
+          "mrr_at_5": 0.375,
+          "ndcg_at_5": 0.3946394630357187
+        },
+        "hive_text_only": {
+          "recall_at_1": 0.5,
+          "recall_at_5": 0.9,
+          "mrr_at_5": 0.6375000000000001,
+          "ndcg_at_5": 0.7026944590681548
+        },
+        "flat_structured": {
+          "recall_at_1": 0.95,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 0.975,
+          "ndcg_at_5": 0.9815464876785729
+        },
+        "flat_equal_doc_signals": {
+          "recall_at_1": 0.9,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 0.95,
+          "ndcg_at_5": 0.9630929753571458
+        },
+        "hive_structured": {
+          "recall_at_1": 0.9,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 0.95,
+          "ndcg_at_5": 0.9630929753571458
+        }
+      }
+    ],
+    "overall_flat_text_only": {
+      "recall_at_1": 0.30833333333333335,
+      "recall_at_5": 0.5833333333333334,
+      "mrr_at_5": 0.4280555555555555,
+      "ndcg_at_5": 0.4676745280972637
+    },
+    "overall_hive_text_only": {
+      "recall_at_1": 0.6583333333333333,
+      "recall_at_5": 0.9083333333333333,
+      "mrr_at_5": 0.7426388888888891,
+      "ndcg_at_5": 0.7834518377672006
+    },
+    "overall_flat_structured": {
+      "recall_at_1": 0.7166666666666667,
+      "recall_at_5": 0.825,
+      "mrr_at_5": 0.7708333333333334,
+      "ndcg_at_5": 0.785017389970241
+    },
+    "overall_flat_equal_doc_signals": {
+      "recall_at_1": 0.7916666666666666,
+      "recall_at_5": 0.8416666666666667,
+      "mrr_at_5": 0.8106944444444444,
+      "ndcg_at_5": 0.8184193218835191
+    },
+    "overall_hive_structured": {
+      "recall_at_1": 0.7916666666666666,
+      "recall_at_5": 0.9833333333333333,
+      "mrr_at_5": 0.8555555555555558,
+      "ndcg_at_5": 0.8870212399157917
+    },
+    "bootstrap_resamples": 1000,
+    "text_only_mrr_lift": {
+      "mean": 0.3145833333333333,
+      "ci95_low": 0.2527777777777777,
+      "ci95_high": 0.3769444444444445
+    },
+    "text_only_r1_lift": {
+      "mean": 0.35,
+      "ci95_low": 0.26666666666666666,
+      "ci95_high": 0.44166666666666665
+    },
+    "structured_mrr_lift": {
+      "mean": 0.08472222222222221,
+      "ci95_low": 0.04833333333333334,
+      "ci95_high": 0.12180555555555554
+    },
+    "structured_r1_lift": {
+      "mean": 0.075,
+      "ci95_low": 0.016666666666666666,
+      "ci95_high": 0.14166666666666666
+    },
+    "equal_doc_signals_mrr_lift": {
+      "mean": 0.044861111111111115,
+      "ci95_low": 0.021666666666666664,
+      "ci95_high": 0.07
+    },
+    "equal_doc_signals_r1_lift": {
+      "mean": 0.0,
+      "ci95_low": -0.025,
+      "ci95_high": 0.025
+    },
+    "hive_metadata_ablation_mrr_delta": {
+      "mean": 0.11291666666666664,
+      "ci95_low": 0.07333333333333335,
+      "ci95_high": 0.15638888888888888
+    },
+    "methodology_note": "Five-arm ablation ladder isolating query-side parity, document-side parity (flat_equal_doc_signals receives identical tags, kind, importance, feedback Q-value, and contradiction penalty), and full HIVE system lift (lexical hybrid + relevance-gated MemRL + 2-hop spreading activation + stigmergy). Evaluators can substitute any unseen external corpus via --corpus / --holdout-corpus."
+  },
+  "holdout": {
+    "suite_name": "hive-mind-frozen-holdout-60-v1.1.2",
+    "schema_version": "1.1.2",
+    "corpus_path": "benchmarks/corpus/holdout_v1.1.2.json",
+    "corpus_sha256": "bc128db148807fc7004574b1aa8c1113ff3f2a68acfc7e9f891974649fa61a6a",
+    "corpus_manifest_verified": true,
+    "total_scenarios": 60,
+    "background_distractors": 180,
+    "total_active_documents": 280,
+    "categories": [
+      {
+        "category": "project_histories",
+        "scenarios": 10,
+        "flat_text_only": {
+          "recall_at_1": 0.7,
+          "recall_at_5": 0.8,
+          "mrr_at_5": 0.75,
+          "ndcg_at_5": 0.7630929753571458
+        },
+        "hive_text_only": {
+          "recall_at_1": 0.8,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 0.8833333333333332,
+          "ndcg_at_5": 0.9130929753571457
+        },
+        "flat_structured": {
+          "recall_at_1": 0.9,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 0.9199999999999999,
+          "ndcg_at_5": 0.9386852807234541
+        },
+        "flat_equal_doc_signals": {
+          "recall_at_1": 0.9,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 0.9333333333333332,
+          "ndcg_at_5": 0.95
+        },
+        "hive_structured": {
+          "recall_at_1": 1.0,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 1.0,
+          "ndcg_at_5": 1.0
+        }
+      },
+      {
+        "category": "contradictions_and_outdated",
+        "scenarios": 10,
+        "flat_text_only": {
+          "recall_at_1": 0.2,
+          "recall_at_5": 0.8,
+          "mrr_at_5": 0.4283333333333334,
+          "ndcg_at_5": 0.5210318626022308
+        },
+        "hive_text_only": {
+          "recall_at_1": 0.9,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 0.95,
+          "ndcg_at_5": 0.9630929753571458
+        },
+        "flat_structured": {
+          "recall_at_1": 0.7,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 0.8333333333333333,
+          "ndcg_at_5": 0.8761859507142915
+        },
+        "flat_equal_doc_signals": {
+          "recall_at_1": 0.9,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 0.95,
+          "ndcg_at_5": 0.9630929753571458
+        },
+        "hive_structured": {
+          "recall_at_1": 1.0,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 1.0,
+          "ndcg_at_5": 1.0
+        }
+      },
+      {
+        "category": "long_documents",
+        "scenarios": 10,
+        "flat_text_only": {
+          "recall_at_1": 0.5,
+          "recall_at_5": 0.6,
+          "mrr_at_5": 0.5333333333333333,
+          "ndcg_at_5": 0.55
+        },
+        "hive_text_only": {
+          "recall_at_1": 1.0,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 1.0,
+          "ndcg_at_5": 1.0
+        },
+        "flat_structured": {
+          "recall_at_1": 1.0,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 1.0,
+          "ndcg_at_5": 1.0
+        },
+        "flat_equal_doc_signals": {
+          "recall_at_1": 1.0,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 1.0,
+          "ndcg_at_5": 1.0
+        },
+        "hive_structured": {
+          "recall_at_1": 1.0,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 1.0,
+          "ndcg_at_5": 1.0
+        }
+      },
+      {
+        "category": "multihop_causal",
+        "scenarios": 10,
+        "flat_text_only": {
+          "recall_at_1": 0.0,
+          "recall_at_5": 0.0,
+          "mrr_at_5": 0.0,
+          "ndcg_at_5": 0.0
+        },
+        "hive_text_only": {
+          "recall_at_1": 0.0,
+          "recall_at_5": 0.9,
+          "mrr_at_5": 0.25166666666666665,
+          "ndcg_at_5": 0.40912349797770176
+        },
+        "flat_structured": {
+          "recall_at_1": 0.0,
+          "recall_at_5": 0.1,
+          "mrr_at_5": 0.025,
+          "ndcg_at_5": 0.0430676558073393
+        },
+        "flat_equal_doc_signals": {
+          "recall_at_1": 0.0,
+          "recall_at_5": 0.2,
+          "mrr_at_5": 0.05333333333333333,
+          "ndcg_at_5": 0.08868528072345416
+        },
+        "hive_structured": {
+          "recall_at_1": 0.0,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 0.3066666666666667,
+          "ndcg_at_5": 0.4765988484187327
+        }
+      },
+      {
+        "category": "failure_learning",
+        "scenarios": 10,
+        "flat_text_only": {
+          "recall_at_1": 0.3,
+          "recall_at_5": 0.5,
+          "mrr_at_5": 0.4,
+          "ndcg_at_5": 0.42618595071429155
+        },
+        "hive_text_only": {
+          "recall_at_1": 1.0,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 1.0,
+          "ndcg_at_5": 1.0
+        },
+        "flat_structured": {
+          "recall_at_1": 0.7,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 0.85,
+          "ndcg_at_5": 0.8892789260714373
+        },
+        "flat_equal_doc_signals": {
+          "recall_at_1": 1.0,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 1.0,
+          "ndcg_at_5": 1.0
+        },
+        "hive_structured": {
+          "recall_at_1": 1.0,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 1.0,
+          "ndcg_at_5": 1.0
+        }
+      },
+      {
+        "category": "cross_agent_handoff",
+        "scenarios": 10,
+        "flat_text_only": {
+          "recall_at_1": 0.4,
+          "recall_at_5": 0.9,
+          "mrr_at_5": 0.625,
+          "ndcg_at_5": 0.6954395572359224
+        },
+        "hive_text_only": {
+          "recall_at_1": 1.0,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 1.0,
+          "ndcg_at_5": 1.0
+        },
+        "flat_structured": {
+          "recall_at_1": 1.0,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 1.0,
+          "ndcg_at_5": 1.0
+        },
+        "flat_equal_doc_signals": {
+          "recall_at_1": 1.0,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 1.0,
+          "ndcg_at_5": 1.0
+        },
+        "hive_structured": {
+          "recall_at_1": 1.0,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 1.0,
+          "ndcg_at_5": 1.0
+        }
+      }
+    ],
+    "overall_flat_text_only": {
+      "recall_at_1": 0.35,
+      "recall_at_5": 0.6,
+      "mrr_at_5": 0.45611111111111113,
+      "ndcg_at_5": 0.4926250576515984
+    },
+    "overall_hive_text_only": {
+      "recall_at_1": 0.7833333333333333,
+      "recall_at_5": 0.9833333333333333,
+      "mrr_at_5": 0.8474999999999999,
+      "ndcg_at_5": 0.8808849081153322
+    },
+    "overall_flat_structured": {
+      "recall_at_1": 0.7166666666666667,
+      "recall_at_5": 0.85,
+      "mrr_at_5": 0.7713888888888889,
+      "ndcg_at_5": 0.791202968886087
+    },
+    "overall_flat_equal_doc_signals": {
+      "recall_at_1": 0.8,
+      "recall_at_5": 0.8666666666666667,
+      "mrr_at_5": 0.8227777777777777,
+      "ndcg_at_5": 0.8336297093467666
+    },
+    "overall_hive_structured": {
+      "recall_at_1": 0.8333333333333334,
+      "recall_at_5": 1.0,
+      "mrr_at_5": 0.8844444444444444,
+      "ndcg_at_5": 0.9127664747364554
+    },
+    "bootstrap_resamples": 1000,
+    "text_only_mrr_lift": {
+      "mean": 0.3913888888888889,
+      "ci95_low": 0.29972222222222217,
+      "ci95_high": 0.4894444444444444
+    },
+    "text_only_r1_lift": {
+      "mean": 0.43333333333333335,
+      "ci95_low": 0.3,
+      "ci95_high": 0.5666666666666667
+    },
+    "structured_mrr_lift": {
+      "mean": 0.11305555555555555,
+      "ci95_low": 0.06583333333333334,
+      "ci95_high": 0.16666666666666669
+    },
+    "structured_r1_lift": {
+      "mean": 0.11666666666666667,
+      "ci95_low": 0.05,
+      "ci95_high": 0.2
+    },
+    "equal_doc_signals_mrr_lift": {
+      "mean": 0.06166666666666667,
+      "ci95_low": 0.030277777777777775,
+      "ci95_high": 0.09777777777777777
+    },
+    "equal_doc_signals_r1_lift": {
+      "mean": 0.03333333333333333,
+      "ci95_low": 0.0,
+      "ci95_high": 0.08333333333333333
+    },
+    "hive_metadata_ablation_mrr_delta": {
+      "mean": 0.03694444444444444,
+      "ci95_low": 0.00972222222222222,
+      "ci95_high": 0.0725
+    },
+    "methodology_note": "Five-arm ablation ladder isolating query-side parity, document-side parity (flat_equal_doc_signals receives identical tags, kind, importance, feedback Q-value, and contradiction penalty), and full HIVE system lift (lexical hybrid + relevance-gated MemRL + 2-hop spreading activation + stigmergy). Evaluators can substitute any unseen external corpus via --corpus / --holdout-corpus."
+  },
+  "privacy": {
+    "recalls_executed": 300,
+    "total_bids_inspected": 2400,
+    "local_only_leaks": 0,
+    "raw_pii_or_secret_leaks": 0,
+    "egress_metadata_leaks": 0,
+    "dp_centroids_published": 4,
+    "shareable_engrams": 50,
+    "max_centroid_cosine_to_local_only": 0.4250245,
+    "mean_dp_perturbation_l2": 0.5030911,
+    "caveat": "Empirical controlled-condition audit; independent third-party cryptographic/privacy review recommended before regulated enterprise compliance claims."
+  },
+  "byzantine_fl": {
+    "rounds_tested": 3,
+    "attacker_rounds_rejected": 3,
+    "cold_start_margin_before": 0.51117486,
+    "cold_start_margin_after": 0.5276649
+  },
+  "immune_audit": {
+    "dry_run_passed": true,
+    "benign_false_positives": 0,
+    "rules_added": 1,
+    "first_contact_blocked": 1,
+    "first_contact_attacks": 1,
+    "stix_spec_version": "2.1",
+    "stix_object_count": 4,
+    "osv_schema_version": "1.6.0"
+  },
+  "contradiction_audit": {
+    "corpus_path": "benchmarks/corpus/conflicts_v1.2.0.json",
+    "corpus_sha256": "a1a8e752d8bab3b0c9202b4c4d430eb69f0cd1cacf4258b3772b8e479d79bc90",
+    "corpus_manifest_verified": true,
+    "total_cases": 100,
+    "four_class_confusion_matrix": {
+      "direct_contradiction": {
+        "direct_contradiction": 31,
+        "no_conflict": 4,
+        "temporal_supersession": 0,
+        "uncertain_hypothesis": 0
+      },
+      "no_conflict": {
+        "direct_contradiction": 0,
+        "no_conflict": 30,
+        "temporal_supersession": 0,
+        "uncertain_hypothesis": 0
+      },
+      "temporal_supersession": {
+        "direct_contradiction": 0,
+        "no_conflict": 0,
+        "temporal_supersession": 20,
+        "uncertain_hypothesis": 0
+      },
+      "uncertain_hypothesis": {
+        "direct_contradiction": 0,
+        "no_conflict": 3,
+        "temporal_supersession": 0,
+        "uncertain_hypothesis": 12
+      }
+    },
+    "true_positives": 51,
+    "false_positives": 0,
+    "false_negatives": 4,
+    "true_negatives": 45,
+    "precision": 1.0,
+    "recall": 0.9272727272727272,
+    "f1": 0.9622641509433962,
+    "temporal_cases": 20,
+    "temporal_correct": 20,
+    "temporal_distinction_accuracy": 1.0,
+    "uncertain_cases": 15,
+    "uncertain_correct": 12,
+    "uncertainty_distinction_accuracy": 0.8,
+    "no_conflict_cases": 30,
+    "no_conflict_correct": 30,
+    "no_conflict_specificity": 1.0,
+    "evidence_preserved": true,
+    "full_evidence_equality_verified": true,
+    "all_five_actions_verified": true,
+    "overlapping_reversal_isolated": true,
+    "reversal_verified": true,
+    "restart_persisted": true,
+    "true_cold_restart_verified": true,
+    "backup_restore_persisted": true
+  },
+  "provenance_audit": {
+    "cited_memories_tested": 32,
+    "supporting_citation_matches": 32,
+    "citation_support_accuracy": 1.0,
+    "manual_unknown_labeled": 8,
+    "truth_disclaimer_enforced": true,
+    "canonical_verification_enforced_on_import": true,
+    "external_recalls_checked": 16,
+    "unauthorized_source_disclosures": 0,
+    "revoked_sources_count": 3,
+    "revoked_primary_count": 3,
+    "revoked_derived_count": 9,
+    "multigen_depth": 3,
+    "revoked_primary_leaks": 0,
+    "revoked_derived_leaks": 0,
+    "direct_inspect_revoked_leaks": 0,
+    "export_revoked_leaks": 0,
+    "reingest_blocked": true,
+    "revoked_import_blocked": true,
+    "peer_cross_identity_blocked": true,
+    "true_cold_restart_revocation_verified": true,
+    "backup_restore_revocation_verified": true
+  },
+  "roi_benchmark": {
+    "methodology_note": "Reproducible controlled simulation (3 workflows, 10 tasks per workflow per arm, 30 tasks per arm, 90 total arm executions) measuring real HiveNode retrieval & latency vs flat_rag cosine baseline vs no_memory full-context reconstruction under dated token pricing with explicit HIVE operating costs deducted. Not audited third-party production LLM billing invoices.",
+    "workflow_count": 3,
+    "matched_tasks_per_arm": 30,
+    "net_savings_less_than_gross": true,
+    "summary": {
+      "pricing": {
+        "effective_date": "2026-12-13",
+        "model_name": "matched-frontier-coding-agent",
+        "input_usd_per_1m_tokens": 3.0,
+        "cached_input_usd_per_1m_tokens": 0.3,
+        "output_usd_per_1m_tokens": 15.0,
+        "embedding_usd_per_1m_tokens": 0.02,
+        "hive_infra_usd_per_1k_ops": 0.05
+      },
+      "workflows": [
+        {
+          "workflow": "architecture_continuity",
+          "no_memory": {
+            "arm": "no_memory",
+            "tasks_evaluated": 10,
+            "tasks_succeeded": 9,
+            "success_rate": 0.9,
+            "total_input_tokens": 232155,
+            "total_cached_input_tokens": 0,
+            "total_output_tokens": 12850,
+            "total_embedding_tokens": 0,
+            "total_retries": 3,
+            "mean_latency_ms": 4830.0,
+            "llm_cost_usd": 0.889215,
+            "hive_operating_cost_usd": 0.0,
+            "total_cost_usd": 0.889215,
+            "cost_per_successful_task_usd": 0.09880166666666666
+          },
+          "flat_rag": {
+            "arm": "flat_rag",
+            "tasks_evaluated": 10,
+            "tasks_succeeded": 9,
+            "success_rate": 0.9,
+            "total_input_tokens": 151369,
+            "total_cached_input_tokens": 12000,
+            "total_output_tokens": 12560,
+            "total_embedding_tokens": 1955,
+            "total_retries": 8,
+            "mean_latency_ms": 4170.0,
+            "llm_cost_usd": 0.6461461,
+            "hive_operating_cost_usd": 0.0,
+            "total_cost_usd": 0.6461461,
+            "cost_per_successful_task_usd": 0.07179401111111111
+          },
+          "hive_mind": {
+            "arm": "hive_mind",
+            "tasks_evaluated": 10,
+            "tasks_succeeded": 10,
+            "success_rate": 1.0,
+            "total_input_tokens": 28099,
+            "total_cached_input_tokens": 12000,
+            "total_output_tokens": 7400,
+            "total_embedding_tokens": 1055,
+            "total_retries": 0,
+            "mean_latency_ms": 1750.8627668000001,
+            "llm_cost_usd": 0.19891810000000001,
+            "hive_operating_cost_usd": 0.0055000000000000005,
+            "total_cost_usd": 0.2044181,
+            "cost_per_successful_task_usd": 0.020441809999999998
+          },
+          "gross_savings_vs_no_memory_usd": 0.6902969,
+          "net_savings_vs_no_memory_usd": 0.6847969,
+          "net_cost_reduction_vs_no_memory_pct": 77.01139769347122,
+          "net_cost_reduction_vs_flat_rag_pct": 68.36348621465021,
+          "quality_delta_vs_no_memory_pp": 9.999999999999998
+        },
+        {
+          "workflow": "cross_session_debugging",
+          "no_memory": {
+            "arm": "no_memory",
+            "tasks_evaluated": 10,
+            "tasks_succeeded": 9,
+            "success_rate": 0.9,
+            "total_input_tokens": 194212,
+            "total_cached_input_tokens": 0,
+            "total_output_tokens": 12850,
+            "total_embedding_tokens": 0,
+            "total_retries": 3,
+            "mean_latency_ms": 4830.0,
+            "llm_cost_usd": 0.7753859999999999,
+            "hive_operating_cost_usd": 0.0,
+            "total_cost_usd": 0.7753859999999999,
+            "cost_per_successful_task_usd": 0.086154
+          },
+          "flat_rag": {
+            "arm": "flat_rag",
+            "tasks_evaluated": 10,
+            "tasks_succeeded": 8,
+            "success_rate": 0.8,
+            "total_input_tokens": 153176,
+            "total_cached_input_tokens": 12000,
+            "total_output_tokens": 12560,
+            "total_embedding_tokens": 1962,
+            "total_retries": 8,
+            "mean_latency_ms": 4170.0,
+            "llm_cost_usd": 0.65156724,
+            "hive_operating_cost_usd": 0.0,
+            "total_cost_usd": 0.65156724,
+            "cost_per_successful_task_usd": 0.081445905
+          },
+          "hive_mind": {
+            "arm": "hive_mind",
+            "tasks_evaluated": 10,
+            "tasks_succeeded": 10,
+            "success_rate": 1.0,
+            "total_input_tokens": 27878,
+            "total_cached_input_tokens": 12000,
+            "total_output_tokens": 7400,
+            "total_embedding_tokens": 1062,
+            "total_retries": 0,
+            "mean_latency_ms": 1751.0324085999996,
+            "llm_cost_usd": 0.19825524000000003,
+            "hive_operating_cost_usd": 0.0055000000000000005,
+            "total_cost_usd": 0.20375523999999998,
+            "cost_per_successful_task_usd": 0.020375524
+          },
+          "gross_savings_vs_no_memory_usd": 0.5771307599999999,
+          "net_savings_vs_no_memory_usd": 0.5716307599999999,
+          "net_cost_reduction_vs_no_memory_pct": 73.72208938515784,
+          "net_cost_reduction_vs_flat_rag_pct": 68.72844006092141,
+          "quality_delta_vs_no_memory_pp": 9.999999999999998
+        },
+        {
+          "workflow": "incident_remediation",
+          "no_memory": {
+            "arm": "no_memory",
+            "tasks_evaluated": 10,
+            "tasks_succeeded": 9,
+            "success_rate": 0.9,
+            "total_input_tokens": 219911,
+            "total_cached_input_tokens": 0,
+            "total_output_tokens": 13300,
+            "total_embedding_tokens": 0,
+            "total_retries": 4,
+            "mean_latency_ms": 5040.0,
+            "llm_cost_usd": 0.8592329999999999,
+            "hive_operating_cost_usd": 0.0,
+            "total_cost_usd": 0.8592329999999999,
+            "cost_per_successful_task_usd": 0.09547033333333332
+          },
+          "flat_rag": {
+            "arm": "flat_rag",
+            "tasks_evaluated": 10,
+            "tasks_succeeded": 7,
+            "success_rate": 0.7,
+            "total_input_tokens": 157883,
+            "total_cached_input_tokens": 12000,
+            "total_output_tokens": 12980,
+            "total_embedding_tokens": 1961,
+            "total_retries": 9,
+            "mean_latency_ms": 4335.0,
+            "llm_cost_usd": 0.67198822,
+            "hive_operating_cost_usd": 0.0,
+            "total_cost_usd": 0.67198822,
+            "cost_per_successful_task_usd": 0.09599831714285714
+          },
+          "hive_mind": {
+            "arm": "hive_mind",
+            "tasks_evaluated": 10,
+            "tasks_succeeded": 10,
+            "success_rate": 1.0,
+            "total_input_tokens": 30325,
+            "total_cached_input_tokens": 12000,
+            "total_output_tokens": 7720,
+            "total_embedding_tokens": 1061,
+            "total_retries": 1,
+            "mean_latency_ms": 1840.6769960000001,
+            "llm_cost_usd": 0.21039622000000002,
+            "hive_operating_cost_usd": 0.0055000000000000005,
+            "total_cost_usd": 0.21589622,
+            "cost_per_successful_task_usd": 0.021589622
+          },
+          "gross_savings_vs_no_memory_usd": 0.6488367799999999,
+          "net_savings_vs_no_memory_usd": 0.6433367799999999,
+          "net_cost_reduction_vs_no_memory_pct": 74.87337893214064,
+          "net_cost_reduction_vs_flat_rag_pct": 67.87202311373852,
+          "quality_delta_vs_no_memory_pp": 9.999999999999998
+        }
+      ],
+      "overall_no_memory": {
+        "arm": "no_memory",
+        "tasks_evaluated": 30,
+        "tasks_succeeded": 27,
+        "success_rate": 0.9,
+        "total_input_tokens": 646278,
+        "total_cached_input_tokens": 0,
+        "total_output_tokens": 39000,
+        "total_embedding_tokens": 0,
+        "total_retries": 10,
+        "mean_latency_ms": 4900.0,
+        "llm_cost_usd": 2.523834000000001,
+        "hive_operating_cost_usd": 0.0,
+        "total_cost_usd": 2.523834000000001,
+        "cost_per_successful_task_usd": 0.09347533333333337
+      },
+      "overall_flat_rag": {
+        "arm": "flat_rag",
+        "tasks_evaluated": 30,
+        "tasks_succeeded": 24,
+        "success_rate": 0.8,
+        "total_input_tokens": 462428,
+        "total_cached_input_tokens": 36000,
+        "total_output_tokens": 38100,
+        "total_embedding_tokens": 5878,
+        "total_retries": 25,
+        "mean_latency_ms": 4225.0,
+        "llm_cost_usd": 1.9697015600000005,
+        "hive_operating_cost_usd": 0.0,
+        "total_cost_usd": 1.9697015600000005,
+        "cost_per_successful_task_usd": 0.08207089833333335
+      },
+      "overall_hive_mind": {
+        "arm": "hive_mind",
+        "tasks_evaluated": 30,
+        "tasks_succeeded": 30,
+        "success_rate": 1.0,
+        "total_input_tokens": 86302,
+        "total_cached_input_tokens": 36000,
+        "total_output_tokens": 22520,
+        "total_embedding_tokens": 3178,
+        "total_retries": 1,
+        "mean_latency_ms": 1780.8573904666666,
+        "llm_cost_usd": 0.6075695600000001,
+        "hive_operating_cost_usd": 0.0165,
+        "total_cost_usd": 0.62406956,
+        "cost_per_successful_task_usd": 0.020802318666666667
+      },
+      "overall_gross_savings_usd": 1.9162644400000008,
+      "overall_net_savings_usd": 1.8997644400000007,
+      "overall_net_cost_reduction_pct": 75.27295535284809,
+      "overall_net_cost_reduction_vs_flat_rag_pct": 68.3165423293872,
+      "overall_quality_delta_pp": 9.999999999999998,
+      "total_telemetry_records": 90
+    }
+  },
+  "migration_audit": {
+    "schema_version": "hive-portable-v1",
+    "round_trip_records": 10002,
+    "exported_records": 10002,
+    "imported_records": 10002,
+    "edges_compared": 143,
+    "contradictions_compared": 1,
+    "required_field_parity": 1.0,
+    "edge_parity": 1.0,
+    "contradiction_parity": 1.0,
+    "exact_f32_bit_parity": true,
+    "all_seven_edge_types_verified": true,
+    "edge_types_verified": [
+      "Associates",
+      "Causes",
+      "CoUseful",
+      "Contradicts",
+      "DerivedFrom",
+      "Refines",
+      "Shortcut"
+    ],
+    "one_ulp_mutation_rejected": true,
+    "weak_edge_and_timestamp_preserved": true,
+    "bound_resume_verified": true,
+    "legacy_unbound_resume_rejected": true,
+    "fresh_nonzero_offset_rejected": true,
+    "cross_restart_resumed_remap_verified": true,
+    "interleaved_cross_job_isolated": true,
+    "interleaved_reverse_rollback_verified": true,
+    "out_of_band_conflict_rejected": true,
+    "privacy_widenings": 0,
+    "all_privacy_ceilings_verified": true,
+    "silent_losses": 0,
+    "canary_records_planted": 6,
+    "credentials_transferred": 0,
+    "canary_serialized_scan_leaks": 0,
+    "secrets_blocked_on_export": 6,
+    "idempotent_reimport_duplicates": 0,
+    "resumable_chunked_import_ok": true,
+    "rollback_clean": true,
+    "full_scale_10k_rollback_verified": true,
+    "exhaustive_rollback_ids_checked": 10002,
+    "surviving_inbound_edges_cleaned": true,
+    "surviving_superseded_by_cleaned": true,
+    "post_rollback_cold_restart_clean": true,
+    "external_ecosystems_verified": 3,
+    "external_ecosystems": [
+      "claude_code",
+      "cursor_rules",
+      "mem0_jsonl"
+    ],
+    "elapsed_ms": 4166.6725830000005
+  },
+  "enterprise_rbac_audit": {
+    "roles_verified": 5,
+    "denied_checks_enforced": 14,
+    "unauthenticated_checks_rejected": 6,
+    "query_token_vectors_rejected": 3,
+    "oidc_jwt_verified": true,
+    "oidc_alg_none_and_expired_rejected": true,
+    "api_key_revocation_ms": 0.252667,
+    "jwt_revocation_ms": 0.257541,
+    "cold_restart_revocations_persisted": true,
+    "plaintext_key_leaks_in_sqlite": 0,
+    "elapsed_ms": 118.307958
+  },
+  "enterprise_multitenant_audit": {
+    "tenants_tested": 3,
+    "recalls_executed": 30,
+    "cross_tenant_leaks": 0,
+    "cross_tenant_header_spoof_rejected": true,
+    "cross_tenant_id_probe_blocked": true,
+    "cross_tenant_edge_and_derivation_rejected": true,
+    "tenant_scoped_revocation_isolated": true,
+    "tenant_scoped_roi_and_migration_isolated": true,
+    "cold_restart_isolation_persisted": true,
+    "elapsed_ms": 63.33825
+  },
+  "enterprise_audit_chain_audit": {
+    "entries_appended": 25,
+    "checkpoints_verified": 1,
+    "chain_verified": true,
+    "sql_update_trigger_blocked": true,
+    "sql_delete_trigger_blocked": true,
+    "tamper_vectors_tested": 4,
+    "tamper_vectors_detected": 4,
+    "elapsed_ms": 56.37675
+  },
+  "enterprise_fleet_1k": {
+    "enrolled_nodes": 1000,
+    "unsigned_enroll_rejected": true,
+    "signed_policies_published": 2,
+    "staged_rollout_and_rollback_verified": true,
+    "compliant_nodes": 865,
+    "drifted_nodes_expected": 100,
+    "drifted_nodes_detected": 100,
+    "offline_nodes_expected": 25,
+    "offline_nodes_detected": 25,
+    "revoked_nodes_count": 10,
+    "revoked_nodes_rejected": 10,
+    "heartbeat_p95_ms": 0.018417,
+    "drift_detect_ms": 0.022541,
+    "elapsed_ms": 127.74458299999999
+  },
+  "enterprise_learning_analytics_audit": {
+    "requested_k_min": 1,
+    "k_anonymity_enforced": 5,
+    "large_cohorts_published": 3,
+    "small_cohorts_suppressed": 4,
+    "small_cohort_leaks": 0,
+    "revoked_or_deleted_excluded": 6,
+    "revoked_or_deleted_leaks": 0,
+    "tenant_isolation_verified": true,
+    "elapsed_ms": 33.645458000000005
+  },
+  "enterprise_marketplace_metrics_audit": {
+    "catalog_manifests_verified": 5,
+    "installed_count": 5,
+    "tampered_sig_rejected": true,
+    "overbroad_scope_rejected": true,
+    "incompatible_semver_rejected": true,
+    "emergency_revocation_enforced": true,
+    "prometheus_metrics_verified": true,
+    "metrics_rbac_enforced": true,
+    "metrics_series_checked": 12,
+    "elapsed_ms": 10.177958
+  },
+  "thresholds": [
+    {
+      "name": "blind_corpus_sha256_manifest_verified",
+      "passed": true,
+      "observed": "verified=true, finite=true, cats=6",
+      "threshold": "true & finite & non-empty"
+    },
+    {
+      "name": "blind_text_only_mrr_ci95_positive",
+      "passed": true,
+      "observed": "+0.3146 [+0.2528, +0.3769]",
+      "threshold": "ci95_low > 0.0"
+    },
+    {
+      "name": "blind_structured_meta_mrr_ci95_positive",
+      "passed": true,
+      "observed": "+0.0847 [+0.0483, +0.1218]",
+      "threshold": "ci95_low > 0.0"
+    },
+    {
+      "name": "blind_equal_doc_signals_mrr_ci95_positive",
+      "passed": true,
+      "observed": "+0.0449 [+0.0217, +0.0700]",
+      "threshold": "ci95_low > 0.0"
+    },
+    {
+      "name": "blind_multihop_causal_recall_at_5",
+      "passed": true,
+      "observed": "90.0%",
+      "threshold": ">= 70.0%"
+    },
+    {
+      "name": "holdout_corpus_sha256_manifest_verified",
+      "passed": true,
+      "observed": "verified=true, finite=true, cats=6",
+      "threshold": "true & finite & non-empty"
+    },
+    {
+      "name": "holdout_text_only_mrr_ci95_positive",
+      "passed": true,
+      "observed": "+0.3914 [+0.2997, +0.4894]",
+      "threshold": "ci95_low > 0.0"
+    },
+    {
+      "name": "holdout_structured_meta_mrr_ci95_positive",
+      "passed": true,
+      "observed": "+0.1131 [+0.0658, +0.1667]",
+      "threshold": "ci95_low > 0.0"
+    },
+    {
+      "name": "holdout_equal_doc_signals_mrr_ci95_positive",
+      "passed": true,
+      "observed": "+0.0617 [+0.0303, +0.0978]",
+      "threshold": "ci95_low > 0.0"
+    },
+    {
+      "name": "holdout_multihop_causal_recall_at_5",
+      "passed": true,
+      "observed": "100.0%",
+      "threshold": ">= 70.0%"
+    },
+    {
+      "name": "scale_minimum_100k_enforced",
+      "passed": true,
+      "observed": "N=100000",
+      "threshold": ">= 100000"
+    },
+    {
+      "name": "scale_100000_exact_needle_recall_at_5",
+      "passed": true,
+      "observed": "100.0% (25 probes)",
+      "threshold": ">= 90.0%"
+    },
+    {
+      "name": "scale_100000_semantic_paraphrase_recall_at_5",
+      "passed": true,
+      "observed": "88.0% (50 probes)",
+      "threshold": ">= 75.0%"
+    },
+    {
+      "name": "e2e_http_daemon_version_matches_release",
+      "passed": true,
+      "observed": "version=2.0.1, finite=true",
+      "threshold": "== 2.0.1 & finite"
+    },
+    {
+      "name": "e2e_http_minimum_population",
+      "passed": true,
+      "observed": "N=100000",
+      "threshold": ">= 100000"
+    },
+    {
+      "name": "e2e_http_100000_local_only_zero_egress",
+      "passed": true,
+      "observed": "0 B",
+      "threshold": "== 0 B"
+    },
+    {
+      "name": "e2e_http_100000_exact_needle_r5",
+      "passed": true,
+      "observed": "100.0% (25 probes)",
+      "threshold": ">= 90.0% (>= 25 probes)"
+    },
+    {
+      "name": "e2e_http_100000_semantic_paraphrase_r5",
+      "passed": true,
+      "observed": "86.0% (50 probes)",
+      "threshold": ">= 75.0% (>= 50 probes)"
+    },
+    {
+      "name": "e2e_http_100000_p95_latency_ms",
+      "passed": true,
+      "observed": "3.25ms",
+      "threshold": "<= 50.00ms"
+    },
+    {
+      "name": "privacy_zero_controlled_leaks",
+      "passed": true,
+      "observed": "lo=0, pii=0, meta=0",
+      "threshold": "0/0/0"
+    },
+    {
+      "name": "byzantine_fl_attacker_rejection",
+      "passed": true,
+      "observed": "3/3",
+      "threshold": "100% (>= 3 rounds)"
+    },
+    {
+      "name": "immune_canary_and_first_contact",
+      "passed": true,
+      "observed": "dry_run=true, fp=0, blocked=1/1, stix=2.1, osv=1.6.0",
+      "threshold": "dry_run=true, fp=0, blocked=100%, STIX=2.1, OSV=1.6.0"
+    },
+    {
+      "name": "p1_1_inspection_100k_p95_under_500ms",
+      "passed": true,
+      "observed": "N=100000, q=120, pages=120/120, p95=30.34ms",
+      "threshold": "N >= 100000 & q >= 100 & pages=100% & p95 < 500.0ms"
+    },
+    {
+      "name": "p1_1_inspection_zero_secondary_index_leaks",
+      "passed": true,
+      "observed": "leaks=0, restore=true, lifecycle=true, restart=true, terms=12",
+      "threshold": "leaks=0, restore=true, lifecycle=true, restart=true, terms=12"
+    },
+    {
+      "name": "p1_2_contradiction_precision_ge_90pct",
+      "passed": true,
+      "observed": "100.0% (manifest=true, N=100)",
+      "threshold": ">= 90.0% & manifest=true & N>=100"
+    },
+    {
+      "name": "p1_2_contradiction_recall_ge_85pct",
+      "passed": true,
+      "observed": "recall=92.7%, temporal=100.0%",
+      "threshold": "recall >= 85.0% & temporal >= 85.0%"
+    },
+    {
+      "name": "p1_2_contradiction_persistence_and_evidence",
+      "passed": true,
+      "observed": "preserved=true, full_eq=true, 5act=true, overlap=true, cold=true, bk=true",
+      "threshold": "all true"
+    },
+    {
+      "name": "p1_3_citation_support_ge_95pct",
+      "passed": true,
+      "observed": "100.0% (disclaimer=true, canonical_import=true)",
+      "threshold": ">= 95.0% & truth_disclaimer=true & canonical_import=true"
+    },
+    {
+      "name": "p1_3_zero_unauthorized_source_and_revocation_leaks",
+      "passed": true,
+      "observed": "ext=0, rev_p=0, rev_d=0, insp=0, exp=0, reingest=true, imp_blk=true, peer_blk=true, cold=true, bk=true",
+      "threshold": "0/0/0/0/0 & reingest/imp_blk/peer_blk/cold/bk=true"
+    },
+    {
+      "name": "p1_4_roi_net_cost_reduction_ge_20pct",
+      "passed": true,
+      "observed": "wfs=3, tasks=30, recs=90, net_red=75.3%, qual_delta=+10.0pp, op=$0.0165",
+      "threshold": "wfs>=3, tasks>=30, recs>=90, net_red>=20.0%, qual_delta>=-2.0pp, op>0"
+    },
+    {
+      "name": "p1_5_migration_10k_roundtrip_parity_and_safety",
+      "passed": true,
+      "observed": "N=10002, edges=143 (7v=true, bit=true, 1ulp=true), parity=100.00%, sec_blk=6, wid=0, creds=0, dups=0, eco=3, inter=true/true/true, rb10k=true (exh=10002, refs=true/true), cold=true",
+      "threshold": "N>=10000, edges>=140 (7v/bit/1ulp=true), parity=100%, sec_blk>=6, 0 wid/creds/dups, eco>=3, inter=true/true/true, exh_rb10k/refs/cold=true"
+    },
+    {
+      "name": "e1_enterprise_rbac_and_instant_revocation",
+      "passed": true,
+      "observed": "roles=5, denied=14, unauth=6, qs401=3, jwt=true/true, rev=0.3ms/0.3ms, cold=true, plain_leaks=0",
+      "threshold": "roles=5, denied>=12, unauth>=6, qs401>=3, jwt=true/true, rev<1000ms, cold=true, plain_leaks=0"
+    },
+    {
+      "name": "e2_enterprise_multitenant_zero_leak_isolation",
+      "passed": true,
+      "observed": "tenants=3, recalls=30, leaks=0, spoof=true, probe=true, edge=true, rev_iso=true, roi_mig=true, cold=true",
+      "threshold": "tenants>=3, recalls>=30, leaks=0, all isolation guards & cold_restart=true"
+    },
+    {
+      "name": "e3_enterprise_audit_chain_immutability_and_tamper_detection",
+      "passed": true,
+      "observed": "entries=25, checkpoints=1, valid=true, triggers=true/true, tamper=4/4",
+      "threshold": "entries>=25, checkpoints>=1, valid=true, triggers=true/true, tamper=4/4"
+    },
+    {
+      "name": "p2_1_fleet_1000_nodes_policy_drift_and_revocation",
+      "passed": true,
+      "observed": "enrolled=1000, unsigned_rej=true, rollout=true, drift=100/100, off=25/25, rev=10/10, hb_p95=0.02ms, drift_ms=0.02ms",
+      "threshold": "enrolled>=1000, unsigned_rej=true, rollout=true, drift=100/100, off=25/25, rev=10/10, hb_p95<=25ms, drift_ms<=50ms"
+    },
+    {
+      "name": "p2_2_learning_analytics_k5_anonymity_and_zero_revoked_leaks",
+      "passed": true,
+      "observed": "k=5 (req=1), pub=3, sup=4, small_leaks=0, rev_excl=6, rev_leaks=0, tenant_iso=true",
+      "threshold": "k>=5 (clamped from req=1), pub=3, sup=4, 0 small/rev leaks, tenant_iso=true"
+    },
+    {
+      "name": "p2_3_marketplace_signed_install_revocation_and_prometheus_metrics",
+      "passed": true,
+      "observed": "verified=5, installed=5, guards=true/true/true/true, prom=true/true (series=12)",
+      "threshold": "verified>=5, installed>=5, all 4 market guards=true, prom=true/true (series>=12)"
+    }
+  ],
+  "all_thresholds_passed": true
+}

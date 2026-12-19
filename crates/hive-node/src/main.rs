@@ -135,9 +135,9 @@ struct Args {
     #[arg(long, default_value_t = false)]
     require_peer_auth: bool,
 
-    /// Allow private/LAN/loopback outbound peer URLs (cloud metadata IPs are always blocked)
-    #[arg(long, default_value_t = true)]
-    allow_private_net: bool,
+    /// Allow private/LAN/loopback outbound peer URLs (defaults to true locally, false under --enterprise-auth; cloud metadata IPs are always blocked)
+    #[arg(long)]
+    allow_private_net: Option<bool>,
 
     /// Allow TAXII/MISP threat-intel pushes to private/LAN endpoints (defaults to false for SSRF safety)
     #[arg(long, default_value_t = false)]
@@ -147,13 +147,25 @@ struct Args {
     #[arg(long)]
     api_token: Option<String>,
 
-    /// Enable strict Enterprise RBAC authentication (scoped API keys + EdDSA OIDC JWTs, deny-by-default)
+    /// Enable strict Enterprise RBAC authentication (scoped API keys + EdDSA OIDC JWTs, deny-by-default; automatically forces --require-peer-auth)
     #[arg(long, default_value_t = false)]
     enterprise_auth: bool,
 
-    /// Optional hex-encoded Ed25519 public key for external OIDC JWT verification (defaults to node signer pubkey)
+    /// Optional hex-encoded Ed25519 public key for external OIDC JWT verification (required to accept OIDC JWTs; env: HIVE_OIDC_ISSUER_PUBKEY)
     #[arg(long)]
     oidc_issuer_pubkey: Option<String>,
+
+    /// Optional expected OIDC JWT `iss` claim (enforced strictly when set; env: HIVE_OIDC_EXPECTED_ISS)
+    #[arg(long)]
+    oidc_expected_iss: Option<String>,
+
+    /// Optional expected OIDC JWT `aud` claim (enforced strictly when set; env: HIVE_OIDC_EXPECTED_AUD)
+    #[arg(long)]
+    oidc_expected_aud: Option<String>,
+
+    /// Optional hex-encoded Ed25519 publisher root key for marketplace manifest verification (env: HIVE_MARKETPLACE_PUBLISHER_PUBKEY)
+    #[arg(long)]
+    marketplace_publisher_pubkey: Option<String>,
 
     /// Optional directory allowlist confining `/v1/bridge/import-memory-db` (defaults to ~/.hive-mind)
     #[arg(long)]
@@ -274,6 +286,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if oidc_pk.is_some() {
         node.set_oidc_issuer_pubkey(oidc_pk);
     }
+    let oidc_iss = args
+        .oidc_expected_iss
+        .or_else(|| std::env::var("HIVE_OIDC_EXPECTED_ISS").ok())
+        .filter(|s| !s.trim().is_empty());
+    if oidc_iss.is_some() {
+        node.set_oidc_expected_iss(oidc_iss);
+    }
+    let oidc_aud = args
+        .oidc_expected_aud
+        .or_else(|| std::env::var("HIVE_OIDC_EXPECTED_AUD").ok())
+        .filter(|s| !s.trim().is_empty());
+    if oidc_aud.is_some() {
+        node.set_oidc_expected_aud(oidc_aud);
+    }
+    let mkt_pk = args
+        .marketplace_publisher_pubkey
+        .or_else(|| std::env::var("HIVE_MARKETPLACE_PUBLISHER_PUBKEY").ok())
+        .filter(|s| !s.trim().is_empty());
+    if mkt_pk.is_some() {
+        node.set_marketplace_publisher_pubkey(mkt_pk);
+    }
 
     let pub_key = node.signer.public_key_hex().to_string();
     let self_endpoint = args
@@ -288,6 +321,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         || std::env::var("HIVE_ENTERPRISE_AUTH")
             .ok()
             .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    // Fail-closed Enterprise posture: force require_peer_auth=true and default allow_private_net=false (C1/C-02/M-04)
+    let require_peer_auth = args.require_peer_auth || enterprise_auth;
+    let allow_private_net = args.allow_private_net.unwrap_or(!enterprise_auth);
     let is_loopback_bind = matches!(args.host.as_str(), "127.0.0.1" | "::1" | "localhost");
     if !is_loopback_bind && api_token.is_none() && !enterprise_auth {
         tracing::warn!(
@@ -296,9 +332,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     let import_dir = args.import_dir.map(std::path::PathBuf::from).or_else(|| {
-        std::env::var("HOME")
-            .ok()
-            .map(|h| std::path::PathBuf::from(h).join(".hive-mind"))
+        if enterprise_auth {
+            None
+        } else {
+            std::env::var("HOME")
+                .ok()
+                .map(|h| std::path::PathBuf::from(h).join(".hive-mind"))
+        }
     });
     let backup_dir = args.backup_dir.map(std::path::PathBuf::from).or_else(|| {
         std::env::var("HOME")
@@ -308,8 +348,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut state = AppState::new_with_config(
         node,
         self_endpoint.clone(),
-        args.require_peer_auth,
-        args.allow_private_net,
+        require_peer_auth,
+        allow_private_net,
         args.allow_private_intel_push,
         api_token,
         import_dir,
@@ -344,7 +384,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         endpoint = %self_endpoint,
         ui = %format!("{self_endpoint}/ui"),
         federation_mode = %active_fed_mode,
-        require_peer_auth = args.require_peer_auth,
+        require_peer_auth = require_peer_auth,
+        allow_private_net = allow_private_net,
         enterprise_auth = enterprise_auth,
         "hived listening"
     );

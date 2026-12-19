@@ -13,6 +13,8 @@ fn admin_principal() -> EnterprisePrincipal {
         tenant_id: DEFAULT_TENANT_ID.into(),
         role: EnterpriseRole::FleetAdmin,
         auth_method: "test_admin".into(),
+        token_jti: None,
+        expires_at: None,
     }
 }
 
@@ -158,6 +160,7 @@ fn e1_rbac_api_keys_oidc_jwt_revocation_and_restart_persistence() {
             exp: now + 3600,
             nbf: Some(now - 5),
             iss: Some("https://idp.acme.example".into()),
+            aud: Some(serde_json::json!("hive-mind")),
         };
         jwt_valid = node.issue_oidc_jwt(&claims).unwrap();
         let p_jwt = node.authenticate_enterprise_token(&jwt_valid).unwrap();
@@ -588,6 +591,7 @@ fn p2_fleet_learning_analytics_marketplace_and_prometheus_metrics() {
                 applied_policy_sha256: Some(pol_v1.policy_sha256.clone()),
                 engram_count: 100 + i,
                 timestamp: Some(now),
+                heartbeat_sig_hex: None,
             },
             &admin,
         )
@@ -601,6 +605,7 @@ fn p2_fleet_learning_analytics_marketplace_and_prometheus_metrics() {
                 applied_policy_sha256: Some("deadbeef".into()),
                 engram_count: 50,
                 timestamp: Some(now),
+                heartbeat_sig_hex: None,
             },
             &admin,
         )
@@ -613,6 +618,7 @@ fn p2_fleet_learning_analytics_marketplace_and_prometheus_metrics() {
             applied_policy_sha256: Some(pol_v1.policy_sha256.clone()),
             engram_count: 50,
             timestamp: Some(now - 600),
+            heartbeat_sig_hex: None,
         },
         &admin,
     )
@@ -629,6 +635,7 @@ fn p2_fleet_learning_analytics_marketplace_and_prometheus_metrics() {
                 applied_policy_sha256: Some(pol_v1.policy_sha256.clone()),
                 engram_count: 50,
                 timestamp: Some(now),
+                heartbeat_sig_hex: None,
             },
             &admin,
         )
@@ -716,10 +723,16 @@ fn p2_fleet_learning_analytics_marketplace_and_prometheus_metrics() {
         .install_marketplace_integration(bad_sig, vec!["memory:read".into()], &admin)
         .is_err());
 
-    // Wildcard / over-broad scope grant MUST be rejected
-    assert!(node
-        .install_marketplace_integration(catalog[1].clone(), vec!["admin:*".into()], &admin)
-        .is_err());
+    // Non-vacuous wildcard / over-broad scope check: include all required scopes PLUS "admin:*"
+    let mut bad_scopes = catalog[1].required_scopes.clone();
+    bad_scopes.push("admin:*".into());
+    let overbroad_err = node
+        .install_marketplace_integration(catalog[1].clone(), bad_scopes, &admin)
+        .unwrap_err();
+    assert!(
+        overbroad_err.to_string().contains("over-broad or disallowed scope"),
+        "unexpected error: {overbroad_err}"
+    );
 
     // Emergency revocation disables installed integration AND blocks reinstall
     node.revoke_marketplace_integration(&m0.id, "upstream_cve", &admin)
@@ -739,8 +752,395 @@ fn p2_fleet_learning_analytics_marketplace_and_prometheus_metrics() {
         tenant_id: "org-a".into(),
         role: EnterpriseRole::Viewer,
         auth_method: "api_key".into(),
+        token_jti: None,
+        expires_at: None,
     };
     assert!(node.render_prometheus_metrics(&viewer).is_err());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v201_security_hardening_regression_suite() {
+    use hive_core::{
+        contains_credential_or_private_key, marketplace_manifest_sha256,
+        marketplace_manifest_signing_bytes, validate_outbound_url, ContradictionResolution,
+        ContradictionStatus, EngramEdge, FeedbackEvent, ForageCandidate, MigrationFormat,
+        MigrationImportRequest, PortableBundleV1, PortableEngramV1, PrivacySentry,
+        PORTABLE_SCHEMA_VERSION,
+    };
+
+    let dir = std::env::temp_dir().join(format!("hive-v201-hardening-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("hardening.db");
+    let admin = admin_principal();
+    let now = now_unix_secs();
+
+    // 1. M-04 SSRF IPv6 AWS IMDS / NAT64 / IPv4-compat unconditionally blocked even with allow_private_net=true
+    assert!(validate_outbound_url("http://[fd00:ec2::254]/latest/meta-data", true).is_err());
+    assert!(validate_outbound_url("http://[64:ff9b::169.254.169.254]/latest/meta-data", true).is_err());
+    assert!(validate_outbound_url("http://[::169.254.169.254]/latest/meta-data", true).is_err());
+
+    // 2. M-05 hive_ent_* API keys & raw JWTs scrubbed by PrivacySentry & blocked by migration scanner
+    let fake_key = format!("hive_ent_a1b2c3d4_{}", "ab".repeat(32));
+    let fake_jwt = "eyJhbGciOiJFZERTQSJ9.eyJzdWIiOiJhbGljZSJ9.abcdefghijklmnopqrstuvwxyz0123456789";
+    let sentry = PrivacySentry::default();
+    let (scrubbed_k, red_k) = sentry.scrub(&format!("my secret is {fake_key}"));
+    assert!(!scrubbed_k.contains("hive_ent_") && !red_k.is_empty());
+    let (scrubbed_j, red_j) = sentry.scrub(&format!("token={fake_jwt}"));
+    assert!(!scrubbed_j.contains("eyJhbGciOi") && !red_j.is_empty());
+    assert!(contains_credential_or_private_key(&fake_key));
+    assert!(contains_credential_or_private_key(fake_jwt));
+
+    {
+        let mut node = HiveNode::open_persistent("v201-sec", &db_path).unwrap();
+        node.create_tenant("alpha", "Alpha", &admin).unwrap();
+        node.create_tenant("beta", "Beta", &admin).unwrap();
+
+        // 3. H-04 Unconfigured OIDC issuer fails closed (no fallback to node signer key) + iss/aud check
+        let claims = OidcJwtClaims {
+            sub: "u1".into(),
+            jti: "jti-sec-1".into(),
+            tenant_id: "alpha".into(),
+            role: "viewer".into(),
+            exp: now + 3600,
+            nbf: Some(now - 5),
+            iss: Some("https://idp.good.example".into()),
+            aud: Some(serde_json::json!("hive-mind")),
+        };
+        let node_signed_jwt = node.issue_oidc_jwt(&claims).unwrap();
+        assert!(
+            node.authenticate_enterprise_token(&node_signed_jwt).is_err(),
+            "JWT MUST fail closed when oidc_issuer_pubkey is not configured"
+        );
+        node.set_oidc_issuer_pubkey(Some(node.signer.public_key_hex().to_string()));
+        node.set_oidc_expected_iss(Some("https://idp.good.example".into()));
+        node.set_oidc_expected_aud(Some("hive-mind".into()));
+        assert!(node.authenticate_enterprise_token(&node_signed_jwt).is_ok());
+
+        let mut wrong_aud = claims.clone();
+        wrong_aud.aud = Some(serde_json::json!("other-service"));
+        let bad_aud_jwt = node.issue_oidc_jwt(&wrong_aud).unwrap();
+        assert!(node.authenticate_enterprise_token(&bad_aud_jwt).is_err());
+
+        // 4. C-03 TenantAdmin denied global BackupManage, FederationManage, and tokens/revoke
+        let ta_k = node
+            .create_enterprise_api_key("alpha", EnterpriseRole::TenantAdmin, "ta", None, &admin)
+            .unwrap();
+        let p_ta = node
+            .authenticate_enterprise_token(&ta_k.plaintext_api_key)
+            .unwrap();
+        assert!(node.authorize_principal(&p_ta, EnterprisePermission::BackupManage, None).is_err());
+        assert!(node.authorize_principal(&p_ta, EnterprisePermission::FederationManage, None).is_err());
+        assert!(node.revoke_enterprise_token("jti-sec-1", "attempt", &p_ta).is_err());
+        assert!(node.create_audit_checkpoint(&p_ta).is_err());
+
+        // 5. C2/C3/C-01/H-01 Cross-tenant mitosis, feedback co_recalled_ids, forage, and import_migration blocked
+        let a1 = node
+            .ingest_with_actor(
+                make_ingest("ALPHA_PRIVATE_SECRET_ONE", "alpha", "src:a1", "agent-a", vec!["tag-a1", "domain-a"]),
+                Some("apikey:alpha-op".into()),
+            )
+            .unwrap();
+        let a2 = node
+            .ingest_with_actor(
+                make_ingest("ALPHA_PRIVATE_SECRET_TWO", "alpha", "src:a2", "agent-a", vec!["tag-a2", "domain-b"]),
+                Some("apikey:alpha-op".into()),
+            )
+            .unwrap();
+        let b1 = node
+            .ingest_with_actor(
+                make_ingest("BETA_OWNED_RECORD", "beta", "src:b1", "agent-b", vec!["tag-b1", "tag-b2"]),
+                Some("apikey:beta-op".into()),
+            )
+            .unwrap();
+
+        // Mitosis scoped strictly to beta must NOT contain alpha IDs
+        let split_b = node.execute_mitosis_split_for_tenant(Some("beta")).unwrap();
+        assert!(!split_b.child_a_engram_ids.contains(&a1.id) && !split_b.child_b_engram_ids.contains(&a1.id));
+
+        // Feedback with foreign co_recalled_ids must NOT create cross-tenant edges
+        node.apply_feedback(&FeedbackEvent {
+            query_id: "q-fb-1".into(),
+            engram_id: b1.id.clone(),
+            origin_node: node.node_id.clone(),
+            reward: 1.0,
+            session_id: "s1".into(),
+            co_recalled_ids: vec![a1.id.clone()],
+            features: None,
+            bid_score: None,
+        })
+        .unwrap();
+        assert!(
+            !node.engrams[&b1.id].edges.iter().any(|ed| ed.target_id == a1.id),
+            "cross-tenant co_recalled_ids edge must NEVER be created"
+        );
+
+        // Forage scoped to beta must NOT match or corrupt alpha's identical engram
+        let forage_rep = node
+            .admit_forage_batch_for_tenant(
+                &[ForageCandidate {
+                    claim: "ALPHA_PRIVATE_SECRET_ONE".into(),
+                    source_url: "https://beta.example/doc".into(),
+                    source_domain: "beta.example".into(),
+                    quote_hash: "qh-1".into(),
+                    kind: MemoryKind::Fact,
+                    tags: vec!["forage".into()],
+                    yield_score: 0.5,
+                }],
+                Some("beta"),
+                Some("apikey:beta-op".into()),
+            )
+            .unwrap();
+        assert_eq!(forage_rep.admitted, 1, "beta forage must not dedup against alpha");
+        assert_eq!(node.engrams[&a1.id].corroboration_count, 1);
+
+        // Import migration with cross-tenant contradiction referencing alpha's engram MUST be rejected!
+        let mut malicious_bundle = PortableBundleV1 {
+            schema_version: PORTABLE_SCHEMA_VERSION.into(),
+            exported_at: now,
+            source_node_id: "evil".into(),
+            source_ecosystem: "hive_portable_v1".into(),
+            record_count: 1,
+            credentials_excluded: true,
+            engrams: vec![PortableEngramV1 {
+                id: "beta-imp-1".into(),
+                kind: MemoryKind::Fact,
+                tier: MemoryTier::Long,
+                tier_locked: false,
+                privacy_tier: PrivacyTier::LocalOnly,
+                content: "Benign beta imported entry".into(),
+                abstract_form: None,
+                tags: vec!["beta".into()],
+                importance: 6,
+                q_value: 0.5,
+                access_count: 0,
+                corroboration_count: 1,
+                quarantined: false,
+                is_active: true,
+                deleted_at: None,
+                superseded_by: None,
+                created_at: now,
+                last_activated_at: now,
+                last_tier_change_at: now,
+                provenance: b1.provenance.clone(),
+                edges: vec![],
+                reinforcement_history: vec![],
+                tier_history: vec![],
+            }],
+            contradictions: vec![ContradictionResolution {
+                id: "evil-conflict-1".into(),
+                engram_a_id: a1.id.clone(),
+                engram_b_id: a2.id.clone(),
+                conflict_kind: hive_core::ConflictKind::DirectContradiction,
+                status: ContradictionStatus::Open,
+                detected_at: now,
+                resolved_at: None,
+                winning_engram_id: None,
+                merged_engram_id: None,
+                resolved_by: None,
+                resolution_note: None,
+                reason: "cross-tenant probe".into(),
+                history: vec![],
+                tenant_id: "beta".into(),
+            }],
+            bundle_sha256: String::new(),
+        };
+        malicious_bundle.bundle_sha256 = hive_core::compute_portable_bundle_sha256(
+            &malicious_bundle.engrams,
+            &malicious_bundle.contradictions,
+        )
+        .unwrap();
+        let imp_err = node
+            .import_migration(MigrationImportRequest {
+                format: MigrationFormat::HivePortableV1,
+                payload: serde_json::to_string(&malicious_bundle).unwrap(),
+                dry_run: false,
+                max_privacy_tier: Some(PrivacyTier::LocalOnly),
+                resume_job_id: None,
+                resume_offset: None,
+                max_items_per_batch: None,
+                actor: Some("beta-op".into()),
+                tenant_id: Some("beta".into()),
+            })
+            .unwrap_err();
+        assert!(imp_err.to_string().contains("cross-tenant contradiction"));
+
+        // Import migration with cross-tenant Associates edge MUST be rejected!
+        let mut edge_bundle = malicious_bundle.clone();
+        edge_bundle.contradictions.clear();
+        edge_bundle.engrams[0].id = "beta-imp-edge".into();
+        edge_bundle.engrams[0].edges.push(EngramEdge {
+            target_id: a1.id.clone(),
+            edge_type: EdgeType::Associates,
+            weight: 0.9,
+            updated_at: now,
+        });
+        edge_bundle.bundle_sha256 = hive_core::compute_portable_bundle_sha256(
+            &edge_bundle.engrams,
+            &edge_bundle.contradictions,
+        )
+        .unwrap();
+        let edge_err = node
+            .import_migration(MigrationImportRequest {
+                format: MigrationFormat::HivePortableV1,
+                payload: serde_json::to_string(&edge_bundle).unwrap(),
+                dry_run: false,
+                max_privacy_tier: Some(PrivacyTier::LocalOnly),
+                resume_job_id: None,
+                resume_offset: None,
+                max_items_per_batch: None,
+                actor: Some("beta-op".into()),
+                tenant_id: Some("beta".into()),
+            })
+            .unwrap_err();
+        assert!(edge_err.to_string().contains("cross-tenant edge target"));
+
+        // 6. H3/H-05 Collision-free composite PK: default tenant revoking "tenant:alpha::doc-x"
+        //    MUST NOT overwrite or un-revoke alpha's revocation of "doc-x"!
+        node.revoke_source_for_tenant("doc-x", "alpha_revoke", "secops", "alpha")
+            .unwrap();
+        node.revoke_source_for_tenant("tenant:alpha::doc-x", "default_collide", "secops", DEFAULT_TENANT_ID)
+            .unwrap();
+        assert_eq!(node.list_revoked_sources_for_tenant(Some("alpha")).len(), 1);
+        assert_eq!(node.list_revoked_sources_for_tenant(Some(DEFAULT_TENANT_ID)).len(), 1);
+
+        // 7. M-03 Spoofing provenance.author_agent across 6 ingests under 1 authenticated subject
+        //    MUST NOT bypass k >= 5 learning analytics!
+        for i in 0..6 {
+            node.ingest_with_actor(
+                make_ingest(
+                    &format!("Spoofed contributor test #{i}"),
+                    "beta",
+                    &format!("src:spoof-{i}"),
+                    &format!("forged-agent-{i}"),
+                    vec!["cohort:spoofed"],
+                ),
+                Some("apikey:single-attacker".into()),
+            )
+            .unwrap();
+        }
+        let ana_b = node
+            .compute_learning_analytics(&admin, Some("beta"), Some(1))
+            .unwrap();
+        assert!(
+            !ana_b.published_cohorts.iter().any(|c| c.cohort_tag == "cohort:spoofed"),
+            "single authenticated principal forging 6 author_agent values MUST NOT pass k >= 5"
+        );
+
+        // 8. H4/M-02/M4 Marketplace rejects undeclared scopes, case-variants, invalid 4-part SemVer,
+        //    and prerelease versions while accepting valid +build metadata
+        let cat = node.builtin_marketplace_catalog();
+        let mut extra_scopes = cat[0].required_scopes.clone();
+        extra_scopes.push("analytics:read".into());
+        assert!(node
+            .install_marketplace_integration(cat[0].clone(), extra_scopes, &admin)
+            .is_err());
+
+        let mut build_meta_ok = cat[0].clone();
+        build_meta_ok.min_hive_version = "2.0.0+build.42".into();
+        build_meta_ok.manifest_sha256 = marketplace_manifest_sha256(
+            &build_meta_ok.id,
+            &build_meta_ok.name,
+            &build_meta_ok.version,
+            &build_meta_ok.publisher,
+            &build_meta_ok.min_hive_version,
+            &build_meta_ok.max_hive_version,
+            &build_meta_ok.required_scopes,
+            build_meta_ok.least_privilege_only,
+            &build_meta_ok.description,
+        );
+        build_meta_ok.ed25519_sig = node.signer.sign_raw_bytes(&marketplace_manifest_signing_bytes(
+            &build_meta_ok.manifest_sha256,
+            &build_meta_ok.id,
+            &build_meta_ok.version,
+            &build_meta_ok.publisher,
+        ));
+        assert!(node.verify_marketplace_manifest(&build_meta_ok).is_ok());
+
+        let mut bad_4seg = cat[0].clone();
+        bad_4seg.min_hive_version = "2.0.0.1".into();
+        bad_4seg.manifest_sha256 = marketplace_manifest_sha256(
+            &bad_4seg.id,
+            &bad_4seg.name,
+            &bad_4seg.version,
+            &bad_4seg.publisher,
+            &bad_4seg.min_hive_version,
+            &bad_4seg.max_hive_version,
+            &bad_4seg.required_scopes,
+            bad_4seg.least_privilege_only,
+            &bad_4seg.description,
+        );
+        bad_4seg.ed25519_sig = node.signer.sign_raw_bytes(&marketplace_manifest_signing_bytes(
+            &bad_4seg.manifest_sha256,
+            &bad_4seg.id,
+            &bad_4seg.version,
+            &bad_4seg.publisher,
+        ));
+        assert!(node.verify_marketplace_manifest(&bad_4seg).is_err());
+
+        // 9. H5/M-01 Fleet active_fleet_policy_version preserved across cold restart (draft/rolled-back never hijack)
+        let _p1 = node
+            .publish_fleet_policy("pol-prod-1", FederationMode::LocalOnly, PrivacyTier::LocalOnly, true, 30, &admin)
+            .unwrap();
+        node.apply_fleet_rollout(Some("r-prod"), "pol-prod-1", FleetRolloutStage::Full, &admin)
+            .unwrap();
+        let _p2_draft = node
+            .publish_fleet_policy("pol-draft-2", FederationMode::MeshEnabled, PrivacyTier::FederatedSkill, false, 999, &admin)
+            .unwrap();
+        assert_eq!(node.enterprise.active_fleet_policy_version.as_deref(), Some("pol-prod-1"));
+
+        // 10. H6/H-02 Audit checkpoint SQLite triggers + attacker self-signed checkpoint forgery detection
+        node.create_audit_checkpoint(&admin).unwrap();
+        assert_eq!(node.probe_audit_checkpoints_sql_immutability(), (true, true));
+    }
+
+    // Cold restart check: composite-PK revocations + active_fleet_policy_version survive intact
+    {
+        let reloaded = HiveNode::open_persistent("v201-sec", &db_path).unwrap();
+        assert_eq!(reloaded.list_revoked_sources_for_tenant(Some("alpha")).len(), 1);
+        assert_eq!(reloaded.list_revoked_sources_for_tenant(Some(DEFAULT_TENANT_ID)).len(), 1);
+        assert_eq!(
+            reloaded.enterprise.active_fleet_policy_version.as_deref(),
+            Some("pol-prod-1"),
+            "draft policy must NEVER overwrite active_fleet_policy_version on restart"
+        );
+        assert!(reloaded.verify_enterprise_audit_chain().unwrap().verified);
+    }
+
+    // Offline checkpoint forgery attack: drop checkpoint trigger, insert attacker self-signed checkpoint -> MUST FAIL!
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let attacker = ProvenanceSigner::generate_ephemeral("attacker");
+        let tip: (i64, String) = conn
+            .query_row(
+                "SELECT seq, entry_hash FROM enterprise_audit_chain ORDER BY seq DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let fake_bytes = serde_json::to_vec(&serde_json::json!([
+            "hive-audit-checkpoint-v2",
+            "cp-forged",
+            tip.0,
+            tip.1,
+            now
+        ]))
+        .unwrap();
+        let fake_sig = attacker.sign_raw_bytes(&fake_bytes);
+        conn.execute(
+            "INSERT INTO enterprise_audit_checkpoints (checkpoint_id, seq, tip_hash, created_at, signer_pubkey, ed25519_sig)
+             VALUES ('cp-forged', ?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![tip.0, tip.1, now, attacker.public_key_hex(), fake_sig],
+        )
+        .unwrap();
+    }
+    {
+        let reloaded = HiveNode::open_persistent("v201-sec", &db_path).unwrap();
+        let rep = reloaded.verify_enterprise_audit_chain().unwrap();
+        assert!(!rep.verified, "attacker self-signed checkpoint MUST be detected");
+        assert!(rep.errors.iter().any(|e| e.contains("signer_pubkey mismatch")));
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }

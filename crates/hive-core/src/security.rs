@@ -60,6 +60,30 @@ fn check_ip_ssrf(ip: IpAddr, allow_private_net: bool) -> Result<(), String> {
                 return check_ipv4_ssrf(mapped_v4, allow_private_net);
             }
             let segs = v6.segments();
+            // Deprecated IPv4-compatible IPv6 (::a.b.c.d, excluding :: and ::1)
+            if segs[0..6] == [0, 0, 0, 0, 0, 0] && !v6.is_unspecified() && !v6.is_loopback() {
+                let compat_v4 = Ipv4Addr::new(
+                    (segs[6] >> 8) as u8,
+                    (segs[6] & 0xff) as u8,
+                    (segs[7] >> 8) as u8,
+                    (segs[7] & 0xff) as u8,
+                );
+                return check_ipv4_ssrf(compat_v4, allow_private_net);
+            }
+            // NAT64 well-known prefix (64:ff9b::/96) and local-use (64:ff9b:1::/48)
+            if segs[0] == 0x0064 && segs[1] == 0xff9b {
+                let nat64_v4 = Ipv4Addr::new(
+                    (segs[6] >> 8) as u8,
+                    (segs[6] & 0xff) as u8,
+                    (segs[7] >> 8) as u8,
+                    (segs[7] & 0xff) as u8,
+                );
+                return check_ipv4_ssrf(nat64_v4, allow_private_net);
+            }
+            // Always block AWS EC2 IPv6 IMDS (fd00:ec2::254 and fd00:ec2::/32) regardless of allow_private_net
+            if segs[0] == 0xfd00 && segs[1] == 0x0ec2 {
+                return Err(format!("SSRF guard blocked AWS IPv6 metadata address '{v6}'"));
+            }
             // Always block unspecified (::), multicast (ff00::/8), link-local (fe80::/10), site-local (fec0::/10)
             if v6.is_unspecified()
                 || v6.is_multicast()
@@ -100,8 +124,74 @@ fn check_ipv4_ssrf(v4: Ipv4Addr, allow_private_net: bool) -> Result<(), String> 
     Ok(())
 }
 
+/// Validates AND resolves an outbound URL fail-closed, returning `(host, validated_socket_addrs)`
+/// so callers (`egress.rs`) can pin resolved IPs directly on the HTTP client to eliminate DNS-rebinding TOCTOU.
+pub fn resolve_and_validate_outbound_url(
+    raw_url: &str,
+    allow_private_net: bool,
+) -> Result<(String, Vec<std::net::SocketAddr>), String> {
+    let trimmed = raw_url.trim();
+    let parsed = Url::parse(trimmed).map_err(|e| format!("invalid URL: {e}"))?;
+    match parsed.scheme() {
+        "http" | "https" => {}
+        other => return Err(format!("only http:// and https:// URLs are permitted (got '{other}')")),
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("URL userinfo credentials are not permitted; use auth headers".to_string());
+    }
+    let port = parsed.port_or_known_default().unwrap_or(80);
+    match parsed.host() {
+        None => Err("URL missing host".to_string()),
+        Some(Host::Ipv4(v4)) => {
+            check_ipv4_ssrf(v4, allow_private_net)?;
+            let ip = IpAddr::V4(v4);
+            Ok((v4.to_string(), vec![std::net::SocketAddr::new(ip, port)]))
+        }
+        Some(Host::Ipv6(v6)) => {
+            check_ip_ssrf(IpAddr::V6(v6), allow_private_net)?;
+            let ip = IpAddr::V6(v6);
+            Ok((v6.to_string(), vec![std::net::SocketAddr::new(ip, port)]))
+        }
+        Some(Host::Domain(dom)) => {
+            let host = dom.trim_end_matches('.').to_ascii_lowercase();
+            if host.is_empty() {
+                return Err("URL missing host".to_string());
+            }
+            if host == "metadata.google.internal"
+                || host == "metadata.goog"
+                || host == "metadata.azure.internal"
+                || host == "instance-data"
+            {
+                return Err(format!("SSRF guard blocked metadata host '{host}'"));
+            }
+            if !allow_private_net
+                && (host == "localhost"
+                    || host.ends_with(".localhost")
+                    || host.ends_with(".local")
+                    || host.ends_with(".internal"))
+            {
+                return Err(format!("SSRF guard blocked private/loopback host '{host}'"));
+            }
+            let addrs: Vec<std::net::SocketAddr> = (host.as_str(), port)
+                .to_socket_addrs()
+                .map_err(|e| format!("SSRF guard DNS resolution failed closed for '{host}': {e}"))?
+                .collect();
+            if addrs.is_empty() {
+                return Err(format!(
+                    "SSRF guard DNS resolution returned no addresses for '{host}'"
+                ));
+            }
+            for sa in &addrs {
+                check_ip_ssrf(sa.ip(), allow_private_net)?;
+            }
+            Ok((host, addrs))
+        }
+    }
+}
+
 /// Validates outbound URLs against SSRF using strict WHATWG URL parsing, IPv4/IPv6
-/// normalization (catching hex/decimal/IPv4-mapped IPv6 bypasses), and DNS resolution checks.
+/// normalization (catching hex/decimal/IPv4-mapped/IPv4-compat/NAT64/AWS-IPv6-IMDS bypasses),
+/// and DNS resolution checks.
 pub fn validate_outbound_url(raw_url: &str, allow_private_net: bool) -> Result<(), String> {
     let trimmed = raw_url.trim();
     let parsed = Url::parse(trimmed).map_err(|e| format!("invalid URL: {e}"))?;
@@ -137,7 +227,6 @@ pub fn validate_outbound_url(raw_url: &str, allow_private_net: bool) -> Result<(
             {
                 return Err(format!("SSRF guard blocked private/loopback host '{host}'"));
             }
-            // Best-effort DNS resolution check catches local/rebound aliases resolving to blocked IPs
             if let Ok(addrs) = (host.as_str(), port).to_socket_addrs() {
                 for sa in addrs {
                     check_ip_ssrf(sa.ip(), allow_private_net)?;
@@ -158,6 +247,16 @@ pub struct PrivacySentry {
 impl Default for PrivacySentry {
     fn default() -> Self {
         let defs: Vec<(&str, &str, &'static str)> = vec![
+            (
+                "hive_enterprise_api_key",
+                r"\bhive_ent_[A-Za-z0-9_\-]{16,}\b",
+                "[REDACTED_HIVE_API_KEY]",
+            ),
+            (
+                "jwt_token",
+                r"\beyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{20,}\b",
+                "[REDACTED_JWT]",
+            ),
             (
                 "openai_key",
                 r"\bsk-[A-Za-z0-9_\-]{12,}\b",

@@ -1762,37 +1762,19 @@ impl HiveStore {
         Ok(out)
     }
 
-    fn revocation_storage_key(rec: &SourceRevocationRecord) -> String {
-        if rec.tenant_id == crate::enterprise_types::DEFAULT_TENANT_ID {
-            rec.source_id.clone()
-        } else {
-            format!("tenant:{}::{}", rec.tenant_id, rec.source_id)
-        }
-    }
-
-    fn telemetry_storage_key(rec: &UsageTelemetryRecord) -> String {
-        if rec.tenant_id == crate::enterprise_types::DEFAULT_TENANT_ID {
-            rec.task_id.clone()
-        } else {
-            format!("tenant:{}::{}", rec.tenant_id, rec.task_id)
-        }
-    }
-
     pub fn save_revoked_source(&self, rec: &SourceRevocationRecord) -> HiveResult<()> {
         let json = serde_json::to_string(rec)?;
-        let storage_key = Self::revocation_storage_key(rec);
         let conn = self
             .conn
             .lock()
             .map_err(|e| HiveError::Storage(e.to_string()))?;
         conn.execute(
-            "INSERT INTO revoked_sources (source_id, revoked_at, payload_json, tenant_id)
+            "INSERT INTO revoked_sources (tenant_id, source_id, revoked_at, payload_json)
              VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(source_id) DO UPDATE SET
+             ON CONFLICT(tenant_id, source_id) DO UPDATE SET
                revoked_at = excluded.revoked_at,
-               payload_json = excluded.payload_json,
-               tenant_id = excluded.tenant_id",
-            params![storage_key, rec.revoked_at, json, rec.tenant_id],
+               payload_json = excluded.payload_json",
+            params![rec.tenant_id, rec.source_id, rec.revoked_at, json],
         )
         .map_err(|e| HiveError::Storage(e.to_string()))?;
         Ok(())
@@ -1820,19 +1802,17 @@ impl HiveStore {
 
     pub fn upsert_usage_telemetry(&self, rec: &UsageTelemetryRecord) -> HiveResult<()> {
         let json = serde_json::to_string(rec)?;
-        let task_key = Self::telemetry_storage_key(rec);
         let conn = self
             .conn
             .lock()
             .map_err(|e| HiveError::Storage(e.to_string()))?;
         conn.execute(
-            "INSERT INTO usage_telemetry (task_id, arm, timestamp, payload_json, tenant_id)
+            "INSERT INTO usage_telemetry (tenant_id, task_id, arm, timestamp, payload_json)
              VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(task_id, arm) DO UPDATE SET
+             ON CONFLICT(tenant_id, task_id, arm) DO UPDATE SET
                timestamp = excluded.timestamp,
-               payload_json = excluded.payload_json,
-               tenant_id = excluded.tenant_id",
-            params![task_key, rec.arm, rec.timestamp, json, rec.tenant_id],
+               payload_json = excluded.payload_json",
+            params![rec.tenant_id, rec.task_id, rec.arm, rec.timestamp, json],
         )
         .map_err(|e| HiveError::Storage(e.to_string()))?;
         Ok(())
@@ -2258,15 +2238,13 @@ impl HiveStore {
         let tx = conn
             .transaction()
             .map_err(|e| HiveError::Storage(e.to_string()))?;
-        let storage_key = Self::revocation_storage_key(rec);
         tx.execute(
-            "INSERT INTO revoked_sources (source_id, revoked_at, payload_json, tenant_id)
+            "INSERT INTO revoked_sources (tenant_id, source_id, revoked_at, payload_json)
              VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(source_id) DO UPDATE SET
+             ON CONFLICT(tenant_id, source_id) DO UPDATE SET
                revoked_at = excluded.revoked_at,
-               payload_json = excluded.payload_json,
-               tenant_id = excluded.tenant_id",
-            params![storage_key, rec.revoked_at, rec_json, rec.tenant_id],
+               payload_json = excluded.payload_json",
+            params![rec.tenant_id, rec.source_id, rec.revoked_at, rec_json],
         )
         .map_err(|e| HiveError::Storage(e.to_string()))?;
         for actor in updated_engrams {
@@ -2691,6 +2669,7 @@ mod tests {
             outcome: "pending".to_string(),
             http_status: None,
             reason: None,
+            tenant_id: None,
         };
         store.append_egress_audit(&entry).unwrap();
         store
@@ -2727,6 +2706,7 @@ mod tests {
             outcome: "pending".to_string(),
             http_status: None,
             reason: None,
+            tenant_id: None,
         };
         store.append_egress_audit(&pending_entry).unwrap();
 
@@ -2764,6 +2744,7 @@ mod tests {
                 outcome: "sent".to_string(),
                 http_status: Some(200),
                 reason: None,
+                tenant_id: None,
             })
             .unwrap();
 
@@ -2828,6 +2809,7 @@ mod tests {
             outcome: "pending".to_string(),
             http_status: None,
             reason: None,
+            tenant_id: None,
         };
 
         // 1. Normal single-row append increments stats exactly once

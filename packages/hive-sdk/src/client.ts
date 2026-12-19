@@ -122,6 +122,7 @@ export class HiveClient {
     if (filter.sort_by) params.set("sort_by", filter.sort_by);
     if (typeof filter.limit === "number") params.set("limit", String(filter.limit));
     if (typeof filter.offset === "number") params.set("offset", String(filter.offset));
+    if (filter.tenant_id) params.set("tenant_id", filter.tenant_id);
     const qs = params.toString();
     return this.requestJson(qs ? `/v1/engrams?${qs}` : "/v1/engrams");
   }
@@ -517,7 +518,8 @@ export class HiveClient {
       headers: this.authHeaders(),
     });
     if (!resp.ok) {
-      throw new Error(`export-memory-md failed (${resp.status})`);
+      const text = await resp.text().catch(() => resp.statusText);
+      throw new HiveHttpError("GET", "/v1/bridge/export-memory-md", resp.status, resp.statusText, text);
     }
     return await resp.text();
   }
@@ -642,6 +644,7 @@ export class HiveClient {
     applied_policy_sha256?: string;
     engram_count: number;
     timestamp?: number;
+    heartbeat_sig_hex?: string;
   }): Promise<Record<string, unknown>> {
     return this.requestJson("/v1/enterprise/fleet/heartbeat", {
       method: "POST",

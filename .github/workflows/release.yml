@@ -7,12 +7,12 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to attach prebuilt binaries to (e.g. v1.1.4)"
+        description: "Release tag to attach prebuilt binaries to (e.g. v2.0.1)"
         required: true
         type: string
 
 permissions:
-  contents: write
+  contents: read
   checks: read
   actions: read
 
@@ -28,10 +28,16 @@ jobs:
         id: verify
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+          REPO: ${{ github.repository }}
         run: |
-          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          set -euo pipefail
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "ERROR: Invalid release tag format: ${TAG}" >&2
+            exit 1
+          fi
           git init --object-format=sha256 repo-check
-          git -C repo-check remote add origin "https://github.com/${{ github.repository }}.git"
+          git -C repo-check remote add origin "https://github.com/${REPO}.git"
           AUTH_B64=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')
           git -C repo-check -c "http.https://github.com/.extraHeader=AUTHORIZATION: basic ${AUTH_B64}" \
             fetch --no-tags --depth=1 origin "refs/tags/${TAG}"
@@ -40,7 +46,7 @@ jobs:
           echo "Verifying exact CI workflow (.github/workflows/ci.yml, branch=main, event=push) for immutable commit ${TAG} -> ${TAG_COMMIT}"
 
           for attempt in $(seq 1 40); do
-            MATCH=$(gh api "repos/${{ github.repository }}/actions/workflows/ci.yml/runs?head_sha=${TAG_COMMIT}&branch=main&event=push&per_page=10" \
+            MATCH=$(gh api "repos/${REPO}/actions/workflows/ci.yml/runs?head_sha=${TAG_COMMIT}&branch=main&event=push&per_page=10" \
               --jq '[.workflow_runs[] | select(.path == ".github/workflows/ci.yml" and .head_sha == "'"${TAG_COMMIT}"'" and .head_branch == "main" and .event == "push")] | sort_by(.id) | last | "\(.id // 0):\(.status // "missing"):\(.conclusion // "none")"' 2>/dev/null || echo "0:error:none")
             echo "[attempt ${attempt}/40] exact CI workflow run=${MATCH}"
             RUN_ID="${MATCH%%:*}"
@@ -48,7 +54,7 @@ jobs:
             STATUS="${REST%%:*}"
             CONCLUSION="${REST#*:}"
             if [ "$STATUS" = "completed" ] && [ "$CONCLUSION" = "success" ] && [ "$RUN_ID" != "0" ]; then
-              BUILD_JOB=$(gh api "repos/${{ github.repository }}/actions/runs/${RUN_ID}/jobs" \
+              BUILD_JOB=$(gh api "repos/${REPO}/actions/runs/${RUN_ID}/jobs" \
                 --jq '[.jobs[] | select(.name == "build")] | last | "\(.status // "missing"):\(.conclusion // "none")"' 2>/dev/null || echo "error:none")
               echo "Verified CI run ${RUN_ID} build job=${BUILD_JOB}"
               if [ "$BUILD_JOB" = "completed:success" ]; then
@@ -90,9 +96,11 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           IMMUTABLE_SHA: ${{ needs.verify-ci-green.outputs.commit }}
+          REPO: ${{ github.repository }}
         run: |
+          set -euo pipefail
           git init --object-format=sha256 .
-          git remote add origin "https://github.com/${{ github.repository }}.git"
+          git remote add origin "https://github.com/${REPO}.git"
           AUTH_B64=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')
           git -c "http.https://github.com/.extraHeader=AUTHORIZATION: basic ${AUTH_B64}" \
             fetch --no-tags --depth=1 origin "$IMMUTABLE_SHA"
@@ -114,16 +122,26 @@ jobs:
           key: release-${{ matrix.target }}
 
       - name: Build release hived binary
-        run: cargo build --release -p hive-node --target ${{ matrix.target }}
+        env:
+          TARGET_TRIPLE: ${{ matrix.target }}
+        run: cargo build --release -p hive-node --target "$TARGET_TRIPLE"
 
       - name: Package tarball & SHA-256 digest
         shell: bash
+        env:
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+          TARGET_TRIPLE: ${{ matrix.target }}
+          ARCHIVE_TARGET: ${{ matrix.archive_target }}
         run: |
-          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          set -euo pipefail
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "ERROR: Invalid release tag format: ${TAG}" >&2
+            exit 1
+          fi
           OUT_DIR="dist-release"
           mkdir -p "$OUT_DIR"
-          BIN_PATH="target/${{ matrix.target }}/release/hived"
-          ARCHIVE="hived-${TAG}-${{ matrix.archive_target }}.tar.gz"
+          BIN_PATH="target/${TARGET_TRIPLE}/release/hived"
+          ARCHIVE="hived-${TAG}-${ARCHIVE_TARGET}.tar.gz"
           tar -czf "${OUT_DIR}/${ARCHIVE}" -C "$(dirname "$BIN_PATH")" hived
           if command -v sha256sum >/dev/null 2>&1; then
             (cd "$OUT_DIR" && sha256sum "$ARCHIVE" > "${ARCHIVE}.sha256")
@@ -142,6 +160,8 @@ jobs:
     name: Validate complete release evidence, upload all assets to draft, then publish
     needs: [verify-ci-green, build-binary]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Download all built archives
         uses: actions/download-artifact@v4
@@ -153,10 +173,17 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           IMMUTABLE_SHA: ${{ needs.verify-ci-green.outputs.commit }}
+          CI_RUN_ID: ${{ needs.verify-ci-green.outputs.ci_run_id }}
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+          REPO: ${{ github.repository }}
         run: |
-          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          set -euo pipefail
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "ERROR: Invalid release tag format: ${TAG}" >&2
+            exit 1
+          fi
           git init --object-format=sha256 repo-src
-          git -C repo-src remote add origin "https://github.com/${{ github.repository }}.git"
+          git -C repo-src remote add origin "https://github.com/${REPO}.git"
           AUTH_B64=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')
           git -C repo-src -c "http.https://github.com/.extraHeader=AUTHORIZATION: basic ${AUTH_B64}" \
             fetch --no-tags --depth=1 origin "$IMMUTABLE_SHA"
@@ -188,7 +215,7 @@ jobs:
           cat *.sha256 | sort > SHA256SUMS.txt
           cat SHA256SUMS.txt
           # Refuse to mutate any already-published release!
-          if gh release view "$TAG" --repo "${{ github.repository }}" --json isDraft >/tmp/rel_state.json 2>/dev/null; then
+          if gh release view "$TAG" --repo "$REPO" --json isDraft >/tmp/rel_state.json 2>/dev/null; then
             IS_DRAFT=$(python3 -c 'import json; print("true" if json.load(open("/tmp/rel_state.json")).get("isDraft") else "false")')
             if [ "$IS_DRAFT" != "true" ]; then
               echo "ERROR: Refusing to mutate already-published release ${TAG}!" >&2
@@ -196,34 +223,33 @@ jobs:
             fi
             echo "Existing draft release found for ${TAG}; updating draft assets before atomic publication."
           else
-            CI_RUN_ID="${{ needs.verify-ci-green.outputs.ci_run_id }}"
             cat > /tmp/release_notes.md <<EOF
           # HIVE MIND ${TAG}
 
           - **Verified Immutable Commit (\`main\`):** \`${IMMUTABLE_SHA}\`
-          - **Exact-Commit \`main\` CI (\`.github/workflows/ci.yml\`):** [Run \`${CI_RUN_ID}\`](https://github.com/${{ github.repository }}/actions/runs/${CI_RUN_ID}) — passed strictly before release publication
-          - **Pre-Publication Verification:** All 3 platform archives built from \`${IMMUTABLE_SHA}\`, defined schema/corpus/retrieval-inequality/overflow-free serial-timing-feasibility & all canonical P0/P1 threshold checks validated (\`test-evidence-validator.py\`, \`validate-evidence.py\`, \`check-readme-reconciliation.py\`, \`verify-checkpoint.py\`), draft assets re-downloaded and SHA-256-verified byte-for-byte, and published Linux x86_64 binary smoke-executed prior to publishing.
+          - **Exact-Commit \`main\` CI (\`.github/workflows/ci.yml\`):** [Run \`${CI_RUN_ID}\`](https://github.com/${REPO}/actions/runs/${CI_RUN_ID}) — passed strictly before release publication
+          - **Pre-Publication Verification:** All 3 platform archives built from \`${IMMUTABLE_SHA}\`, defined schema/corpus/retrieval-inequality/overflow-free serial-timing-feasibility & all canonical P0/P1/Enterprise threshold checks validated (\`test-evidence-validator.py\`, \`validate-evidence.py\`, \`check-readme-reconciliation.py\`, \`verify-checkpoint.py\`), draft assets re-downloaded and SHA-256-verified byte-for-byte, and published Linux x86_64 binary smoke-executed prior to publishing.
 
           ## Failure-Propagating Version-Pinned Install
           \`\`\`bash
-          curl -fsSL https://github.com/${{ github.repository }}/releases/download/${TAG}/install.sh -o install.sh \\
-            && curl -fsSL https://github.com/${{ github.repository }}/releases/download/${TAG}/SHA256SUMS.txt -o SHA256SUMS.txt \\
+          curl --proto '=https' --tlsv1.2 -fsSL https://github.com/${REPO}/releases/download/${TAG}/install.sh -o install.sh \\
+            && curl --proto '=https' --tlsv1.2 -fsSL https://github.com/${REPO}/releases/download/${TAG}/SHA256SUMS.txt -o SHA256SUMS.txt \\
             && grep " install.sh\$" SHA256SUMS.txt | (command -v sha256sum >/dev/null && sha256sum -c - || shasum -a 256 -c -) \\
             && bash install.sh --version ${TAG}
           \`\`\`
           EOF
             sed -i 's/^          //' /tmp/release_notes.md
-            gh release create "$TAG" --repo "${{ github.repository }}" --target "$IMMUTABLE_SHA" --title "HIVE MIND ${TAG}" --notes-file /tmp/release_notes.md --draft
+            gh release create "$TAG" --repo "$REPO" --target "$IMMUTABLE_SHA" --title "HIVE MIND ${TAG}" --notes-file /tmp/release_notes.md --draft
           fi
 
-          gh release upload "$TAG" --repo "${{ github.repository }}" --clobber *.tar.gz install.sh "evidence-${TAG}.json" SHA256SUMS.txt
+          gh release upload "$TAG" --repo "$REPO" --clobber *.tar.gz install.sh "evidence-${TAG}.json" SHA256SUMS.txt
 
           # Re-download EVERY draft asset from GitHub, verify exact 6-file set, byte-for-byte SHA-256 digests,
           # 3-platform binary headers, AND smoke-execute the downloaded Linux x86_64 binary BEFORE publishing!
           VERIFY_DIR="/tmp/verify-draft-${TAG}"
           rm -rf "$VERIFY_DIR"
           mkdir -p "$VERIFY_DIR"
-          gh release download "$TAG" --repo "${{ github.repository }}" --dir "$VERIFY_DIR"
+          gh release download "$TAG" --repo "$REPO" --dir "$VERIFY_DIR"
           python3 - "$TAG" "$EXPECTED_VER" "$VERIFY_DIR" "$(pwd)/SHA256SUMS.txt" <<'PY'
           import json, os, socket, subprocess, sys, tarfile, time, urllib.request
           tag, ver, vdir, local_sums = sys.argv[1:5]
@@ -289,4 +315,4 @@ jobs:
           PY
 
           # Atomically publish the verified draft release
-          gh release edit "$TAG" --repo "${{ github.repository }}" --draft=false --latest
+          gh release edit "$TAG" --repo "$REPO" --draft=false --latest
