@@ -1249,6 +1249,7 @@ pub fn bench_p1_3_provenance_audit(quiet: bool) -> ProvenanceAuditReport {
             resume_offset: None,
             max_items_per_batch: None,
             actor: Some("bench".into()),
+            tenant_id: None,
         })
         .is_err();
 
@@ -1278,6 +1279,7 @@ pub fn bench_p1_3_provenance_audit(quiet: bool) -> ProvenanceAuditReport {
             resume_offset: None,
             max_items_per_batch: None,
             actor: Some("bench".into()),
+            tenant_id: None,
         })
         .unwrap();
     let revoked_import_blocked = reimport_job.imported_count == 0
@@ -1626,6 +1628,7 @@ pub fn bench_p1_4_roi_benchmark(quiet: bool) -> RoiBenchmarkReport {
             llm_cost_usd: 0.0,
             hive_operating_cost_usd: 0.0,
             total_cost_usd: 0.0,
+            tenant_id: "default".into(),
         })
         .unwrap();
 
@@ -1663,6 +1666,7 @@ pub fn bench_p1_4_roi_benchmark(quiet: bool) -> RoiBenchmarkReport {
             llm_cost_usd: 0.0,
             hive_operating_cost_usd: 0.0,
             total_cost_usd: 0.0,
+            tenant_id: "default".into(),
         })
         .unwrap();
 
@@ -1707,6 +1711,7 @@ pub fn bench_p1_4_roi_benchmark(quiet: bool) -> RoiBenchmarkReport {
             llm_cost_usd: 0.0,
             hive_operating_cost_usd: hive_op_usd,
             total_cost_usd: 0.0,
+            tenant_id: "default".into(),
         })
         .unwrap();
     }
@@ -1959,6 +1964,7 @@ pub fn bench_p1_5_migration_audit(quiet: bool) -> MigrationAuditReport {
                 resume_offset: Some(1),
                 max_items_per_batch: Some(10),
                 actor: Some("bench".into()),
+                tenant_id: None,
             })
             .is_err();
         let legacy_job = hive_core::MigrationJobRecord {
@@ -1980,6 +1986,7 @@ pub fn bench_p1_5_migration_audit(quiet: bool) -> MigrationAuditReport {
             id_mappings: HashMap::new(),
             lossy_mappings: Vec::new(),
             privacy_widening_blocked: 0,
+            tenant_id: "default".into(),
         };
         gn.migration_jobs
             .insert(legacy_job.job_id.clone(), legacy_job);
@@ -1993,6 +2000,7 @@ pub fn bench_p1_5_migration_audit(quiet: bool) -> MigrationAuditReport {
                 resume_offset: Some(1),
                 max_items_per_batch: Some(10),
                 actor: Some("bench".into()),
+                tenant_id: None,
             })
             .is_err();
         (fresh_rej && gn.engrams.is_empty(), legacy_rej)
@@ -2023,6 +2031,7 @@ pub fn bench_p1_5_migration_audit(quiet: bool) -> MigrationAuditReport {
             resume_offset: Some(0),
             max_items_per_batch: Some(4_000),
             actor: Some("bench".into()),
+            tenant_id: None,
         })
         .unwrap();
     let chunk1_persisted_full_map = j1.id_mappings.len() == expected_ids.len();
@@ -2045,6 +2054,7 @@ pub fn bench_p1_5_migration_audit(quiet: bool) -> MigrationAuditReport {
             resume_offset: Some(4_000),
             max_items_per_batch: Some(12_000),
             actor: Some("bench".into()),
+            tenant_id: None,
         })
         .is_err();
 
@@ -2058,6 +2068,7 @@ pub fn bench_p1_5_migration_audit(quiet: bool) -> MigrationAuditReport {
             resume_offset: Some(4_000),
             max_items_per_batch: Some(12_000),
             actor: Some("bench".into()),
+            tenant_id: None,
         })
         .unwrap();
     let resumable_ok = j1.status == "in_progress" && j2.status == "completed";
@@ -2172,6 +2183,7 @@ pub fn bench_p1_5_migration_audit(quiet: bool) -> MigrationAuditReport {
             resume_offset: None,
             max_items_per_batch: None,
             actor: Some("bench".into()),
+            tenant_id: None,
         })
         .unwrap();
 
@@ -2288,6 +2300,7 @@ pub fn bench_p1_5_migration_audit(quiet: bool) -> MigrationAuditReport {
                 resume_offset: None,
                 max_items_per_batch: None,
                 actor: Some("bench".into()),
+                tenant_id: None,
             })
             .unwrap();
         all_ceilings_ok &= cj.imported_count == 3;
@@ -2318,6 +2331,7 @@ pub fn bench_p1_5_migration_audit(quiet: bool) -> MigrationAuditReport {
             resume_offset: None,
             max_items_per_batch: None,
             actor: Some("bench".into()),
+            tenant_id: None,
         })
         .unwrap();
     if claude.imported_count == 2 && claude.rejected_secrets_or_revoked == 1 {
@@ -2336,6 +2350,7 @@ pub fn bench_p1_5_migration_audit(quiet: bool) -> MigrationAuditReport {
             resume_offset: None,
             max_items_per_batch: None,
             actor: Some("bench".into()),
+            tenant_id: None,
         })
         .unwrap();
     if cursor.imported_count == 2 && cursor.privacy_widening_blocked == 2 && !cursor.lossy_mappings.is_empty() {
@@ -2354,6 +2369,7 @@ pub fn bench_p1_5_migration_audit(quiet: bool) -> MigrationAuditReport {
             resume_offset: None,
             max_items_per_batch: None,
             actor: Some("bench".into()),
+            tenant_id: None,
         })
         .unwrap();
     if mem0.imported_count == 2
@@ -2391,6 +2407,7 @@ pub fn bench_p1_5_migration_audit(quiet: bool) -> MigrationAuditReport {
                 resume_offset: Some(0),
                 max_items_per_batch: Some(1),
                 actor: Some("bench".into()),
+                tenant_id: None,
             })
             .unwrap();
         let arc_f1 = Arc::new(nf);
@@ -2408,6 +2425,7 @@ pub fn bench_p1_5_migration_audit(quiet: bool) -> MigrationAuditReport {
                 resume_offset: Some(0),
                 max_items_per_batch: Some(1),
                 actor: Some("bench".into()),
+                tenant_id: None,
             })
             .unwrap();
         let b_id = jb.id_mappings["probe-next"].clone();
@@ -2421,6 +2439,7 @@ pub fn bench_p1_5_migration_audit(quiet: bool) -> MigrationAuditReport {
                 resume_offset: Some(1),
                 max_items_per_batch: Some(1),
                 actor: Some("bench".into()),
+                tenant_id: None,
             })
             .unwrap();
         let coexist_ok = ja1.status == "in_progress"
@@ -2461,6 +2480,7 @@ pub fn bench_p1_5_migration_audit(quiet: bool) -> MigrationAuditReport {
             resume_offset: Some(0),
             max_items_per_batch: Some(1),
             actor: Some("bench".into()),
+            tenant_id: None,
         })
         .unwrap();
         let rb_job = nr
@@ -2473,6 +2493,7 @@ pub fn bench_p1_5_migration_audit(quiet: bool) -> MigrationAuditReport {
                 resume_offset: Some(0),
                 max_items_per_batch: Some(1),
                 actor: Some("bench".into()),
+                tenant_id: None,
             })
             .unwrap();
         let rb_id = rb_job.id_mappings["probe-next"].clone();
@@ -2485,6 +2506,7 @@ pub fn bench_p1_5_migration_audit(quiet: bool) -> MigrationAuditReport {
             resume_offset: Some(1),
             max_items_per_batch: Some(1),
             actor: Some("bench".into()),
+            tenant_id: None,
         })
         .unwrap();
         nr.rollback_migration_job("rev-b", "bench").unwrap();
@@ -2525,6 +2547,7 @@ pub fn bench_p1_5_migration_audit(quiet: bool) -> MigrationAuditReport {
             resume_offset: Some(0),
             max_items_per_batch: Some(1),
             actor: Some("bench".into()),
+            tenant_id: None,
         })
         .unwrap();
         // Inject an out-of-band foreign occupant directly into RAM (in-memory node check) & verify fail-closed!
@@ -2544,6 +2567,7 @@ pub fn bench_p1_5_migration_audit(quiet: bool) -> MigrationAuditReport {
                 resume_offset: Some(1),
                 max_items_per_batch: Some(1),
                 actor: Some("bench".into()),
+                tenant_id: None,
             })
             .is_err();
         let content_untouched = no.engrams.get("probe-next").map(|e| e.content.as_str())

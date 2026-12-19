@@ -301,6 +301,62 @@ export const MCP_TOOLS = [
       required: ["action"],
     },
   },
+  {
+    name: "hive_enterprise_audit",
+    description:
+      "Inspect, cryptographically verify, or create a signed checkpoint over the append-only SHA-256 + Ed25519 enterprise audit chain.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: { type: "string", enum: ["list", "verify", "checkpoint"] },
+        tenant_id: { type: "string" },
+        limit: { type: "integer", minimum: 1, maximum: 500 },
+      },
+      required: ["action"],
+    },
+  },
+  {
+    name: "hive_fleet_status",
+    description:
+      "Inspect managed enterprise fleet node health, policy compliance drift, or revoke a compromised fleet node.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: { type: "string", enum: ["drift", "nodes", "revoke"] },
+        node_id: { type: "string" },
+        reason: { type: "string" },
+        stale_after_secs: { type: "integer", minimum: 1 },
+      },
+      required: ["action"],
+    },
+  },
+  {
+    name: "hive_learning_analytics",
+    description:
+      "Compute privacy-preserving organizational learning analytics with fail-closed k >= 5 cohort suppression and revoked-record exclusion.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        tenant_id: { type: "string" },
+        k_min: { type: "integer", minimum: 5 },
+      },
+    },
+  },
+  {
+    name: "hive_marketplace",
+    description:
+      "List, install (Ed25519 signature + least-privilege verified), uninstall, or emergency-revoke signed commercial marketplace integrations.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: { type: "string", enum: ["list", "install", "uninstall", "revoke"] },
+        integration_id: { type: "string" },
+        granted_scopes: { type: "array", items: { type: "string" } },
+        reason: { type: "string" },
+      },
+      required: ["action"],
+    },
+  },
 ] as const;
 
 export const MCP_RESOURCES = [
@@ -353,7 +409,7 @@ export class HiveMcpServer {
               },
               serverInfo: {
                 name: "hive-mind-mcp",
-                version: "1.2.6",
+                version: "2.0.0",
               },
             },
           };
@@ -676,6 +732,64 @@ export class HiveMcpServer {
           );
         }
         throw new Error(`Unsupported hive_migrate action: ${action}`);
+      }
+
+      case "hive_enterprise_audit": {
+        const action = String(args.action ?? "verify");
+        if (action === "verify") return this.client.verifyEnterpriseAuditChain();
+        if (action === "checkpoint") return this.client.createAuditCheckpoint();
+        if (action === "list") {
+          return this.client.listEnterpriseAudit({
+            tenant_id: typeof args.tenant_id === "string" ? args.tenant_id : undefined,
+            limit: typeof args.limit === "number" ? args.limit : 50,
+          });
+        }
+        throw new Error(`Unsupported hive_enterprise_audit action: ${action}`);
+      }
+
+      case "hive_fleet_status": {
+        const action = String(args.action ?? "drift");
+        if (action === "drift") {
+          const stale = typeof args.stale_after_secs === "number" ? args.stale_after_secs : 120;
+          return this.client.getFleetDrift(stale);
+        }
+        if (action === "nodes") return this.client.listFleetNodes();
+        if (action === "revoke") {
+          return this.client.revokeFleetNode(
+            String(args.node_id ?? ""),
+            typeof args.reason === "string" ? args.reason : "mcp_fleet_revocation"
+          );
+        }
+        throw new Error(`Unsupported hive_fleet_status action: ${action}`);
+      }
+
+      case "hive_learning_analytics":
+        return this.client.getLearningAnalytics({
+          tenant_id: typeof args.tenant_id === "string" ? args.tenant_id : undefined,
+          k_min: typeof args.k_min === "number" ? args.k_min : undefined,
+        });
+
+      case "hive_marketplace": {
+        const action = String(args.action ?? "list");
+        if (action === "list") return this.client.listMarketplace();
+        if (action === "install") {
+          return this.client.installMarketplaceIntegration({
+            integration_id: String(args.integration_id ?? ""),
+            granted_scopes: Array.isArray(args.granted_scopes)
+              ? args.granted_scopes.map(String)
+              : undefined,
+          });
+        }
+        if (action === "uninstall") {
+          return this.client.uninstallMarketplaceIntegration(String(args.integration_id ?? ""));
+        }
+        if (action === "revoke") {
+          return this.client.revokeMarketplaceIntegration(
+            String(args.integration_id ?? ""),
+            typeof args.reason === "string" ? args.reason : "mcp_marketplace_revocation"
+          );
+        }
+        throw new Error(`Unsupported hive_marketplace action: ${action}`);
       }
 
       default:

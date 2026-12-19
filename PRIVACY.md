@@ -65,7 +65,7 @@ Every allowed governed outbound HTTP transmission executes a 6-step sequence ins
 
 ---
 
-## 4. Provenance Boundaries, Transitive Source Revocation & Migration Safety (`v1.2.6`)
+## 4. Provenance Boundaries, Transitive Source Revocation & Migration Safety (`v2.0.0`)
 
 1. **Recorded Origin ≠ Verified Factual Truth (`MemoryProvenance` — Canonical Enforcement):** Every live memory provenance record carries `verification_status: "recorded_origin_unverified_truth"` (and `"revoked"` strictly on revoked tombstones). Direct `ingest()` and `ingest_fast_bulk()` enforce canonical status automatically, and `hive-portable-v1` migration import (`validate_portable_bundle`) fails closed on any non-canonical or forged `verification_status` value so trust claims cannot be smuggled across node boundaries. Source URIs, file paths, commit hashes, or node Ed25519 signatures establish **recorded origin and tamper evidence**, never factual truth of the underlying claim.
 2. **External Caller Metadata Scrubbing:** When `recall`, `inspect`, or `provenance` responses cross an external/federated boundary (`caller_zone != Local`), local file paths (`location`, local `source_uri`) and internal `author_agent` identifiers are redacted (`"[redacted-local-path]"`, `"[redacted-agent]"`) before serialization (`provenance_audit.unauthorized_source_disclosures == 0`).

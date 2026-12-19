@@ -454,6 +454,33 @@ impl ProvenanceSigner {
         hex::encode(sig.to_bytes())
     }
 
+    /// Signs exact raw bytes with this node's Ed25519 key (RFC 8032 / RFC 8037 EdDSA).
+    pub fn sign_raw_bytes(&self, bytes: &[u8]) -> String {
+        let sig = self.signing_key.sign(bytes);
+        hex::encode(sig.to_bytes())
+    }
+
+    /// Verifies an Ed25519 signature hex over exact raw bytes against a 32-byte hex public key.
+    pub fn verify_raw_bytes(public_key_hex: &str, bytes: &[u8], sig_hex: &str) -> bool {
+        let Ok(pk_bytes) = hex::decode(public_key_hex) else {
+            return false;
+        };
+        let Ok(pk_arr): Result<[u8; 32], _> = pk_bytes.try_into() else {
+            return false;
+        };
+        let Ok(vk) = VerifyingKey::from_bytes(&pk_arr) else {
+            return false;
+        };
+        let Ok(sig_bytes) = hex::decode(sig_hex) else {
+            return false;
+        };
+        let Ok(sig_arr): Result<[u8; 64], _> = sig_bytes.try_into() else {
+            return false;
+        };
+        let sig = Signature::from_bytes(&sig_arr);
+        vk.verify(bytes, &sig).is_ok()
+    }
+
     /// Produces a mutual-auth HTTP signature over `(method, path, timestamp_secs, body_sha256)`.
     pub fn sign_http_request(&self, method: &str, path: &str, timestamp_secs: i64, body: &[u8]) -> String {
         self.sign_http_request_with_nonce(method, path, timestamp_secs, "", body)

@@ -17,4 +17,5 @@ rand_chacha.workspace = true
 sha2.workspace = true
 hex.workspace = true
 reqwest.workspace = true
+rusqlite.workspace = true
 uuid.workspace = true

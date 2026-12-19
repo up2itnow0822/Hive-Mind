@@ -2,6 +2,7 @@ mod api;
 mod consolidator;
 mod egress;
 mod embedders;
+mod enterprise_api;
 mod gossip;
 mod ui;
 
@@ -146,6 +147,14 @@ struct Args {
     #[arg(long)]
     api_token: Option<String>,
 
+    /// Enable strict Enterprise RBAC authentication (scoped API keys + EdDSA OIDC JWTs, deny-by-default)
+    #[arg(long, default_value_t = false)]
+    enterprise_auth: bool,
+
+    /// Optional hex-encoded Ed25519 public key for external OIDC JWT verification (defaults to node signer pubkey)
+    #[arg(long)]
+    oidc_issuer_pubkey: Option<String>,
+
     /// Optional directory allowlist confining `/v1/bridge/import-memory-db` (defaults to ~/.hive-mind)
     #[arg(long)]
     import_dir: Option<String>,
@@ -258,6 +267,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let active_fed_mode = node.federation_policy.mode.as_str().to_string();
 
+    let oidc_pk = args
+        .oidc_issuer_pubkey
+        .or_else(|| std::env::var("HIVE_OIDC_ISSUER_PUBKEY").ok())
+        .filter(|s| !s.trim().is_empty());
+    if oidc_pk.is_some() {
+        node.set_oidc_issuer_pubkey(oidc_pk);
+    }
+
     let pub_key = node.signer.public_key_hex().to_string();
     let self_endpoint = args
         .advertise_url
@@ -267,11 +284,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .api_token
         .or_else(|| std::env::var("HIVE_API_TOKEN").ok())
         .filter(|s| !s.trim().is_empty());
+    let enterprise_auth = args.enterprise_auth
+        || std::env::var("HIVE_ENTERPRISE_AUTH")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
     let is_loopback_bind = matches!(args.host.as_str(), "127.0.0.1" | "::1" | "localhost");
-    if !is_loopback_bind && api_token.is_none() {
+    if !is_loopback_bind && api_token.is_none() && !enterprise_auth {
         tracing::warn!(
             host = %args.host,
-            "hived bound to non-loopback interface without --api-token / HIVE_API_TOKEN; set a token for production networks"
+            "hived bound to non-loopback interface without --api-token or --enterprise-auth; enable authentication for production networks"
         );
     }
     let import_dir = args.import_dir.map(std::path::PathBuf::from).or_else(|| {
@@ -294,6 +315,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         import_dir,
     );
     state.backup_dir = backup_dir;
+    state.enterprise_auth = enterprise_auth;
 
     // Best-effort initial peer discovery + key pinning if --peers provided.
     // Strictly routed through GovernedHttpClient so local_only mode and missing durable store
@@ -323,6 +345,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ui = %format!("{self_endpoint}/ui"),
         federation_mode = %active_fed_mode,
         require_peer_auth = args.require_peer_auth,
+        enterprise_auth = enterprise_auth,
         "hived listening"
     );
     axum::serve(listener, app).await?;

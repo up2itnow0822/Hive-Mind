@@ -61,19 +61,24 @@ export class HiveHttpError extends Error {
 export class HiveClient {
   public readonly baseUrl: string;
   private readonly apiToken?: string;
+  private readonly tenantId?: string;
   private readonly timeoutMs: number;
 
   constructor(
     baseUrl = "http://127.0.0.1:7701",
-    opts?: { apiToken?: string; timeoutMs?: number }
+    opts?: { apiToken?: string; tenantId?: string; timeoutMs?: number }
   ) {
     this.baseUrl = baseUrl.replace(/\/+$/, "");
     this.apiToken = opts?.apiToken ?? process.env.HIVE_API_TOKEN;
+    this.tenantId = opts?.tenantId ?? process.env.HIVE_TENANT_ID;
     this.timeoutMs = opts?.timeoutMs ?? 15_000;
   }
 
   private authHeaders(): Record<string, string> {
-    return this.apiToken ? { authorization: `Bearer ${this.apiToken}` } : {};
+    const out: Record<string, string> = {};
+    if (this.apiToken) out["authorization"] = `Bearer ${this.apiToken}`;
+    if (this.tenantId) out["x-hive-tenant-id"] = this.tenantId;
+    return out;
   }
 
   private async requestJson<T>(path: string, init?: RequestInit): Promise<T> {
@@ -542,5 +547,191 @@ export class HiveClient {
       }),
     });
     return BackupVerificationReportSchema.parse(raw);
+  }
+
+  // =========================================================================
+  // v2.0.0 Enterprise Control Plane (RBAC, Multi-Tenant, Audit, Fleet, Analytics, Marketplace, Metrics)
+  // =========================================================================
+
+  async whoami(): Promise<Record<string, unknown>> {
+    return this.requestJson("/v1/enterprise/whoami");
+  }
+
+  async listTenants(): Promise<Array<Record<string, unknown>>> {
+    return this.requestJson("/v1/enterprise/tenants");
+  }
+
+  async createTenant(tenantId: string, displayName: string): Promise<Record<string, unknown>> {
+    return this.requestJson("/v1/enterprise/tenants", {
+      method: "POST",
+      body: JSON.stringify({ tenant_id: tenantId, display_name: displayName }),
+    });
+  }
+
+  async listEnterpriseKeys(): Promise<Array<Record<string, unknown>>> {
+    return this.requestJson("/v1/enterprise/keys");
+  }
+
+  async createEnterpriseKey(opts: {
+    tenant_id?: string;
+    role: "viewer" | "auditor" | "operator" | "tenant_admin" | "fleet_admin";
+    label: string;
+    ttl_secs?: number;
+  }): Promise<Record<string, unknown>> {
+    return this.requestJson("/v1/enterprise/keys", {
+      method: "POST",
+      body: JSON.stringify(opts),
+    });
+  }
+
+  async revokeEnterpriseKey(keyId: string, reason?: string): Promise<Record<string, unknown>> {
+    return this.requestJson(`/v1/enterprise/keys/${encodeURIComponent(keyId)}/revoke`, {
+      method: "POST",
+      body: JSON.stringify({ reason: reason ?? "sdk_key_revocation" }),
+    });
+  }
+
+  async revokeEnterpriseToken(tokenId: string, reason?: string): Promise<Record<string, unknown>> {
+    return this.requestJson("/v1/enterprise/tokens/revoke", {
+      method: "POST",
+      body: JSON.stringify({ token_id: tokenId, reason: reason ?? "sdk_token_revocation" }),
+    });
+  }
+
+  async listEnterpriseAudit(opts?: {
+    tenant_id?: string;
+    limit?: number;
+    offset?: number;
+  }): Promise<Array<Record<string, unknown>>> {
+    const params = new URLSearchParams();
+    if (opts?.tenant_id) params.set("tenant_id", opts.tenant_id);
+    if (typeof opts?.limit === "number") params.set("limit", String(opts.limit));
+    if (typeof opts?.offset === "number") params.set("offset", String(opts.offset));
+    const qs = params.toString();
+    return this.requestJson(`/v1/enterprise/audit${qs ? `?${qs}` : ""}`);
+  }
+
+  async verifyEnterpriseAuditChain(): Promise<Record<string, unknown>> {
+    return this.requestJson("/v1/enterprise/audit/verify");
+  }
+
+  async createAuditCheckpoint(): Promise<Record<string, unknown>> {
+    return this.requestJson("/v1/enterprise/audit/checkpoint", { method: "POST" });
+  }
+
+  async listFleetNodes(limit = 200, offset = 0): Promise<Array<Record<string, unknown>>> {
+    return this.requestJson(`/v1/enterprise/fleet/nodes?limit=${limit}&offset=${offset}`);
+  }
+
+  async enrollFleetNode(req: {
+    node_id: string;
+    tenant_id?: string;
+    pubkey_hex: string;
+    enrolled_at: number;
+    enrollment_sig_hex: string;
+  }): Promise<Record<string, unknown>> {
+    return this.requestJson("/v1/enterprise/fleet/enroll", {
+      method: "POST",
+      body: JSON.stringify(req),
+    });
+  }
+
+  async fleetHeartbeat(req: {
+    node_id: string;
+    applied_policy_version?: string;
+    applied_policy_sha256?: string;
+    engram_count: number;
+    timestamp?: number;
+  }): Promise<Record<string, unknown>> {
+    return this.requestJson("/v1/enterprise/fleet/heartbeat", {
+      method: "POST",
+      body: JSON.stringify(req),
+    });
+  }
+
+  async publishFleetPolicy(req: {
+    version: string;
+    federation_mode: FederationMode;
+    privacy_ceiling: PrivacyTier;
+    require_peer_auth: boolean;
+    max_ttl_days: number;
+  }): Promise<Record<string, unknown>> {
+    return this.requestJson("/v1/enterprise/fleet/policies", {
+      method: "POST",
+      body: JSON.stringify(req),
+    });
+  }
+
+  async applyFleetRollout(req: {
+    rollout_id?: string;
+    target_policy_version: string;
+    stage: "canary" | "wave" | "full" | "rolled_back";
+  }): Promise<Record<string, unknown>> {
+    return this.requestJson("/v1/enterprise/fleet/rollouts", {
+      method: "POST",
+      body: JSON.stringify(req),
+    });
+  }
+
+  async getFleetDrift(staleAfterSecs = 120): Promise<Record<string, unknown>> {
+    return this.requestJson(`/v1/enterprise/fleet/drift?stale_after_secs=${staleAfterSecs}`);
+  }
+
+  async revokeFleetNode(nodeId: string, reason?: string): Promise<Record<string, unknown>> {
+    return this.requestJson(`/v1/enterprise/fleet/nodes/${encodeURIComponent(nodeId)}/revoke`, {
+      method: "POST",
+      body: JSON.stringify({ reason: reason ?? "fleet_admin_revocation" }),
+    });
+  }
+
+  async getLearningAnalytics(opts?: {
+    tenant_id?: string;
+    k_min?: number;
+  }): Promise<Record<string, unknown>> {
+    const params = new URLSearchParams();
+    if (opts?.tenant_id) params.set("tenant_id", opts.tenant_id);
+    if (typeof opts?.k_min === "number") params.set("k_min", String(opts.k_min));
+    const qs = params.toString();
+    return this.requestJson(`/v1/enterprise/analytics/learning${qs ? `?${qs}` : ""}`);
+  }
+
+  async listMarketplace(): Promise<Record<string, unknown>> {
+    return this.requestJson("/v1/enterprise/marketplace");
+  }
+
+  async installMarketplaceIntegration(opts: {
+    integration_id?: string;
+    manifest?: Record<string, unknown>;
+    granted_scopes?: string[];
+  }): Promise<Record<string, unknown>> {
+    return this.requestJson("/v1/enterprise/marketplace/install", {
+      method: "POST",
+      body: JSON.stringify(opts),
+    });
+  }
+
+  async uninstallMarketplaceIntegration(id: string): Promise<Record<string, unknown>> {
+    return this.requestJson(`/v1/enterprise/marketplace/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    });
+  }
+
+  async revokeMarketplaceIntegration(id: string, reason?: string): Promise<Record<string, unknown>> {
+    return this.requestJson(`/v1/enterprise/marketplace/${encodeURIComponent(id)}/revoke`, {
+      method: "POST",
+      body: JSON.stringify({ reason: reason ?? "security_revocation" }),
+    });
+  }
+
+  async getPrometheusMetrics(): Promise<string> {
+    const resp = await fetch(`${this.baseUrl}/metrics`, {
+      signal: AbortSignal.timeout(this.timeoutMs),
+      headers: this.authHeaders(),
+    });
+    if (!resp.ok) {
+      const body = await resp.text();
+      throw new HiveHttpError("GET", "/metrics", resp.status, resp.statusText, body);
+    }
+    return await resp.text();
   }
 }

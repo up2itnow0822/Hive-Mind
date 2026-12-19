@@ -1080,10 +1080,127 @@ async function main(): Promise<void> {
       }
       break;
     }
+    case "enterprise": {
+      const entClient = new HiveClient(client.baseUrl, {
+        tenantId: parsed.flags.get("--tenant"),
+      });
+      const sub = parsed.positional[0] ?? "whoami";
+      if (sub === "whoami") {
+        console.log(JSON.stringify(await entClient.whoami(), null, 2));
+      } else if (sub === "tenants") {
+        const act = parsed.positional[1] ?? "list";
+        if (act === "create") {
+          const tid = parsed.positional[2] ?? parsed.flags.get("--id");
+          const name = parsed.flags.get("--name") ?? tid ?? "";
+          if (!tid) throw new Error("Usage: hive enterprise tenants create <tenant_id> [--name NAME]");
+          console.log(JSON.stringify(await entClient.createTenant(tid, name), null, 2));
+        } else {
+          console.log(JSON.stringify(await entClient.listTenants(), null, 2));
+        }
+      } else if (sub === "keys") {
+        const act = parsed.positional[1] ?? "list";
+        if (act === "create") {
+          const role = (parsed.flags.get("--role") ?? "viewer") as
+            | "viewer"
+            | "auditor"
+            | "operator"
+            | "tenant_admin"
+            | "fleet_admin";
+          const label = parsed.flags.get("--label") ?? "cli-key";
+          const ttl = parsed.flags.get("--ttl") ? Number(parsed.flags.get("--ttl")) : undefined;
+          console.log(
+            JSON.stringify(
+              await entClient.createEnterpriseKey({
+                tenant_id: parsed.flags.get("--tenant"),
+                role,
+                label,
+                ttl_secs: ttl,
+              }),
+              null,
+              2
+            )
+          );
+        } else if (act === "revoke") {
+          const kid = parsed.positional[2] ?? parsed.flags.get("--key-id");
+          if (!kid) throw new Error("Usage: hive enterprise keys revoke <key_id> [--reason R]");
+          console.log(
+            JSON.stringify(await entClient.revokeEnterpriseKey(kid, parsed.flags.get("--reason")), null, 2)
+          );
+        } else {
+          console.log(JSON.stringify(await entClient.listEnterpriseKeys(), null, 2));
+        }
+      } else if (sub === "audit") {
+        const act = parsed.positional[1] ?? "list";
+        if (act === "verify") {
+          console.log(JSON.stringify(await entClient.verifyEnterpriseAuditChain(), null, 2));
+        } else if (act === "checkpoint") {
+          console.log(JSON.stringify(await entClient.createAuditCheckpoint(), null, 2));
+        } else {
+          const limit = parsed.flags.get("--limit") ? Number(parsed.flags.get("--limit")) : 50;
+          console.log(
+            JSON.stringify(
+              await entClient.listEnterpriseAudit({ tenant_id: parsed.flags.get("--tenant"), limit }),
+              null,
+              2
+            )
+          );
+        }
+      } else if (sub === "fleet") {
+        const act = parsed.positional[1] ?? "drift";
+        if (act === "nodes") {
+          console.log(JSON.stringify(await entClient.listFleetNodes(), null, 2));
+        } else if (act === "revoke") {
+          const nid = parsed.positional[2] ?? parsed.flags.get("--node-id");
+          if (!nid) throw new Error("Usage: hive enterprise fleet revoke <node_id> [--reason R]");
+          console.log(
+            JSON.stringify(await entClient.revokeFleetNode(nid, parsed.flags.get("--reason")), null, 2)
+          );
+        } else {
+          console.log(JSON.stringify(await entClient.getFleetDrift(), null, 2));
+        }
+      } else if (sub === "analytics") {
+        const kMin = parsed.flags.get("--k-min") ? Number(parsed.flags.get("--k-min")) : undefined;
+        console.log(
+          JSON.stringify(
+            await entClient.getLearningAnalytics({ tenant_id: parsed.flags.get("--tenant"), k_min: kMin }),
+            null,
+            2
+          )
+        );
+      } else if (sub === "marketplace") {
+        const act = parsed.positional[1] ?? "list";
+        if (act === "install") {
+          const id = parsed.positional[2] ?? parsed.flags.get("--id");
+          if (!id) throw new Error("Usage: hive enterprise marketplace install <integration_id>");
+          console.log(
+            JSON.stringify(await entClient.installMarketplaceIntegration({ integration_id: id }), null, 2)
+          );
+        } else if (act === "revoke") {
+          const id = parsed.positional[2] ?? parsed.flags.get("--id");
+          if (!id) throw new Error("Usage: hive enterprise marketplace revoke <integration_id> [--reason R]");
+          console.log(
+            JSON.stringify(
+              await entClient.revokeMarketplaceIntegration(id, parsed.flags.get("--reason")),
+              null,
+              2
+            )
+          );
+        } else {
+          console.log(JSON.stringify(await entClient.listMarketplace(), null, 2));
+        }
+      } else if (sub === "metrics") {
+        process.stdout.write(await entClient.getPrometheusMetrics());
+      } else {
+        throw new Error(
+          `Unknown enterprise subcommand '${sub}'. Expected: whoami, tenants, keys, audit, fleet, analytics, marketplace, or metrics.`
+        );
+      }
+      break;
+    }
     default: {
       console.log(
         [
-          "HIVE MIND CLI (v1.2.6)",
+          "HIVE MIND CLI (v2.0.0)",
           "Commands:",
           "  init [--port 7701] [--no-mcp]                  Start local-only hived & auto-wire AI clients (Claude/Grok/Cursor)",
           "  tour [--auto]                                  Run 60-second interactive first-run walkthrough",
@@ -1095,6 +1212,8 @@ async function main(): Promise<void> {
           "  revoke-source <source_id> [--reason R]         Transitively revoke a source across primary/derived memories & indexes",
           "  roi [--csv] [--url URL]                        Matched-task token & cost savings ROI report (JSON or CSV)",
           "  migrate <export|import|jobs|rollback>          Cross-agent portable migration (hive-portable-v1, Claude, Cursor, Mem0)",
+          "  enterprise <whoami|tenants|keys|audit|fleet|analytics|marketplace|metrics>",
+          "                                                 Enterprise RBAC, multi-tenant, hash-chain audit, fleet, k>=5 analytics & marketplace",
           "  consent [status|local-only|explicit-opt-in|mesh] View or update explicit outbound federation consent",
           "  egress [--limit 25] [--url URL]                Inspect operator-visible outbound egress audit log",
           "  backup create [--include-key] [--db P --out D] Create & immediately verify an online SQLite snapshot",

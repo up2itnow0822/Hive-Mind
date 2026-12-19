@@ -42,8 +42,13 @@ fn sanitize_single_line_meta(val: &str, strip_brackets_pipes: bool) -> (String, 
         }
     }
     let mut clean = out.trim().to_string();
+    let boundary_repl = if strip_brackets_pipes {
+        "_MDC_BOUNDARY_"
+    } else {
+        "[MDC_BOUNDARY]"
+    };
     while clean.contains("===MDC_BOUNDARY===") {
-        clean = clean.replace("===MDC_BOUNDARY===", "[MDC_BOUNDARY]");
+        clean = clean.replace("===MDC_BOUNDARY===", boundary_repl);
     }
     let changed = clean != val;
     (clean, changed)

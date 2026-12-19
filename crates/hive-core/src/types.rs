@@ -23,6 +23,12 @@ pub enum HiveError {
     Io(#[from] std::io::Error),
 }
 
+impl From<rusqlite::Error> for HiveError {
+    fn from(err: rusqlite::Error) -> Self {
+        HiveError::Storage(err.to_string())
+    }
+}
+
 pub type HiveResult<T> = Result<T, HiveError>;
 
 /// Superset of CoALA cognitive tiers and the `memory-system` skill's 6 entry types.
@@ -407,6 +413,9 @@ pub struct QueryPacket {
     /// Strictly local-only by default; callers must explicitly opt into peer recall.
     #[serde(default)]
     pub include_peers: bool,
+    /// Optional multi-tenant workspace isolation scope (`None` = unfiltered in single-tenant mode) (v2.0.0 E2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<String>,
 }
 
 impl QueryPacket {
@@ -421,6 +430,7 @@ impl QueryPacket {
             sla: SlaBudget::Standard,
             top_k: 8,
             include_peers: false,
+            tenant_id: None,
         }
     }
 }
@@ -783,6 +793,8 @@ pub struct SourceRevocationRecord {
     pub actor: String,
     pub affected_engram_ids: Vec<String>,
     pub derived_engram_ids: Vec<String>,
+    #[serde(default = "crate::enterprise_types::default_tenant_id")]
+    pub tenant_id: String,
 }
 
 /// Single named feature term in a recall score explanation (P1.1).
@@ -869,12 +881,16 @@ pub struct EngramQueryFilter {
     pub limit: Option<usize>,
     #[serde(default)]
     pub offset: Option<usize>,
+    #[serde(default)]
+    pub tenant_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EngramSummary {
     pub id: String,
     pub node_id: String,
+    #[serde(default = "crate::enterprise_types::default_tenant_id")]
+    pub tenant_id: String,
     pub kind: MemoryKind,
     pub tier: MemoryTier,
     pub tier_locked: bool,
@@ -1039,6 +1055,8 @@ pub struct ContradictionResolution {
     pub resolved_at: Option<i64>,
     #[serde(default)]
     pub history: Vec<ContradictionDecisionHistoryEntry>,
+    #[serde(default = "crate::enterprise_types::default_tenant_id")]
+    pub tenant_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1108,6 +1126,8 @@ pub struct UsageTelemetryRecord {
     pub llm_cost_usd: f64,
     pub hive_operating_cost_usd: f64,
     pub total_cost_usd: f64,
+    #[serde(default = "crate::enterprise_types::default_tenant_id")]
+    pub tenant_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1265,6 +1285,8 @@ pub struct MigrationJobRecord {
     pub id_mappings: std::collections::HashMap<String, String>,
     pub lossy_mappings: Vec<MigrationLossyMapping>,
     pub privacy_widening_blocked: usize,
+    #[serde(default = "crate::enterprise_types::default_tenant_id")]
+    pub tenant_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1283,6 +1305,8 @@ pub struct MigrationImportRequest {
     pub max_items_per_batch: Option<usize>,
     #[serde(default)]
     pub actor: Option<String>,
+    #[serde(default)]
+    pub tenant_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
