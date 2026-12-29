@@ -6,14 +6,23 @@ import path from "node:path";
 import readline from "node:readline/promises";
 import { fileURLToPath } from "node:url";
 import {
+  CanvasGroupBy,
   ContradictionAction,
   ContradictionStatus,
   FederationMode,
   HiveClient,
+  InboxAction,
+  InboxCategory,
+  InboxStatus,
+  JsonCanvas,
   MemoryTier,
   MigrationFormat,
   PrivacyTier,
+  RecallFusionMode,
+  SerendipityMode,
   SourceType,
+  VaultBasesPreset,
+  VaultSyncDirection,
 } from "@hive-mind/sdk";
 import { ForagerCoordinator, LiveHttpFetcher, MockWebNetwork } from "@hive-mind/forager";
 import {
@@ -101,6 +110,26 @@ const VALUE_FLAGS = new Set([
   "--ttl",
   "--key-id",
   "--k-min",
+  "--top-k",
+  "--fusion",
+  "--rrf-k",
+  "--ppr-damping",
+  "--ppr-iterations",
+  "--as-of",
+  "--tag",
+  "--iterations",
+  "--theta",
+  "--path",
+  "--direction",
+  "--group-by",
+  "--preset",
+  "--category",
+  "--target-tier",
+  "--snooze-secs",
+  "--mode",
+  "--min-score",
+  "--anchors",
+  "--min-distance",
 ]);
 const BOOL_FLAGS = new Set([
   "--quarantine",
@@ -124,6 +153,12 @@ const BOOL_FLAGS = new Set([
   "--hard",
   "--include-deleted",
   "--csv",
+  "--include-quarantined",
+  "--no-layout",
+  "--no-blood",
+  "--no-canvas",
+  "--no-bases",
+  "--enqueue",
 ]);
 const VALID_TIERS = new Set(["archived", "temp", "short", "medium", "long", "perm"]);
 
@@ -1211,15 +1246,231 @@ async function main(): Promise<void> {
       }
       break;
     }
+    case "turbo-recall": {
+      const queryText = parsed.positional[0];
+      if (!queryText) {
+        throw new Error(
+          'Missing required <query>. Usage: hive turbo-recall "<query>" [--top-k N] [--fusion rrf|linear] [--rrf-k N] [--as-of TS] [--include-peers] [--no-blood] [--url URL]'
+        );
+      }
+      const res = await client.turboRecall({
+        query_text: queryText,
+        top_k: parsed.flags.has("--top-k") ? Number(parsed.flags.get("--top-k")) : undefined,
+        fusion: parsed.flags.get("--fusion") as RecallFusionMode | undefined,
+        rrf_k: parsed.flags.has("--rrf-k") ? Number(parsed.flags.get("--rrf-k")) : undefined,
+        ppr_damping: parsed.flags.has("--ppr-damping")
+          ? Number(parsed.flags.get("--ppr-damping"))
+          : undefined,
+        ppr_iterations: parsed.flags.has("--ppr-iterations")
+          ? Number(parsed.flags.get("--ppr-iterations"))
+          : undefined,
+        as_of: parsed.flags.has("--as-of") ? Number(parsed.flags.get("--as-of")) : undefined,
+        min_score: parsed.flags.has("--min-score") ? Number(parsed.flags.get("--min-score")) : undefined,
+        include_peers: parsed.bools.has("--include-peers"),
+        prefer_blood: parsed.bools.has("--no-blood") ? false : undefined,
+      });
+      console.log(JSON.stringify(res, null, 2));
+      break;
+    }
+    case "graph": {
+      const sub = parsed.positional[0] ?? "snapshot";
+      if (sub === "snapshot") {
+        const res = await client.graphSnapshot({
+          limit: parsed.flags.has("--limit") ? Number(parsed.flags.get("--limit")) : undefined,
+          offset: parsed.flags.has("--offset") ? Number(parsed.flags.get("--offset")) : undefined,
+          tier: parsed.flags.get("--tier") as MemoryTier | undefined,
+          tag: parsed.flags.get("--tag"),
+          as_of: parsed.flags.has("--as-of") ? Number(parsed.flags.get("--as-of")) : undefined,
+          include_quarantined: parsed.bools.has("--include-quarantined") ? true : undefined,
+          include_layout: parsed.bools.has("--no-layout") ? false : undefined,
+        });
+        console.log(JSON.stringify(res, null, 2));
+      } else if (sub === "layout") {
+        const res = await client.graphLayout({
+          iterations: parsed.flags.has("--iterations")
+            ? Number(parsed.flags.get("--iterations"))
+            : undefined,
+          theta: parsed.flags.has("--theta") ? Number(parsed.flags.get("--theta")) : undefined,
+          prefer_blood: parsed.bools.has("--no-blood") ? false : undefined,
+        });
+        console.log(JSON.stringify(res, null, 2));
+      } else {
+        throw new Error(`Unknown graph subcommand '${sub}'. Expected: snapshot or layout.`);
+      }
+      break;
+    }
+    case "vault": {
+      const sub = parsed.positional[0] ?? "canvas";
+      if (sub === "sync") {
+        const vaultPath = parsed.flags.get("--path") ?? parsed.positional[1];
+        if (!vaultPath) {
+          throw new Error(
+            "Usage: hive vault sync --path <VAULT_DIR> [--direction export|import|bidirectional] [--dry-run] [--no-canvas] [--no-bases]"
+          );
+        }
+        const res = await client.vaultSync({
+          vault_path: vaultPath,
+          direction: (parsed.flags.get("--direction") as VaultSyncDirection | undefined) ?? "bidirectional",
+          tenant_id: parsed.flags.get("--tenant"),
+          dry_run: parsed.bools.has("--dry-run"),
+          emit_canvas: parsed.bools.has("--no-canvas") ? false : undefined,
+          emit_bases: parsed.bools.has("--no-bases") ? false : undefined,
+          default_privacy_tier: (parsed.flags.get("--privacy") as PrivacyTier | undefined) ?? "local_only",
+        });
+        console.log(JSON.stringify(res, null, 2));
+      } else if (sub === "canvas") {
+        const filePath = parsed.flags.get("--file");
+        if (filePath) {
+          if (!fs.existsSync(filePath)) {
+            throw new Error(`Canvas file not found: ${filePath}`);
+          }
+          const canvas = JSON.parse(fs.readFileSync(filePath, "utf8")) as JsonCanvas;
+          const res = await client.importVaultCanvas({
+            canvas,
+            tenant_id: parsed.flags.get("--tenant"),
+            import_text_nodes: true,
+            import_edges: true,
+          });
+          console.log(JSON.stringify(res, null, 2));
+        } else {
+          const fmt = parsed.flags.get("--format") === "json" ? "json" : "envelope";
+          const res =
+            fmt === "json"
+              ? await client.vaultCanvas({
+                  group_by: parsed.flags.get("--group-by") as CanvasGroupBy | undefined,
+                  limit: parsed.flags.has("--limit") ? Number(parsed.flags.get("--limit")) : undefined,
+                  format: "json",
+                })
+              : await client.vaultCanvas({
+                  group_by: parsed.flags.get("--group-by") as CanvasGroupBy | undefined,
+                  limit: parsed.flags.has("--limit") ? Number(parsed.flags.get("--limit")) : undefined,
+                  format: "envelope",
+                });
+          const outPath = parsed.flags.get("--out");
+          const serialized = JSON.stringify(res, null, 2);
+          if (outPath) {
+            fs.writeFileSync(outPath, serialized, "utf8");
+            console.log(JSON.stringify({ written: outPath, format: fmt }, null, 2));
+          } else {
+            console.log(serialized);
+          }
+        }
+      } else if (sub === "bases") {
+        const fmt = parsed.flags.get("--format") === "yaml" ? "yaml" : "envelope";
+        const preset = parsed.flags.get("--preset") as VaultBasesPreset | undefined;
+        const outPath = parsed.flags.get("--out");
+        if (fmt === "yaml") {
+          const yaml = await client.vaultBases({ preset, format: "yaml" });
+          if (outPath) {
+            fs.writeFileSync(outPath, yaml, "utf8");
+            console.log(JSON.stringify({ written: outPath, format: "yaml" }, null, 2));
+          } else {
+            process.stdout.write(yaml);
+          }
+        } else {
+          const env = await client.vaultBases({ preset, format: "envelope" });
+          const serialized = JSON.stringify(env, null, 2);
+          if (outPath) {
+            fs.writeFileSync(outPath, serialized, "utf8");
+            console.log(JSON.stringify({ written: outPath, filename: env.filename }, null, 2));
+          } else {
+            console.log(serialized);
+          }
+        }
+      } else {
+        throw new Error(`Unknown vault subcommand '${sub}'. Expected: sync, canvas, or bases.`);
+      }
+      break;
+    }
+    case "inbox": {
+      const sub = parsed.positional[0] ?? "list";
+      if (sub === "list") {
+        const res = await client.inboxList({
+          category: parsed.flags.get("--category") as InboxCategory | undefined,
+          status: parsed.flags.get("--status") as InboxStatus | undefined,
+          limit: parsed.flags.has("--limit") ? Number(parsed.flags.get("--limit")) : undefined,
+          offset: parsed.flags.has("--offset") ? Number(parsed.flags.get("--offset")) : undefined,
+        });
+        console.log(JSON.stringify(res, null, 2));
+      } else if (sub === "decide") {
+        const itemId = parsed.positional[1] ?? parsed.flags.get("--id");
+        const action = parsed.flags.get("--action") as InboxAction | undefined;
+        if (!itemId || !action) {
+          throw new Error(
+            "Usage: hive inbox decide <item_id> --action <approve|promote|reject|dismiss|snooze|save> [--reason R] [--target-tier T] [--snooze-secs N]"
+          );
+        }
+        const res = await client.inboxDecide(itemId, {
+          action,
+          reason: parsed.flags.get("--reason"),
+          target_tier: parsed.flags.get("--target-tier") as MemoryTier | undefined,
+          snooze_seconds: parsed.flags.has("--snooze-secs")
+            ? Number(parsed.flags.get("--snooze-secs"))
+            : undefined,
+        });
+        console.log(JSON.stringify(res, null, 2));
+      } else {
+        throw new Error(`Unknown inbox subcommand '${sub}'. Expected: list or decide.`);
+      }
+      break;
+    }
+    case "serendipity": {
+      const sub = parsed.positional[0] ?? "list";
+      if (sub === "discover") {
+        const anchorsRaw = parsed.flags.get("--anchors");
+        const res = await client.discoverSerendipity({
+          anchor_ids: anchorsRaw
+            ? anchorsRaw
+                .split(",")
+                .map((s) => s.trim())
+                .filter(Boolean)
+            : undefined,
+          limit: parsed.flags.has("--limit") ? Number(parsed.flags.get("--limit")) : undefined,
+          min_bridge_distance: parsed.flags.has("--min-distance")
+            ? Number(parsed.flags.get("--min-distance"))
+            : undefined,
+          enqueue_to_inbox: parsed.bools.has("--enqueue") ? true : undefined,
+          tenant_id: parsed.flags.get("--tenant"),
+        });
+        console.log(JSON.stringify(res, null, 2));
+      } else {
+        const res = await client.serendipity({
+          mode: parsed.flags.get("--mode") as SerendipityMode | undefined,
+          limit: parsed.flags.has("--limit") ? Number(parsed.flags.get("--limit")) : undefined,
+          min_score: parsed.flags.has("--min-score") ? Number(parsed.flags.get("--min-score")) : undefined,
+        });
+        console.log(JSON.stringify(res, null, 2));
+      }
+      break;
+    }
+    case "blood": {
+      const sub = parsed.positional[0] ?? "status";
+      if (sub !== "status") {
+        throw new Error(`Unknown blood subcommand '${sub}'. Expected: status.`);
+      }
+      console.log(JSON.stringify(await client.bloodStatus(), null, 2));
+      break;
+    }
     default: {
       console.log(
         [
-          "HIVE MIND CLI (v2.0.2)",
+          "HIVE MIND CLI (v2.0.2 + Cortex)",
           "Commands:",
           "  init [--port 7701] [--no-mcp]                  Start local-only hived & auto-wire AI clients (Claude/Grok/Cursor)",
           "  tour [--auto]                                  Run 60-second interactive first-run walkthrough",
           "  demo [--interactive]                           Run live 2-node federation + forager + verified backup + immune demo",
           "  status [--url URL]                             Inspect node status, tiers, telemetry, consent & antibodies",
+          "  turbo-recall \"<query>\" [--fusion rrf|linear] [--top-k N] [--as-of TS] [--no-blood]",
+          "                                                 Hybrid BM25+HNSW+PPR+RRF recall with Blood acceleration",
+          "  graph <snapshot|layout> [--limit N] [--tier T] [--iterations N] [--theta F] [--no-blood]",
+          "                                                 Inspect Cortex Graph snapshot or run Barnes-Hut layout",
+          "  vault <sync|canvas|bases> [--path DIR] [--format json|envelope|yaml] [--file P] [--out P]",
+          "                                                 Obsidian-compatible vault sync, JSON Canvas 1.0, and Bases (.base)",
+          "  inbox <list|decide <id>> [--category C] [--status S] [--action A]",
+          "                                                 Review Inbox queue and owner-confirmed promotion decisions",
+          "  serendipity [list|discover] [--mode M] [--anchors a,b] [--enqueue]",
+          "                                                 Cross-cluster Serendipity Bridge discovery",
+          "  blood [status] [--url URL]                     Inspect Blood accelerator status, capabilities & telemetry",
           "  inspect [id] [--q QUERY] [--tier T] [--limit]  Server-side 100k+ memory search/filter or single-engram inspection",
           "  contradictions [list|scan|resolve <id>]        Inspect or resolve competing assertions side-by-side",
           "  provenance [engram_id]                         Trace memory derivation chain or list revoked sources",

@@ -1,0 +1,36 @@
+# `crates/hive-core/` — Micro-Actor Memory & Cortex Engine Contract
+
+## Purpose
+Owns the core Rust library for HIVE MIND: virtual micro-actor memories (`EngramActor`), self-evolving hysteresis tiers, hybrid HNSW + rare-token indexing, stigmergy, defensive immune/vaccine subsystems, SQLite WAL storage and verified online backups, commercial P1 governance, Enterprise v2.0.x RBAC/multi-tenant/audit/fleet/analytics/marketplace, and Cortex hybrid retrieval/vault/inbox/serendipity/Blood bridge modules.
+
+## Ownership
+- Core memory engine: `engram.rs`, `tiers.rs`, `reconfig.rs`, `hnsw.rs`, `stigmergy.rs`, `embeddings.rs`, `types.rs`, `node.rs`, `lib.rs`.
+- Storage & backups: `store.rs`, `backup.rs`.
+- Security, immune & federation: `security.rs`, `vaccine.rs`, `taxii.rs`, `federation.rs`.
+- Commercial P1 governance: `commercial.rs`, `contradiction.rs`, `migrate.rs`.
+- Enterprise v2.0.x: `enterprise_types.rs`, `enterprise_store.rs`, `enterprise.rs`, `enterprise_p2.rs`.
+- Cortex extensions: `turbo_index.rs`, `blood_bridge.rs`, `graph_layout.rs`, `vault.rs`, `inbox.rs`, `serendipity.rs`, `credential_guard.rs`.
+
+## Local Contracts
+- **Privacy & federation defaults:** `PrivacyTier::LocalOnly`, `QueryPacket.include_peers = false`, `FederationMode::LocalOnly`, `strip_query_metadata = true`. Raw per-memory embeddings never leave the node.
+- **Quarantine gate:** External/foraged content lands only in `Temp` or corroborated `Short` — never directly in `Medium`, `Long`, or `Perm`.
+- **Multi-tenant boundaries:** Enforce tenant scoping across storage, secondary indexes, provenance chains (reject dangling/cross-tenant `derived_from_ids`), composite-PK `migration_jobs`, and Cortex tables (`cortex_inbox_items`, `cortex_vault_links`, `cortex_serendipity_bridges`).
+- **Append-only audit:** `enterprise_audit_chain` and `enterprise_audit_checkpoints` remain protected by SQLite `BEFORE UPDATE`/`BEFORE DELETE` triggers + SHA-256 chain + Ed25519 signatures.
+- **Analytics privacy:** Clamp `k_min >= 5` fail-closed and exclude revoked/deleted memories.
+- **Blood fallback:** Accelerator calls (`ndjson-v1`) must fail back seamlessly to deterministic Rust implementations when the Blood binary is absent, fails `--health`, or hits timeout/size ceilings.
+- **Branding:** Export zero `MapMe`/`mapme` strings in generated vault notes, schemas, or API payloads.
+
+## Work Guidance
+- Keep engine logic inward of `hive-node` HTTP/Axum transport; preserve `Result` error semantics and provenance metadata across every transformation.
+- Make SQLite schema migrations additive and idempotent, preserving existing `schema_migrations` and `egress_audit` invariants.
+- Run credential redaction before serving snapshots, inbox items, serendipity excerpts, or vault exports without corrupting stored originals.
+
+## Verification
+```bash
+cargo test -p hive-core
+cargo build -p hive-core
+```
+
+## Child DOX Index
+- None.
+- Parent retains: repository-wide invariants, SHA-256 Git format, and release workflows.

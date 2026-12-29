@@ -610,6 +610,28 @@ pub enum HiveEvent {
         bytes_sent: usize,
         allowed: bool,
     },
+    VaultSynced {
+        direction: String,
+        imported: usize,
+        exported: usize,
+    },
+    InboxItemCreated {
+        item_id: String,
+        category: String,
+    },
+    InboxItemDecided {
+        item_id: String,
+        action: String,
+        new_status: String,
+    },
+    SerendipityDiscovered {
+        bridge_count: usize,
+    },
+    GraphLayoutComputed {
+        engine: String,
+        node_count: usize,
+        elapsed_ms: f64,
+    },
 }
 
 pub fn now_unix_secs() -> i64 {

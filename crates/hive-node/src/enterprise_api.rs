@@ -193,14 +193,22 @@ pub fn route_required_permission(method: &Method, path: &str) -> Option<Enterpri
     match (method.clone(), path) {
         (Method::GET, "/v1/status") => Some(StatusRead),
         (Method::GET, "/v1/federation/manifest") => Some(FederationManage),
-        (Method::GET, "/v1/engrams") | (Method::GET, "/v1/graph") | (Method::GET, "/v1/events") => {
-            Some(EngramRead)
-        }
+        (Method::GET, "/v1/engrams")
+        | (Method::GET, "/v1/graph")
+        | (Method::GET, "/v1/events")
+        | (Method::GET, "/v1/graph/snapshot")
+        | (Method::POST, "/v1/graph/layout")
+        | (Method::GET, "/v1/vault/canvas")
+        | (Method::GET, "/v1/vault/bases")
+        | (Method::GET, "/v1/inbox")
+        | (Method::GET, "/v1/serendipity") => Some(EngramRead),
         (Method::POST, "/v1/ingest")
         | (Method::POST, "/v1/link")
         | (Method::POST, "/v1/feedback")
-        | (Method::POST, "/v1/forage/admit") => Some(EngramWrite),
-        (Method::POST, "/v1/recall") => Some(RecallRead),
+        | (Method::POST, "/v1/forage/admit")
+        | (Method::POST, "/v1/serendipity") => Some(EngramWrite),
+        (Method::POST, "/v1/recall") | (Method::POST, "/v1/recall/turbo") => Some(RecallRead),
+        (Method::GET, "/v1/blood/status") => Some(StatusRead),
         (Method::POST, "/v1/sleep") | (Method::POST, "/v1/mitosis/split") => Some(SleepRun),
         (Method::GET, "/v1/audit/mutations") => Some(AuditRead),
         (Method::GET, "/v1/audit/egress") | (Method::GET, "/v1/federation/consent") => {
@@ -220,7 +228,9 @@ pub fn route_required_permission(method: &Method, path: &str) -> Option<Enterpri
         | (Method::POST, "/v1/migrate/import")
         | (Method::GET, "/v1/migrate/jobs")
         | (Method::POST, "/v1/bridge/import-memory-md")
-        | (Method::GET, "/v1/bridge/export-memory-md") => Some(MigrateExecute),
+        | (Method::GET, "/v1/bridge/export-memory-md")
+        | (Method::POST, "/v1/vault/sync")
+        | (Method::POST, "/v1/vault/canvas") => Some(MigrateExecute),
         (Method::POST, "/v1/bridge/import-memory-db") => Some(BackupManage),
         (Method::GET, "/v1/immune/antibodies") => Some(AuditRead),
         (Method::POST, "/v1/immune/vaccines") => Some(FederationManage),
@@ -247,6 +257,16 @@ pub fn route_required_permission(method: &Method, path: &str) -> Option<Enterpri
                         || sub.ends_with("/restore")
                         || sub.ends_with("/hard-switch"))
                 {
+                    return Some(EngramWrite);
+                }
+            }
+            if *method == Method::POST
+                && path.starts_with("/v1/inbox/")
+                && path.ends_with("/decide")
+                && path.len() > "/v1/inbox//decide".len()
+            {
+                let inner = &path["/v1/inbox/".len()..path.len() - "/decide".len()];
+                if !inner.is_empty() && !inner.contains('/') {
                     return Some(EngramWrite);
                 }
             }
@@ -2073,6 +2093,307 @@ mod tests {
             );
             let _ = std::fs::remove_dir_all(&dir2);
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cortex_routes_rbac_permissions_and_live_http_endpoints() {
+        use axum::http::Method;
+        use hive_core::EnterprisePermission;
+
+        // 1. Verify EVERY Cortex route is explicitly mapped in route_required_permission() (fail-closed)
+        assert_eq!(
+            super::route_required_permission(&Method::GET, "/v1/graph/snapshot"),
+            Some(EnterprisePermission::EngramRead)
+        );
+        assert_eq!(
+            super::route_required_permission(&Method::POST, "/v1/graph/layout"),
+            Some(EnterprisePermission::EngramRead)
+        );
+        assert_eq!(
+            super::route_required_permission(&Method::POST, "/v1/vault/sync"),
+            Some(EnterprisePermission::MigrateExecute)
+        );
+        assert_eq!(
+            super::route_required_permission(&Method::GET, "/v1/vault/canvas"),
+            Some(EnterprisePermission::EngramRead)
+        );
+        assert_eq!(
+            super::route_required_permission(&Method::POST, "/v1/vault/canvas"),
+            Some(EnterprisePermission::MigrateExecute)
+        );
+        assert_eq!(
+            super::route_required_permission(&Method::GET, "/v1/vault/bases"),
+            Some(EnterprisePermission::EngramRead)
+        );
+        assert_eq!(
+            super::route_required_permission(&Method::GET, "/v1/inbox"),
+            Some(EnterprisePermission::EngramRead)
+        );
+        assert_eq!(
+            super::route_required_permission(&Method::POST, "/v1/inbox/ibx_1234567890abcdef/decide"),
+            Some(EnterprisePermission::EngramWrite)
+        );
+        assert_eq!(
+            super::route_required_permission(&Method::POST, "/v1/inbox//decide"),
+            None
+        );
+        assert_eq!(
+            super::route_required_permission(&Method::GET, "/v1/serendipity"),
+            Some(EnterprisePermission::EngramRead)
+        );
+        assert_eq!(
+            super::route_required_permission(&Method::POST, "/v1/serendipity"),
+            Some(EnterprisePermission::EngramWrite)
+        );
+        assert_eq!(
+            super::route_required_permission(&Method::POST, "/v1/recall/turbo"),
+            Some(EnterprisePermission::RecallRead)
+        );
+        assert_eq!(
+            super::route_required_permission(&Method::GET, "/v1/blood/status"),
+            Some(EnterprisePermission::StatusRead)
+        );
+        // Unmapped sibling path must stay fail-closed (None)
+        assert_eq!(
+            super::route_required_permission(&Method::DELETE, "/v1/inbox/ibx_123"),
+            None
+        );
+
+        // 2. Live HTTP end-to-end verification under --enterprise-auth
+        let dir = std::env::temp_dir().join(format!("hive-cortex-http-{}", uuid::Uuid::new_v4()));
+        let vault_root = dir.join("vaults");
+        std::fs::create_dir_all(&vault_root).unwrap();
+        let db_path = dir.join("cortex.db");
+
+        let node = HiveNode::open_persistent("cortex-http", &db_path).unwrap();
+        let bootstrap_tok = "hive-cortex-admin-secret".to_string();
+        let mut state = AppState::new_with_config(
+            node,
+            "http://127.0.0.1:0".into(),
+            false,
+            true,
+            false,
+            Some(bootstrap_tok.clone()),
+            Some(vault_root.clone()),
+        );
+        state.enterprise_auth = true;
+        let app = build_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        // Unauthenticated requests to all new routes must fail with 401
+        for path in [
+            "/v1/graph/snapshot",
+            "/v1/vault/canvas",
+            "/v1/vault/bases",
+            "/v1/inbox",
+            "/v1/serendipity",
+            "/v1/blood/status",
+        ] {
+            let r = client.get(format!("{base}{path}")).send().await.unwrap();
+            assert_eq!(r.status(), reqwest::StatusCode::UNAUTHORIZED, "expected 401 on {path}");
+        }
+
+        // Ingest two cross-cluster engrams (one blocker, one capability) + one with a secret
+        let e1: serde_json::Value = client
+            .post(format!("{base}/v1/ingest"))
+            .bearer_auth(&bootstrap_tok)
+            .json(&serde_json::json!({
+                "content": "Canvas rendering is blocked by slow quadtree collision checks under high latency",
+                "kind": "task",
+                "tier": "long",
+                "tags": ["ui-graph"]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let e1_id = e1["id"].as_str().unwrap().to_string();
+
+        let e2: serde_json::Value = client
+            .post(format!("{base}/v1/ingest"))
+            .bearer_auth(&bootstrap_tok)
+            .json(&serde_json::json!({
+                "content": "Implemented native Blood Barnes-Hut quadtree solver cutting collision latency",
+                "kind": "insight",
+                "tier": "long",
+                "tags": ["blood-engine"]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let e2_id = e2["id"].as_str().unwrap().to_string();
+
+        // Blood status
+        let bstat: serde_json::Value = client
+            .get(format!("{base}/v1/blood/status"))
+            .bearer_auth(&bootstrap_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(bstat["protocol"], "ndjson-v1");
+
+        // Graph snapshot & Barnes-Hut layout
+        let gsnap: serde_json::Value = client
+            .get(format!("{base}/v1/graph/snapshot"))
+            .bearer_auth(&bootstrap_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(gsnap["total_nodes"], 2);
+
+        let glayout: serde_json::Value = client
+            .post(format!("{base}/v1/graph/layout"))
+            .bearer_auth(&bootstrap_tok)
+            .json(&serde_json::json!({
+                "iterations": 30,
+                "pinned": { &e1_id: { "x": 0.0, "y": 0.0 } }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(glayout["node_count"], 2);
+        assert_eq!(glayout["positions"][&e1_id]["pinned"], true);
+
+        // Turbo Recall
+        let turbo: serde_json::Value = client
+            .post(format!("{base}/v1/recall/turbo"))
+            .bearer_auth(&bootstrap_tok)
+            .json(&serde_json::json!({
+                "query_text": "Barnes-Hut quadtree collision latency",
+                "top_k": 5,
+                "fusion": "rrf",
+                "prefer_blood": true
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(!turbo["hits"].as_array().unwrap().is_empty());
+        assert_eq!(turbo["hits"][0]["engram_id"], e2_id);
+
+        // Serendipity discover + enqueue to Review Inbox
+        let ser: serde_json::Value = client
+            .post(format!("{base}/v1/serendipity"))
+            .bearer_auth(&bootstrap_tok)
+            .json(&serde_json::json!({
+                "anchor_ids": [e1_id],
+                "enqueue_to_inbox": true
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(!ser["bridges"].as_array().unwrap().is_empty());
+        let ibx_id = ser["enqueued_inbox_ids"][0].as_str().unwrap().to_string();
+
+        // Inbox list + approve decision
+        let inbox_list: serde_json::Value = client
+            .get(format!("{base}/v1/inbox"))
+            .bearer_auth(&bootstrap_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(inbox_list["total"].as_u64().unwrap() >= 1);
+
+        let decided: serde_json::Value = client
+            .post(format!("{base}/v1/inbox/{ibx_id}/decide"))
+            .bearer_auth(&bootstrap_tok)
+            .json(&serde_json::json!({
+                "action": "approve",
+                "reason": "verified bridge"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(decided["new_status"], "accepted");
+        assert!(decided["created_engram_id"].as_str().is_some());
+
+        // Vault sync + JSON Canvas + Bases
+        let my_vault = vault_root.join("my-cortex");
+        let sync_res: serde_json::Value = client
+            .post(format!("{base}/v1/vault/sync"))
+            .bearer_auth(&bootstrap_tok)
+            .json(&serde_json::json!({
+                "vault_path": my_vault.to_string_lossy(),
+                "direction": "export"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(sync_res["exported_notes"].as_u64().unwrap() >= 2);
+        assert_eq!(sync_res["canvas_written"], "HiveCortex.canvas");
+        assert_eq!(sync_res["bases_written"], "HiveCortex.base");
+
+        // Escaping --import-dir must be rejected
+        let escape_res = client
+            .post(format!("{base}/v1/vault/sync"))
+            .bearer_auth(&bootstrap_tok)
+            .json(&serde_json::json!({
+                "vault_path": "/tmp/outside-import-dir",
+                "direction": "export"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert!(escape_res.status().is_client_error());
+
+        let canvas_env: serde_json::Value = client
+            .get(format!("{base}/v1/vault/canvas"))
+            .bearer_auth(&bootstrap_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(canvas_env["spec"], "jsoncanvas-1.0");
+
+        let bases_env: serde_json::Value = client
+            .get(format!("{base}/v1/vault/bases"))
+            .bearer_auth(&bootstrap_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(bases_env["spec"], "obsidian-bases-1.0");
+        assert!(!bases_env["yaml"].as_str().unwrap().to_ascii_lowercase().contains("mapme"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

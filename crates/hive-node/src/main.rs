@@ -182,6 +182,10 @@ struct Args {
     /// Forward query tags/kind/session_id to peers when federation is enabled (defaults to false: metadata stripped)
     #[arg(long, default_value_t = false)]
     forward_query_metadata: bool,
+
+    /// Optional explicit path to native Blood accelerator binary `hive-blood-engine` (env: HIVE_BLOOD_BIN)
+    #[arg(long)]
+    blood_bin: Option<String>,
 }
 
 #[tokio::main]
@@ -356,6 +360,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     state.backup_dir = backup_dir;
     state.enterprise_auth = enterprise_auth;
+    if let Some(bin_str) = args.blood_bin.as_deref() {
+        state.blood = std::sync::Arc::new(hive_core::BloodBridge::discover(Some(
+            std::path::Path::new(bin_str),
+        )));
+    }
 
     // Best-effort initial peer discovery + key pinning if --peers provided.
     // Strictly routed through GovernedHttpClient so local_only mode and missing durable store

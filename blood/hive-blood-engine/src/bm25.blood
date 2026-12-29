@@ -1,0 +1,210 @@
+namespace hive_blood_engine.bm25
+
+@derive(Copy, std.Json)
+pub struct Bm25Config {
+    pub k1: f64 = 1.5,
+    pub b: f64 = 0.75,
+    pub delta: f64 = 0.5,
+    pub phrase_boost: f64 = 0.35,
+}
+
+priv fn is_ascii_alnum(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+priv fn to_lower_ascii(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' {
+        c + 32u8
+    } else {
+        c
+    }
+}
+
+pub fn tokenize(text: str) -> Vec<str> {
+    let bytes: [u8] = text
+    let n: u64 = bytes.len()
+    let tokens: Vec<str> = Vec.new<str>()
+    let cur: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    for i in 0..n {
+        let b: u8 = bytes[i]
+        if is_ascii_alnum(b) {
+            cur.push_byte(to_lower_ascii(b))
+        } else if !cur.is_empty() {
+            let tok: str = cur.to_str() ?? ""
+            if !tok.is_empty() {
+                tokens.push(move tok)
+            }
+            cur.clear()
+        }
+    }
+    if !cur.is_empty() {
+        let tok: str = cur.to_str() ?? ""
+        if !tok.is_empty() {
+            tokens.push(move tok)
+        }
+    }
+    tokens
+}
+
+pub fn idf_bm25_plus(num_docs: u64, doc_freq: u64) -> f64 {
+    if num_docs == 0u64 {
+        return 0.0
+    }
+    let n: f64 = num_docs.to_f64()
+    let df: f64 = doc_freq.to_f64()
+    std.f64.ln((n + 1.0) / (df + 0.5))
+}
+
+pub fn term_bm25_plus(
+    tf: u64,
+    df: u64,
+    doc_len: u64,
+    avg_dl: f64,
+    num_docs: u64,
+    cfg: Bm25Config,
+) -> f64 {
+    if tf == 0u64 || num_docs == 0u64 {
+        return 0.0
+    }
+    let idf: f64 = idf_bm25_plus(num_docs, df)
+    let tf_f: f64 = tf.to_f64()
+    let dl_f: f64 = doc_len.to_f64()
+    let safe_avg: f64 = if avg_dl > 1e-9 { avg_dl } else { 1.0 }
+    let denom: f64 = tf_f + cfg.k1 * (1.0 - cfg.b + cfg.b * (dl_f / safe_avg))
+    let core: f64 = if denom > 0.0 {
+        (tf_f * (cfg.k1 + 1.0)) / denom
+    } else {
+        0.0
+    }
+    idf * (core + cfg.delta)
+}
+
+priv fn contains_exact_phrase(doc_tokens: [str], query_tokens: [str]) -> bool {
+    let qlen: u64 = query_tokens.len()
+    let dlen: u64 = doc_tokens.len()
+    if qlen < 2u64 || dlen < qlen {
+        return false
+    }
+    let limit: u64 = dlen - qlen + 1u64
+    for i in 0..limit {
+        let matched: bool = for j in 0..qlen {
+            if doc_tokens[i + j] != query_tokens[j] {
+                break false
+            }
+        } else { true }
+        if matched {
+            return true
+        }
+    }
+    false
+}
+
+priv fn count_matched_bigrams(doc_tokens: [str], query_tokens: [str]) -> u64 {
+    let qlen: u64 = query_tokens.len()
+    let dlen: u64 = doc_tokens.len()
+    if qlen < 2u64 || dlen < 2u64 {
+        return 0u64
+    }
+    let hits: u64 = 0u64
+    for qi in 0..(qlen - 1u64) {
+        let found: bool = for di in 0..(dlen - 1u64) {
+            if doc_tokens[di] == query_tokens[qi] && doc_tokens[di + 1u64] == query_tokens[qi + 1u64] {
+                break true
+            }
+        } else { false }
+        if found {
+            hits += 1u64
+        }
+    }
+    hits
+}
+
+pub fn score_corpus(query: str, docs: [str], cfg: Bm25Config) -> Vec<f64> {
+    let n_docs: u64 = docs.len()
+    let scores: Vec<f64> = Vec.with_capacity<f64>(n_docs)
+    if n_docs == 0u64 {
+        return scores
+    }
+    let q_tokens: Vec<str> = tokenize(query)
+    if q_tokens.is_empty() {
+        for _ in 0..n_docs {
+            scores.push(0.0)
+        }
+        return scores
+    }
+
+    let q_unique: Vec<str> = Vec.new<str>()
+    let q_seen: Set<str> = Set.new<str>()
+    for i in 0..q_tokens.len() {
+        let tok: str = q_tokens[i].clone()
+        if q_seen.insert(move tok) {
+            q_unique.push(q_tokens[i].clone())
+        }
+    }
+
+    let tokenized_docs: Vec<Vec<str>> = Vec.with_capacity<Vec<str>>(n_docs)
+    let df_map: Map<str, u64> = Map.new<str, u64>()
+    let total_len: u64 = 0u64
+
+    for d in 0..n_docs {
+        let toks: Vec<str> = tokenize(docs[d])
+        total_len += toks.len()
+        let doc_seen: Set<str> = Set.new<str>()
+        for i in 0..toks.len() {
+            if q_seen.contains(toks[i]) {
+                let k: str = toks[i].clone()
+                if doc_seen.insert(move k) {
+                    let prev: u64 = match df_map.get_view(toks[i]) {
+                        .Some(v) => v,
+                        .None => 0u64,
+                    }
+                    df_map.insert(toks[i].clone(), prev + 1u64)
+                }
+            }
+        }
+        tokenized_docs.push(move toks)
+    }
+
+    let avg_dl: f64 = total_len.to_f64() / n_docs.to_f64()
+    let q_unique_len: u64 = q_unique.len()
+    let total_bigrams: u64 = if q_tokens.len() >= 2u64 { q_tokens.len() - 1u64 } else { 0u64 }
+
+    for d in 0..n_docs {
+        let dl: u64 = tokenized_docs[d].len()
+        let tf_map: Map<str, u64> = Map.new<str, u64>()
+        for i in 0..dl {
+            if q_seen.contains(tokenized_docs[d][i]) {
+                let prev: u64 = match tf_map.get_view(tokenized_docs[d][i]) {
+                    .Some(v) => v,
+                    .None => 0u64,
+                }
+                tf_map.insert(tokenized_docs[d][i].clone(), prev + 1u64)
+            }
+        }
+
+        let s: f64 = 0.0
+        for qi in 0..q_unique_len {
+            let tf: u64 = match tf_map.get_view(q_unique[qi]) {
+                .Some(v) => v,
+                .None => 0u64,
+            }
+            if tf > 0u64 {
+                let df: u64 = match df_map.get_view(q_unique[qi]) {
+                    .Some(v) => v,
+                    .None => 0u64,
+                }
+                s += term_bm25_plus(tf, df, dl, avg_dl, n_docs, cfg)
+            }
+        }
+
+        if cfg.phrase_boost > 0.0 && total_bigrams > 0u64 && s > 0.0 {
+            let matched_bi: u64 = count_matched_bigrams(tokenized_docs[d], q_tokens)
+            let bi_ratio: f64 = matched_bi.to_f64() / total_bigrams.to_f64()
+            let exact: f64 = if contains_exact_phrase(tokenized_docs[d], q_tokens) { 1.0 } else { 0.0 }
+            s = s * (1.0 + cfg.phrase_boost * (0.5 * bi_ratio + 0.5 * exact))
+        }
+        scores.push(s)
+    }
+
+    scores
+}

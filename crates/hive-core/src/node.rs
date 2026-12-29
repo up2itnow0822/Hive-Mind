@@ -202,6 +202,10 @@ pub struct HiveNode {
     pub(crate) hnsw: HnswIndex,
     /// Bounded O(1) rare-token inverted index pairing with HNSW for hybrid semantic + exact wakeup.
     pub(crate) token_index: DiscriminativeTokenIndex,
+    /// Contiguous SIMD-friendly f32/int8/1-bit vector slab + HNSW + BM25+ hybrid Cortex index.
+    pub turbo_index: crate::turbo_index::TurboIndex,
+    /// Persistent owner-confirmed Review Inbox items (`id -> InboxItem`).
+    pub cortex_inbox: HashMap<String, crate::inbox::InboxItem>,
 
     pub tier_policy: TierEvolutionPolicy,
     pub stigmergy: StigmergyField,
@@ -264,6 +268,7 @@ impl HiveNode {
     ) -> Self {
         let mut immune = ImmuneRegistry::default();
         immune.pin_trusted_peer(node_id.clone(), signer.public_key_hex().to_string());
+        let embed_dim = embedder.dim();
         Self {
             node_id,
             embedder,
@@ -274,6 +279,8 @@ impl HiveNode {
             engrams: HashMap::new(),
             hnsw: HnswIndex::default(),
             token_index: DiscriminativeTokenIndex::default(),
+            turbo_index: crate::turbo_index::TurboIndex::new(embed_dim),
+            cortex_inbox: HashMap::new(),
             tier_policy: TierEvolutionPolicy::default(),
             stigmergy: StigmergyField::default(),
             controller: HomeostaticController::default(),
@@ -570,6 +577,13 @@ impl HiveNode {
             {
                 node.hnsw.insert(actor.id.clone(), actor.quantized.clone());
                 node.token_index.insert(&actor.id, &actor.content, &actor.tags);
+                node.turbo_index.upsert(
+                    &actor.id,
+                    &actor.tenant_id,
+                    &actor.content,
+                    &actor.tags,
+                    &actor.embedding,
+                );
             }
             node.engrams.insert(actor.id.clone(), actor);
         }
@@ -638,6 +652,9 @@ impl HiveNode {
         }
         node.migration_reservations = store.load_migration_reservations()?;
         node.mutation_audit = store.load_mutation_audit(None, MAX_INMEM_MUTATION_AUDIT)?;
+        for item in store.load_cortex_inbox_items()? {
+            node.cortex_inbox.insert(item.id.clone(), item);
+        }
         node.store = Some(store);
         node.hydrate_enterprise_state()?;
         // Crash-recovery convergence: ensure any previously recorded revoked source has its
@@ -660,9 +677,17 @@ impl HiveNode {
                 self.hnsw.insert(actor.id.clone(), actor.quantized.clone());
             }
             self.token_index.insert(&actor.id, &actor.content, &actor.tags);
+            self.turbo_index.upsert(
+                &actor.id,
+                &actor.tenant_id,
+                &actor.content,
+                &actor.tags,
+                &actor.embedding,
+            );
         } else {
             self.hnsw.remove(&actor.id);
             self.token_index.remove(&actor.id);
+            self.turbo_index.remove(&actor.id);
         }
     }
 
@@ -2206,6 +2231,7 @@ impl HiveNode {
             if archived {
                 self.hnsw.remove(id);
                 self.token_index.remove(id);
+                self.turbo_index.remove(id);
             }
         }
 
@@ -3171,6 +3197,7 @@ impl HiveNode {
                 }
                 self.hnsw.remove(&actor.id);
                 self.token_index.remove(&actor.id);
+                self.turbo_index.remove(&actor.id);
                 needs_persist = true;
             }
             if needs_persist {

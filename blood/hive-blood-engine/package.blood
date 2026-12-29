@@ -1,0 +1,7 @@
+Package {
+    name: "hive_blood_engine"
+    version: "0.1.0"
+    entry: "hive_blood_engine.main"
+    src: "src"
+    toolchain: "0.0.26"
+}

@@ -1,0 +1,312 @@
+namespace hive_blood_engine.force
+
+@derive(std.Json)
+pub struct ForceNode {
+    pub x: f64,
+    pub y: f64,
+    pub vx: f64 = 0.0,
+    pub vy: f64 = 0.0,
+    pub fx: Option<f64> = Option.None,
+    pub fy: Option<f64> = Option.None,
+    pub radius: f64 = 8.0,
+    pub charge: f64 = -30.0,
+}
+
+@derive(Copy, std.Json)
+pub struct ForceLink {
+    pub source: u64,
+    pub target: u64,
+    pub distance: f64 = 30.0,
+    pub strength: f64 = -1.0,
+}
+
+@derive(std.Json)
+pub struct ForceConfig {
+    pub iterations: u64 = 1u64,
+    pub alpha: f64 = 1.0,
+    pub alpha_min: f64 = 0.001,
+    pub alpha_decay: f64 = 0.0228,
+    pub alpha_target: f64 = 0.0,
+    pub velocity_decay: f64 = 0.4,
+    pub theta: f64 = 0.9,
+    pub distance_min: f64 = 1.0,
+    pub distance_max: f64 = 1000000.0,
+    pub center_x: f64 = 0.0,
+    pub center_y: f64 = 0.0,
+    pub center_strength: f64 = 0.05,
+    pub collide_strength: f64 = 0.7,
+    pub collide_iterations: u64 = 1u64,
+    pub enable_collide: bool = true,
+    pub enable_center: bool = true,
+}
+
+@derive(std.Json)
+pub struct LayoutRequest {
+    pub nodes: Vec<ForceNode> = [],
+    pub links: Vec<ForceLink> = [],
+    pub config: ForceConfig = ForceConfig {},
+}
+
+@derive(std.Json)
+pub struct LayoutResult {
+    pub alpha: f64,
+    pub iterations_run: u64,
+    pub converged: bool,
+    pub kinetic_energy: f64,
+    pub nodes: Vec<ForceNode>,
+}
+
+priv fn apply_links(
+    mut nodes: Vec<ForceNode>,
+    links: [ForceLink],
+    degrees: [u64],
+    alpha: f64,
+) {
+    let n_nodes: u64 = nodes.len()
+    for i in 0..links.len() {
+        let link: ForceLink = links[i]
+        if link.source >= n_nodes || link.target >= n_nodes || link.source == link.target {
+            continue
+        }
+        let s: u64 = link.source
+        let t: u64 = link.target
+        let dx: f64 = (nodes[t].x + nodes[t].vx) - (nodes[s].x + nodes[s].vx)
+        let dy: f64 = (nodes[t].y + nodes[t].vy) - (nodes[s].y + nodes[s].vy)
+        let d: f64 = std.f64.sqrt(dx * dx + dy * dy)
+        let safe_dx: f64 = if d < 1e-9 { 1e-3 } else { dx }
+        let safe_dy: f64 = if d < 1e-9 { 1e-3 } else { dy }
+        let safe_d: f64 = if d < 1e-9 { std.f64.sqrt(safe_dx * safe_dx + safe_dy * safe_dy) } else { d }
+
+        let ds: u64 = degrees[s]
+        let dt: u64 = degrees[t]
+        let min_deg: u64 = if ds < dt { ds } else { dt }
+        let eff_strength: f64 = if link.strength >= 0.0 {
+            link.strength
+        } else if min_deg > 0u64 {
+            1.0 / min_deg.to_f64()
+        } else {
+            1.0
+        }
+        let bias: f64 = if ds + dt > 0u64 {
+            ds.to_f64() / (ds + dt).to_f64()
+        } else {
+            0.5
+        }
+        let l: f64 = (safe_d - link.distance) / safe_d * alpha * eff_strength
+        let fx: f64 = safe_dx * l
+        let fy: f64 = safe_dy * l
+        nodes[t].vx -= fx * bias
+        nodes[t].vy -= fy * bias
+        nodes[s].vx += fx * (1.0 - bias)
+        nodes[s].vy += fy * (1.0 - bias)
+    }
+}
+
+priv fn apply_collisions(mut nodes: Vec<ForceNode>, strength: f64, iters: u64) {
+    let n: u64 = nodes.len()
+    if n < 2u64 || strength <= 0.0 || iters == 0u64 {
+        return
+    }
+    // Uniform spatial grid hash accelerates pairwise circle collision resolution.
+    let max_r: f64 = 1.0
+    for i in 0..n {
+        if nodes[i].radius > max_r {
+            max_r = nodes[i].radius
+        }
+    }
+    let cell_size: f64 = max_r * 2.0 + 1.0
+    let inv_cell: f64 = 1.0 / cell_size
+
+    for _ in 0..iters {
+        let grid: Map<i64, Vec<u64>> = Map.new<i64, Vec<u64>>()
+        for i in 0..n {
+            let cx: i64 = std.f64.floor((nodes[i].x + nodes[i].vx) * inv_cell).to_i64()
+            let cy: i64 = std.f64.floor((nodes[i].y + nodes[i].vy) * inv_cell).to_i64()
+            let key: i64 = (cx * 73856093i64) ^ (cy * 19349663i64)
+            let bucket: Vec<u64> = match grid.remove(key) {
+                .Some(b) => b,
+                .None => Vec.new<u64>(),
+            }
+            bucket.push(i)
+            grid.insert(key, move bucket)
+        }
+
+        for i in 0..n {
+            let xi: f64 = nodes[i].x + nodes[i].vx
+            let yi: f64 = nodes[i].y + nodes[i].vy
+            let ri: f64 = nodes[i].radius
+            let cx: i64 = std.f64.floor(xi * inv_cell).to_i64()
+            let cy: i64 = std.f64.floor(yi * inv_cell).to_i64()
+
+            for ox in -1i64..=1i64 {
+                for oy in -1i64..=1i64 {
+                    let key: i64 = ((cx + ox) * 73856093i64) ^ ((cy + oy) * 19349663i64)
+                    if grid.get_view(key) is .Some(bucket) {
+                        for bi in 0..bucket.len() {
+                            let j: u64 = bucket[bi]
+                            if j <= i {
+                                continue
+                            }
+                            let xj: f64 = nodes[j].x + nodes[j].vx
+                            let yj: f64 = nodes[j].y + nodes[j].vy
+                            let dx: f64 = xi - xj
+                            let dy: f64 = yi - yj
+                            let r_sum: f64 = ri + nodes[j].radius
+                            let d2: f64 = dx * dx + dy * dy
+                            if d2 < r_sum * r_sum {
+                                let safe_dx: f64 = if d2 < 1e-12 { 1e-3 } else { dx }
+                                let safe_dy: f64 = if d2 < 1e-12 { 1e-3 } else { dy }
+                                let d: f64 = std.f64.sqrt(safe_dx * safe_dx + safe_dy * safe_dy)
+                                let overlap: f64 = (r_sum - d) / d * strength
+                                let rj: f64 = nodes[j].radius
+                                let r2_sum: f64 = ri * ri + rj * rj
+                                let wi: f64 = if r2_sum > 1e-12 { (rj * rj) / r2_sum } else { 0.5 }
+                                let wj: f64 = 1.0 - wi
+                                let push_x: f64 = safe_dx * overlap
+                                let push_y: f64 = safe_dy * overlap
+                                nodes[i].vx += push_x * wi
+                                nodes[i].vy += push_y * wi
+                                nodes[j].vx -= push_x * wj
+                                nodes[j].vy -= push_y * wj
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn step_simulation(req: LayoutRequest) -> LayoutResult {
+    let nodes: Vec<ForceNode> = req.nodes.clone()
+    let n: u64 = nodes.len()
+    if n == 0u64 {
+        return LayoutResult {
+            alpha: req.config.alpha,
+            iterations_run: 0u64,
+            converged: true,
+            kinetic_energy: 0.0,
+            nodes,
+        }
+    }
+
+    // Apply initial pinned positions before ticking.
+    for i in 0..n {
+        if nodes[i].fx is .Some(px) {
+            nodes[i].x = px
+            nodes[i].vx = 0.0
+        }
+        if nodes[i].fy is .Some(py) {
+            nodes[i].y = py
+            nodes[i].vy = 0.0
+        }
+    }
+
+    let degrees: Vec<u64> = Vec.filled<u64>(n, 0u64)
+    for i in 0..req.links.len() {
+        let s: u64 = req.links[i].source
+        let t: u64 = req.links[i].target
+        if s < n && t < n && s != t {
+            degrees[s] += 1u64
+            degrees[t] += 1u64
+        }
+    }
+
+    let alpha: f64 = req.config.alpha
+    let vel_mult: f64 = 1.0 - std.f64.clamp(req.config.velocity_decay, 0.0, 1.0)
+    let dmin_sq: f64 = req.config.distance_min * req.config.distance_min
+    let dmax_sq: f64 = req.config.distance_max * req.config.distance_max
+    let theta: f64 = if req.config.theta > 0.0 { req.config.theta } else { 0.9 }
+
+    let xs: Vec<f64> = Vec.with_capacity<f64>(n)
+    let ys: Vec<f64> = Vec.with_capacity<f64>(n)
+    let charges: Vec<f64> = Vec.with_capacity<f64>(n)
+
+    let iters_run: u64 = 0u64
+    let converged: bool = for _ in 0..req.config.iterations {
+        if alpha < req.config.alpha_min && req.config.alpha_target <= req.config.alpha_min {
+            break true
+        }
+        alpha += (req.config.alpha_target - alpha) * req.config.alpha_decay
+
+        // 1. Many-body Barnes-Hut charge force.
+        xs.clear()
+        ys.clear()
+        charges.clear()
+        for i in 0..n {
+            xs.push(nodes[i].x)
+            ys.push(nodes[i].y)
+            charges.push(nodes[i].charge)
+        }
+        let qt: hive_blood_engine.quadtree.Quadtree = hive_blood_engine.quadtree.build(xs, ys, charges)
+        for i in 0..n {
+            let fv: hive_blood_engine.quadtree.ForceVec = hive_blood_engine.quadtree.compute_many_body_force(
+                qt,
+                i,
+                nodes[i].x,
+                nodes[i].y,
+                theta,
+                alpha,
+                dmin_sq,
+                dmax_sq,
+            )
+            nodes[i].vx += fv.fx
+            nodes[i].vy += fv.fy
+        }
+
+        // 2. Link spring force.
+        if !req.links.is_empty() {
+            apply_links(mut nodes, req.links, degrees, alpha)
+        }
+
+        // 3. Center gravity.
+        if req.config.enable_center && req.config.center_strength > 0.0 {
+            let pull: f64 = req.config.center_strength * alpha
+            for i in 0..n {
+                nodes[i].vx += (req.config.center_x - nodes[i].x) * pull
+                nodes[i].vy += (req.config.center_y - nodes[i].y) * pull
+            }
+        }
+
+        // 4. Circle collision avoidance.
+        if req.config.enable_collide {
+            apply_collisions(mut nodes, req.config.collide_strength, req.config.collide_iterations)
+        }
+
+        // 5. Velocity decay & position integration, respecting pinned fx/fy.
+        for i in 0..n {
+            if nodes[i].fx is .Some(px) {
+                nodes[i].x = px
+                nodes[i].vx = 0.0
+            } else {
+                nodes[i].vx = nodes[i].vx * vel_mult
+                nodes[i].x += nodes[i].vx
+            }
+            if nodes[i].fy is .Some(py) {
+                nodes[i].y = py
+                nodes[i].vy = 0.0
+            } else {
+                nodes[i].vy = nodes[i].vy * vel_mult
+                nodes[i].y += nodes[i].vy
+            }
+        }
+
+        iters_run += 1u64
+        if alpha < req.config.alpha_min {
+            break true
+        }
+    } else { false }
+
+    let ke: f64 = 0.0
+    for i in 0..n {
+        ke += nodes[i].vx * nodes[i].vx + nodes[i].vy * nodes[i].vy
+    }
+
+    LayoutResult {
+        alpha,
+        iterations_run: iters_run,
+        converged,
+        kinetic_energy: ke,
+        nodes,
+    }
+}

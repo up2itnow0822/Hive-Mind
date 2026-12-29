@@ -1,6 +1,8 @@
 pub mod backup;
+pub mod blood_bridge;
 pub mod commercial;
 pub mod contradiction;
+pub mod credential_guard;
 pub mod embeddings;
 pub mod engram;
 pub mod enterprise;
@@ -8,17 +10,22 @@ pub mod enterprise_p2;
 pub mod enterprise_store;
 pub mod enterprise_types;
 pub mod federation;
+pub mod graph_layout;
 pub mod hnsw;
+pub mod inbox;
 pub mod migrate;
 pub mod node;
 pub mod reconfig;
 pub mod security;
+pub mod serendipity;
 pub mod stigmergy;
 pub mod store;
 pub mod taxii;
 pub mod tiers;
+pub mod turbo_index;
 pub mod types;
 pub mod vaccine;
+pub mod vault;
 
 pub use enterprise::{b64url_decode, b64url_encode, compute_audit_entry_hash, ct_eq, OidcJwtClaims};
 pub use enterprise_p2::{
@@ -87,4 +94,38 @@ pub use vaccine::{
     dry_run_verify_vaccine, export_osv_advisory, export_stix21_bundle, verify_web_of_trust_quorum,
     QuickFixAction, VaccineAttestation, VaccineDryRunReport, VaccinePackage, VaccineRevocation,
     VaccineRule,
+};
+pub use blood_bridge::{
+    discover_blood_binary, quantize_binary_words, rust_batch_cosine_i8, rust_batch_hamming,
+    rust_rerank, BloodBridge, BloodForceConfig, BloodForceLink, BloodForceNode, BloodHammingMatch,
+    BloodLayoutResult, BloodRankedHit, BloodRerankCandidate, BloodRerankWeights, BloodStats,
+    BloodStatusReport,
+};
+pub use credential_guard::{
+    contains_secret, redact_credentials, redact_for_serving, redact_json_value, REDACTED_TOKEN,
+};
+pub use graph_layout::{
+    build_graph_snapshot, compute_graph_layout, rust_barnes_hut_layout, GraphLayoutRequest,
+    GraphLayoutResponse, GraphSnapshotCluster, GraphSnapshotEdge, GraphSnapshotNode,
+    GraphSnapshotQuery, GraphSnapshotResponse, LayoutBounds, LayoutNodePosition, PinnedCoord,
+};
+pub use inbox::{
+    decide_inbox_item, enqueue_inbox_item, list_inbox_items, InboxCounts, InboxDecideRequest,
+    InboxDecideResponse, InboxError, InboxItem, InboxListQuery, InboxListResponse,
+};
+pub use serendipity::{
+    discover_serendipity_bridges, SerendipityBridge, SerendipityDiscoverRequest,
+    SerendipityEvidence, SerendipityQuery, SerendipityResponse,
+};
+pub use turbo_index::{
+    execute_turbo_recall, run_personalized_pagerank, TurboCandidatesEvaluated, TurboHitBreakdown,
+    TurboHitRanks, TurboIndex, TurboRecallHit, TurboRecallRequest, TurboRecallResponse,
+    TurboSignalAvailability, TurboSignalWeights, TurboSignalsDisclosure,
+};
+pub use vault::{
+    export_json_canvas, generate_obsidian_bases, parse_and_evaluate_base, parse_wikilinks,
+    resolve_safe_vault_root, sync_vault, validate_and_import_json_canvas, BaseEvaluatedView,
+    CanvasEdge, CanvasNode, CanvasValidationSummary, JsonCanvasDocument, ParsedWikilink,
+    VaultBasesEnvelope, VaultBasesQuery, VaultCanvasExportEnvelope, VaultCanvasImportRequest,
+    VaultCanvasImportResponse, VaultCanvasQuery, VaultSyncRequest, VaultSyncResponse,
 };

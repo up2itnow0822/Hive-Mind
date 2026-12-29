@@ -721,6 +721,84 @@ impl HiveStore {
             .map_err(|e| HiveError::Storage(e.to_string()))?;
         drop(conn);
         self.init_enterprise_schema()?;
+        self.init_cortex_schema()?;
+        Ok(())
+    }
+
+    fn init_cortex_schema(&self) -> HiveResult<()> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        let cortex_ver: i64 = tx
+            .query_row(
+                "SELECT version FROM schema_migrations WHERE name = 'v2.1.0_cortex'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| HiveError::Storage(e.to_string()))?
+            .unwrap_or(0);
+
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS cortex_inbox_items (
+                 tenant_id TEXT NOT NULL DEFAULT 'default',
+                 id TEXT NOT NULL,
+                 category TEXT NOT NULL,
+                 status TEXT NOT NULL,
+                 title TEXT NOT NULL,
+                 summary TEXT NOT NULL,
+                 confidence REAL NOT NULL,
+                 engram_ids_json TEXT NOT NULL,
+                 evidence_sha256 TEXT NOT NULL,
+                 payload_json TEXT NOT NULL,
+                 created_at INTEGER NOT NULL,
+                 updated_at INTEGER NOT NULL,
+                 snoozed_until INTEGER,
+                 decided_by TEXT,
+                 decided_at INTEGER,
+                 PRIMARY KEY (tenant_id, id)
+             );
+             CREATE INDEX IF NOT EXISTS idx_cortex_inbox_tenant_status
+                 ON cortex_inbox_items(tenant_id, status, created_at DESC);
+
+             CREATE TABLE IF NOT EXISTS cortex_vault_links (
+                 tenant_id TEXT NOT NULL DEFAULT 'default',
+                 engram_id TEXT NOT NULL,
+                 vault_path TEXT NOT NULL,
+                 content_sha256 TEXT NOT NULL,
+                 last_synced_at INTEGER NOT NULL,
+                 PRIMARY KEY (tenant_id, engram_id)
+             );
+
+             CREATE TABLE IF NOT EXISTS cortex_serendipity_bridges (
+                 tenant_id TEXT NOT NULL DEFAULT 'default',
+                 id TEXT NOT NULL,
+                 mode TEXT NOT NULL,
+                 score REAL NOT NULL,
+                 graph_distance INTEGER NOT NULL,
+                 payload_json TEXT NOT NULL,
+                 created_at INTEGER NOT NULL,
+                 PRIMARY KEY (tenant_id, id)
+             );
+             CREATE INDEX IF NOT EXISTS idx_cortex_serendipity_tenant_score
+                 ON cortex_serendipity_bridges(tenant_id, score DESC);",
+        )
+        .map_err(|e| HiveError::Storage(format!("v2.1.0_cortex schema creation failed: {e}")))?;
+
+        if cortex_ver < 1 {
+            tx.execute(
+                "INSERT INTO schema_migrations (name, version) VALUES ('v2.1.0_cortex', 1)
+                 ON CONFLICT(name) DO UPDATE SET version = excluded.version",
+                [],
+            )
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        }
+        tx.commit()
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
         Ok(())
     }
 
@@ -2636,6 +2714,188 @@ pub fn render_memory_md(engrams: &[&EngramActor]) -> String {
         fmt_list(&learned),
         fmt_list(&tasks),
     )
+}
+
+impl HiveStore {
+    pub fn upsert_cortex_inbox_item(&self, item: &crate::inbox::InboxItem) -> HiveResult<()> {
+        let conn = self.lock_conn()?;
+        let engram_ids_json = serde_json::to_string(&item.engram_ids)?;
+        let payload_json = serde_json::to_string(&item.payload)?;
+        conn.execute(
+            "INSERT INTO cortex_inbox_items (
+                 tenant_id, id, category, status, title, summary, confidence,
+                 engram_ids_json, evidence_sha256, payload_json,
+                 created_at, updated_at, snoozed_until, decided_by, decided_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+             ON CONFLICT(tenant_id, id) DO UPDATE SET
+                 category = excluded.category,
+                 status = excluded.status,
+                 title = excluded.title,
+                 summary = excluded.summary,
+                 confidence = excluded.confidence,
+                 engram_ids_json = excluded.engram_ids_json,
+                 evidence_sha256 = excluded.evidence_sha256,
+                 payload_json = excluded.payload_json,
+                 updated_at = excluded.updated_at,
+                 snoozed_until = excluded.snoozed_until,
+                 decided_by = excluded.decided_by,
+                 decided_at = excluded.decided_at",
+            params![
+                item.tenant_id,
+                item.id,
+                item.category,
+                item.status,
+                item.title,
+                item.summary,
+                item.confidence,
+                engram_ids_json,
+                item.evidence_sha256,
+                payload_json,
+                item.created_at,
+                item.updated_at,
+                item.snoozed_until,
+                item.decided_by,
+                item.decided_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_cortex_inbox_items(&self) -> HiveResult<Vec<crate::inbox::InboxItem>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT tenant_id, id, category, status, title, summary, confidence,
+                    engram_ids_json, evidence_sha256, payload_json,
+                    created_at, updated_at, snoozed_until, decided_by, decided_at
+             FROM cortex_inbox_items",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let tenant_id: String = r.get(0)?;
+            let id: String = r.get(1)?;
+            let category: String = r.get(2)?;
+            let status: String = r.get(3)?;
+            let title: String = r.get(4)?;
+            let summary: String = r.get(5)?;
+            let confidence: f64 = r.get(6)?;
+            let engram_ids_json: String = r.get(7)?;
+            let evidence_sha256: String = r.get(8)?;
+            let payload_json: String = r.get(9)?;
+            let created_at: i64 = r.get(10)?;
+            let updated_at: i64 = r.get(11)?;
+            let snoozed_until: Option<i64> = r.get(12)?;
+            let decided_by: Option<String> = r.get(13)?;
+            let decided_at: Option<i64> = r.get(14)?;
+            let engram_ids: Vec<String> =
+                serde_json::from_str(&engram_ids_json).unwrap_or_default();
+            let payload: serde_json::Value =
+                serde_json::from_str(&payload_json).unwrap_or(serde_json::json!({}));
+            Ok(crate::inbox::InboxItem {
+                id,
+                tenant_id,
+                allowed_actions: crate::inbox::allowed_actions_for_category(&category),
+                category,
+                status,
+                title,
+                summary,
+                confidence,
+                created_at,
+                updated_at,
+                snoozed_until,
+                engram_ids,
+                evidence_sha256,
+                payload,
+                decided_by,
+                decided_at,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_cortex_vault_link(
+        &self,
+        tenant_id: &str,
+        engram_id: &str,
+        vault_path: &str,
+        content_sha256: &str,
+        last_synced_at: i64,
+    ) -> HiveResult<()> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO cortex_vault_links (tenant_id, engram_id, vault_path, content_sha256, last_synced_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(tenant_id, engram_id) DO UPDATE SET
+                 vault_path = excluded.vault_path,
+                 content_sha256 = excluded.content_sha256,
+                 last_synced_at = excluded.last_synced_at",
+            params![tenant_id, engram_id, vault_path, content_sha256, last_synced_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_cortex_vault_links(
+        &self,
+        tenant_scope: Option<&str>,
+    ) -> HiveResult<std::collections::HashMap<String, String>> {
+        let conn = self.lock_conn()?;
+        let mut map = std::collections::HashMap::new();
+        if let Some(tid) = tenant_scope {
+            let mut stmt = conn.prepare(
+                "SELECT engram_id, vault_path FROM cortex_vault_links WHERE tenant_id = ?1",
+            )?;
+            let rows = stmt.query_map(params![tid], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for r in rows {
+                let (k, v) = r?;
+                map.insert(k, v);
+            }
+        } else {
+            let mut stmt = conn.prepare("SELECT engram_id, vault_path FROM cortex_vault_links")?;
+            let rows = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for r in rows {
+                let (k, v) = r?;
+                map.insert(k, v);
+            }
+        }
+        Ok(map)
+    }
+
+    pub fn upsert_cortex_serendipity_bridge(
+        &self,
+        tenant_id: &str,
+        bridge: &crate::serendipity::SerendipityBridge,
+        created_at: i64,
+    ) -> HiveResult<()> {
+        let conn = self.lock_conn()?;
+        let payload_json = serde_json::to_string(bridge)?;
+        conn.execute(
+            "INSERT INTO cortex_serendipity_bridges (
+                 tenant_id, id, mode, score, graph_distance, payload_json, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(tenant_id, id) DO UPDATE SET
+                 mode = excluded.mode,
+                 score = excluded.score,
+                 graph_distance = excluded.graph_distance,
+                 payload_json = excluded.payload_json,
+                 created_at = excluded.created_at",
+            params![
+                tenant_id,
+                bridge.id,
+                bridge.mode,
+                bridge.score,
+                bridge.graph_distance as i64,
+                payload_json,
+                created_at,
+            ],
+        )?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

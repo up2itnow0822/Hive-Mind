@@ -1,15 +1,24 @@
 import readline from "node:readline";
 import {
+  CanvasGroupBy,
   ContradictionAction,
   ContradictionStatus,
   HiveClient,
+  InboxAction,
+  InboxCategory,
+  InboxStatus,
+  JsonCanvas,
   MemoryKind,
   MemoryTier,
   MigrationFormat,
   PrivacyTier,
+  RecallFusionMode,
+  SerendipityMode,
   SlaBudget,
   SourceType,
   TlpMarking,
+  VaultBasesPreset,
+  VaultSyncDirection,
 } from "@hive-mind/sdk";
 import {
   buildSearchProviderFromEnv,
@@ -357,6 +366,188 @@ export const MCP_TOOLS = [
       required: ["action"],
     },
   },
+  {
+    name: "hive_turbo_recall",
+    description:
+      "Execute hybrid Cortex Turbo Recall (FTS5 BM25 + HNSW/Int8 Vector + Multi-Hop PPR + RRF or linear fusion + MemRL Q-utility) with optional Blood acceleration and auditable signal breakdowns. Strictly local-only by default (include_peers=false).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query_text: { type: "string" },
+        top_k: { type: "integer", minimum: 1, maximum: 100 },
+        session_id: { type: "string" },
+        tags: { type: "array", items: { type: "string" } },
+        as_of: { type: "integer", description: "Optional Unix epoch seconds for bi-temporal recall." },
+        include_peers: {
+          type: "boolean",
+          description: "Defaults to false (local-only). Requires explicit federation consent on hived.",
+        },
+        fusion: { type: "string", enum: ["rrf", "linear"] },
+        rrf_k: { type: "integer", minimum: 1, maximum: 1000 },
+        ppr_damping: { type: "number", minimum: 0, maximum: 1 },
+        ppr_iterations: { type: "integer", minimum: 1, maximum: 100 },
+        min_score: { type: "number", minimum: 0 },
+        prefer_blood: { type: "boolean" },
+        weights: {
+          type: "object",
+          properties: {
+            vector: { type: "number", minimum: 0 },
+            bm25: { type: "number", minimum: 0 },
+            graph_ppr: { type: "number", minimum: 0 },
+            recency: { type: "number", minimum: 0 },
+            q_utility: { type: "number", minimum: 0 },
+          },
+        },
+      },
+      required: ["query_text"],
+    },
+  },
+  {
+    name: "hive_graph_snapshot",
+    description:
+      "Return the tenant-scoped Cortex Graph projection (nodes, typed edges, clusters, tier status, deterministic radii, and optional layout coordinates).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        limit: { type: "integer", minimum: 1, maximum: 10000 },
+        offset: { type: "integer", minimum: 0 },
+        tier: { type: "string", enum: ["archived", "temp", "short", "medium", "long", "perm"] },
+        tag: { type: "string" },
+        as_of: { type: "integer" },
+        include_quarantined: { type: "boolean" },
+        include_layout: { type: "boolean" },
+      },
+    },
+  },
+  {
+    name: "hive_graph_layout",
+    description:
+      "Compute Barnes-Hut O(N log N) force-directed graph layout via the Blood accelerator (with deterministic Rust fallback).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        node_ids: { type: "array", items: { type: "string" } },
+        iterations: { type: "integer", minimum: 1, maximum: 500 },
+        theta: { type: "number", minimum: 0.1, maximum: 2.0 },
+        charge_strength: { type: "number" },
+        link_distance: { type: "number", minimum: 0.1 },
+        link_strength: { type: "number", minimum: 0, maximum: 2 },
+        velocity_decay: { type: "number", minimum: 0, maximum: 1 },
+        alpha_decay: { type: "number", minimum: 0, maximum: 1 },
+        alpha_min: { type: "number", minimum: 0, maximum: 1 },
+        center_strength: { type: "number", minimum: 0, maximum: 1 },
+        collide_radius_padding: { type: "number", minimum: 0 },
+        seed: { type: "integer" },
+        pinned: { type: "object" },
+        prefer_blood: { type: "boolean" },
+      },
+    },
+  },
+  {
+    name: "hive_vault_sync",
+    description:
+      "Run bidirectional Obsidian-compatible Markdown vault synchronization with flat YAML frontmatter, [[wikilinks]], credential redaction, and --import-dir confinement.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        vault_path: { type: "string" },
+        direction: { type: "string", enum: ["export", "import", "bidirectional"] },
+        tenant_id: { type: "string" },
+        dry_run: { type: "boolean" },
+        emit_canvas: { type: "boolean" },
+        emit_bases: { type: "boolean" },
+        mirror_typed_edges_as_wikilinks: { type: "boolean" },
+        default_privacy_tier: { type: "string", enum: ["local_only", "abstract_only", "federated_skill"] },
+        preserve_foreign_frontmatter: { type: "boolean" },
+      },
+      required: ["vault_path"],
+    },
+  },
+  {
+    name: "hive_vault_canvas",
+    description:
+      "Export or import Obsidian JSON Canvas 1.0 (.canvas) boards with strict schema validation and LocalOnly default for imported text nodes.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: { type: "string", enum: ["export", "import"] },
+        group_by: { type: "string", enum: ["tier", "cluster", "tag", "none"] },
+        limit: { type: "integer", minimum: 1, maximum: 2000 },
+        include_edges: { type: "boolean" },
+        format: { type: "string", enum: ["envelope", "json"] },
+        canvas: { type: "object", description: "Required when action='import'." },
+        tenant_id: { type: "string" },
+        import_text_nodes: { type: "boolean" },
+        import_edges: { type: "boolean" },
+      },
+    },
+  },
+  {
+    name: "hive_vault_bases",
+    description:
+      "Generate valid Obsidian Bases (.base) YAML specifications for table, tier kanban, review queue, and high-Q anchor views.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        preset: { type: "string", enum: ["all", "memory_table", "tier_kanban", "review_queue", "high_q"] },
+        format: { type: "string", enum: ["envelope", "yaml"] },
+      },
+    },
+  },
+  {
+    name: "hive_inbox_list",
+    description:
+      "List tenant-scoped Cortex Review Inbox items awaiting owner confirmation (discoveries, provisional memories, proposed links, contradictions).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        category: { type: "string", enum: ["all", "discovery", "memory", "link", "contradiction"] },
+        status: { type: "string", enum: ["pending", "accepted", "rejected", "snoozed", "all"] },
+        offset: { type: "integer", minimum: 0 },
+        limit: { type: "integer", minimum: 1, maximum: 100 },
+      },
+    },
+  },
+  {
+    name: "hive_inbox_decide",
+    description:
+      "Apply an explicit owner decision (approve, promote, reject, dismiss, snooze, save) to a Review Inbox item with evidence SHA-256 drift check and audit logging.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        item_id: { type: "string" },
+        action: { type: "string", enum: ["approve", "promote", "reject", "dismiss", "snooze", "save"] },
+        reason: { type: "string" },
+        snooze_seconds: { type: "integer", minimum: 60, maximum: 2592000 },
+        target_tier: { type: "string", enum: ["archived", "temp", "short", "medium", "long", "perm"] },
+      },
+      required: ["item_id", "action"],
+    },
+  },
+  {
+    name: "hive_serendipity",
+    description:
+      "List or discover deterministic, credential-free cross-cluster Serendipity Bridges connecting weakly linked memory clusters.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: { type: "string", enum: ["list", "discover"] },
+        mode: { type: "string", enum: ["all", "resurface", "unblock", "bridge"] },
+        limit: { type: "integer", minimum: 1, maximum: 24 },
+        min_score: { type: "number", minimum: 0, maximum: 1 },
+        anchor_ids: { type: "array", items: { type: "string" }, maxItems: 4 },
+        min_bridge_distance: { type: "integer", minimum: 1 },
+        enqueue_to_inbox: { type: "boolean" },
+        tenant_id: { type: "string" },
+      },
+    },
+  },
+  {
+    name: "hive_blood_status",
+    description:
+      "Inspect the live runtime status, binary identity, capabilities, fallback state, and RPC latency telemetry of the Blood numerical/graph accelerator.",
+    inputSchema: { type: "object", properties: {} },
+  },
 ] as const;
 
 export const MCP_RESOURCES = [
@@ -377,6 +568,20 @@ export const MCP_RESOURCES = [
     name: "Outbound Federation Egress Audit Log",
     description:
       "Granular federation consent policy, monotonic lifetime outbound totals, and the 50 most recent outbound egress audit entries (use hive_federation_audit with limit up to 500 for larger windows).",
+    mimeType: "application/json",
+  },
+  {
+    uri: "hive://graph",
+    name: "Cortex Graph Snapshot",
+    description:
+      "Tenant-scoped Cortex Graph projection of up to 200 active nodes, typed edges, and cluster metadata.",
+    mimeType: "application/json",
+  },
+  {
+    uri: "hive://inbox",
+    name: "Cortex Review Inbox",
+    description:
+      "Pending Review Inbox items awaiting owner confirmation (discoveries, provisional memories, proposed links, contradictions).",
     mimeType: "application/json",
   },
 ] as const;
@@ -466,6 +671,26 @@ export class HiveMcpServer {
               id,
               result: {
                 contents: [{ uri, mimeType: "application/json", text: JSON.stringify(audit, null, 2) }],
+              },
+            };
+          }
+          if (uri === "hive://graph") {
+            const graph = await this.client.graphSnapshot({ limit: 200, include_layout: false });
+            return {
+              jsonrpc: "2.0",
+              id,
+              result: {
+                contents: [{ uri, mimeType: "application/json", text: JSON.stringify(graph, null, 2) }],
+              },
+            };
+          }
+          if (uri === "hive://inbox") {
+            const inbox = await this.client.inboxList({ status: "pending", limit: 30 });
+            return {
+              jsonrpc: "2.0",
+              id,
+              result: {
+                contents: [{ uri, mimeType: "application/json", text: JSON.stringify(inbox, null, 2) }],
               },
             };
           }
@@ -792,6 +1017,170 @@ export class HiveMcpServer {
         }
         throw new Error(`Unsupported hive_marketplace action: ${action}`);
       }
+
+      case "hive_turbo_recall": {
+        const rawTopK = typeof args.top_k === "number" && Number.isFinite(args.top_k) ? args.top_k : undefined;
+        return this.client.turboRecall({
+          query_text: String(args.query_text ?? ""),
+          top_k: rawTopK !== undefined ? Math.min(100, Math.max(1, Math.round(rawTopK))) : undefined,
+          session_id: typeof args.session_id === "string" ? args.session_id : "mcp-session",
+          tags: Array.isArray(args.tags) ? args.tags.map(String) : undefined,
+          as_of: typeof args.as_of === "number" ? Math.trunc(args.as_of) : undefined,
+          include_peers: typeof args.include_peers === "boolean" ? args.include_peers : false,
+          fusion: args.fusion as RecallFusionMode | undefined,
+          rrf_k: typeof args.rrf_k === "number" ? Math.round(args.rrf_k) : undefined,
+          ppr_damping: typeof args.ppr_damping === "number" ? args.ppr_damping : undefined,
+          ppr_iterations: typeof args.ppr_iterations === "number" ? Math.round(args.ppr_iterations) : undefined,
+          min_score: typeof args.min_score === "number" ? args.min_score : undefined,
+          prefer_blood: typeof args.prefer_blood === "boolean" ? args.prefer_blood : undefined,
+          weights:
+            args.weights && typeof args.weights === "object" && !Array.isArray(args.weights)
+              ? (args.weights as Record<string, number>)
+              : undefined,
+        });
+      }
+
+      case "hive_graph_snapshot":
+        return this.client.graphSnapshot({
+          limit: typeof args.limit === "number" ? Math.round(args.limit) : undefined,
+          offset: typeof args.offset === "number" ? Math.round(args.offset) : undefined,
+          tier: args.tier as MemoryTier | undefined,
+          tag: typeof args.tag === "string" ? args.tag : undefined,
+          as_of: typeof args.as_of === "number" ? Math.trunc(args.as_of) : undefined,
+          include_quarantined:
+            typeof args.include_quarantined === "boolean" ? args.include_quarantined : undefined,
+          include_layout: typeof args.include_layout === "boolean" ? args.include_layout : undefined,
+        });
+
+      case "hive_graph_layout":
+        return this.client.graphLayout({
+          node_ids: Array.isArray(args.node_ids) ? args.node_ids.map(String) : undefined,
+          iterations: typeof args.iterations === "number" ? Math.round(args.iterations) : undefined,
+          theta: typeof args.theta === "number" ? args.theta : undefined,
+          charge_strength: typeof args.charge_strength === "number" ? args.charge_strength : undefined,
+          link_distance: typeof args.link_distance === "number" ? args.link_distance : undefined,
+          link_strength: typeof args.link_strength === "number" ? args.link_strength : undefined,
+          velocity_decay: typeof args.velocity_decay === "number" ? args.velocity_decay : undefined,
+          alpha_decay: typeof args.alpha_decay === "number" ? args.alpha_decay : undefined,
+          alpha_min: typeof args.alpha_min === "number" ? args.alpha_min : undefined,
+          center_strength: typeof args.center_strength === "number" ? args.center_strength : undefined,
+          collide_radius_padding:
+            typeof args.collide_radius_padding === "number" ? args.collide_radius_padding : undefined,
+          seed: typeof args.seed === "number" ? Math.trunc(args.seed) : undefined,
+          pinned:
+            args.pinned && typeof args.pinned === "object" && !Array.isArray(args.pinned)
+              ? (args.pinned as Record<string, { x: number; y: number }>)
+              : undefined,
+          prefer_blood: typeof args.prefer_blood === "boolean" ? args.prefer_blood : undefined,
+        });
+
+      case "hive_vault_sync":
+        return this.client.vaultSync({
+          vault_path: String(args.vault_path ?? ""),
+          direction: (args.direction as VaultSyncDirection | undefined) ?? "bidirectional",
+          tenant_id: typeof args.tenant_id === "string" ? args.tenant_id : undefined,
+          dry_run: typeof args.dry_run === "boolean" ? args.dry_run : undefined,
+          emit_canvas: typeof args.emit_canvas === "boolean" ? args.emit_canvas : undefined,
+          emit_bases: typeof args.emit_bases === "boolean" ? args.emit_bases : undefined,
+          mirror_typed_edges_as_wikilinks:
+            typeof args.mirror_typed_edges_as_wikilinks === "boolean"
+              ? args.mirror_typed_edges_as_wikilinks
+              : undefined,
+          default_privacy_tier: (args.default_privacy_tier as PrivacyTier | undefined) ?? "local_only",
+          preserve_foreign_frontmatter:
+            typeof args.preserve_foreign_frontmatter === "boolean"
+              ? args.preserve_foreign_frontmatter
+              : undefined,
+        });
+
+      case "hive_vault_canvas": {
+        const action = String(args.action ?? "export");
+        if (action === "import") {
+          if (!args.canvas || typeof args.canvas !== "object" || Array.isArray(args.canvas)) {
+            throw new Error("hive_vault_canvas with action='import' requires a 'canvas' object.");
+          }
+          return this.client.importVaultCanvas({
+            canvas: args.canvas as JsonCanvas,
+            tenant_id: typeof args.tenant_id === "string" ? args.tenant_id : undefined,
+            import_text_nodes:
+              typeof args.import_text_nodes === "boolean" ? args.import_text_nodes : true,
+            import_edges: typeof args.import_edges === "boolean" ? args.import_edges : true,
+          });
+        }
+        const fmt = args.format === "json" ? "json" : "envelope";
+        if (fmt === "json") {
+          return this.client.vaultCanvas({
+            group_by: args.group_by as CanvasGroupBy | undefined,
+            limit: typeof args.limit === "number" ? Math.round(args.limit) : undefined,
+            include_edges: typeof args.include_edges === "boolean" ? args.include_edges : undefined,
+            format: "json",
+          });
+        }
+        return this.client.vaultCanvas({
+          group_by: args.group_by as CanvasGroupBy | undefined,
+          limit: typeof args.limit === "number" ? Math.round(args.limit) : undefined,
+          include_edges: typeof args.include_edges === "boolean" ? args.include_edges : undefined,
+          format: "envelope",
+        });
+      }
+
+      case "hive_vault_bases": {
+        const fmt = args.format === "yaml" ? "yaml" : "envelope";
+        if (fmt === "yaml") {
+          return {
+            yaml: await this.client.vaultBases({
+              preset: args.preset as VaultBasesPreset | undefined,
+              format: "yaml",
+            }),
+          };
+        }
+        return this.client.vaultBases({
+          preset: args.preset as VaultBasesPreset | undefined,
+          format: "envelope",
+        });
+      }
+
+      case "hive_inbox_list":
+        return this.client.inboxList({
+          category: args.category as InboxCategory | undefined,
+          status: args.status as InboxStatus | undefined,
+          offset: typeof args.offset === "number" ? Math.round(args.offset) : undefined,
+          limit: typeof args.limit === "number" ? Math.round(args.limit) : undefined,
+        });
+
+      case "hive_inbox_decide":
+        return this.client.inboxDecide(String(args.item_id ?? ""), {
+          action: String(args.action ?? "dismiss") as InboxAction,
+          reason: typeof args.reason === "string" ? args.reason : undefined,
+          snooze_seconds:
+            typeof args.snooze_seconds === "number" ? Math.round(args.snooze_seconds) : undefined,
+          target_tier: args.target_tier as MemoryTier | undefined,
+        });
+
+      case "hive_serendipity": {
+        const action = String(args.action ?? "list");
+        if (action === "discover") {
+          return this.client.discoverSerendipity({
+            anchor_ids: Array.isArray(args.anchor_ids) ? args.anchor_ids.map(String) : undefined,
+            limit: typeof args.limit === "number" ? Math.round(args.limit) : undefined,
+            min_bridge_distance:
+              typeof args.min_bridge_distance === "number"
+                ? Math.round(args.min_bridge_distance)
+                : undefined,
+            enqueue_to_inbox:
+              typeof args.enqueue_to_inbox === "boolean" ? args.enqueue_to_inbox : undefined,
+            tenant_id: typeof args.tenant_id === "string" ? args.tenant_id : undefined,
+          });
+        }
+        return this.client.serendipity({
+          mode: args.mode as SerendipityMode | undefined,
+          limit: typeof args.limit === "number" ? Math.round(args.limit) : undefined,
+          min_score: typeof args.min_score === "number" ? args.min_score : undefined,
+        });
+      }
+
+      case "hive_blood_status":
+        return this.client.bloodStatus();
 
       default:
         throw new Error(`Unknown MCP tool: ${name}`);

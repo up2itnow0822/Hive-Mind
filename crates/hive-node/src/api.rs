@@ -20,19 +20,26 @@ use hive_core::federation::{
     FederatedLearningAggregator, FlRoundResult,
 };
 use hive_core::{
-    create_verified_backup_from_node, dry_run_verify_vaccine, list_backups, now_unix_secs,
-    validate_outbound_url, verify_backup_anchored, BackupCreateReport, BackupSummary,
-    BackupVerificationReport, CoarseRoutingManifest, ContradictionResolution,
-    ContradictionSideBySide, ContradictionStatus, DefensiveAntibody, EdgeType, EgressAuditEntry,
-    EngramCorrectionRequest, EngramInspectionDetail, EngramListPage, EngramQueryFilter,
-    FederationMode, FederationPolicy, FeedbackEvent, ForageAdmissionReport, ForageCandidate,
-    HardSwitchRequest, HiveEvent, HiveNode, IngestRequest, MemoryMutationAudit,
-    MigrationExportResponse, MigrationFormat, MigrationImportRequest, MigrationJobRecord,
-    MispPushRequest, MitosisSplitResult, NodeStatus, PolicyUpdatePacket, ProvenanceChainNode,
-    ProvenanceSigner, QueryPacket, QuickFixAction, RecallBid, RecallCoalition,
-    ResolveContradictionRequest, RoiPricingAssumptions, SleepCycleReport, SourceRevocationRecord,
-    TaxiiPushRequest, TlpMarking, TrustZone, UsageTelemetryRecord, VaccineAttestation,
-    VaccineDryRunReport, VaccinePackage, VaccineRevocation, FEATURE_DIM,
+    build_graph_snapshot, compute_graph_layout, create_verified_backup_from_node,
+    decide_inbox_item, discover_serendipity_bridges, dry_run_verify_vaccine, execute_turbo_recall,
+    export_json_canvas, generate_obsidian_bases, list_backups, list_inbox_items, now_unix_secs,
+    sync_vault, validate_and_import_json_canvas, validate_outbound_url, verify_backup_anchored,
+    BackupCreateReport, BackupSummary, BackupVerificationReport, BloodBridge, BloodStatusReport,
+    CoarseRoutingManifest, ContradictionResolution, ContradictionSideBySide, ContradictionStatus,
+    DefensiveAntibody, EdgeType, EgressAuditEntry, EngramCorrectionRequest, EngramInspectionDetail,
+    EngramListPage, EngramQueryFilter, FederationMode, FederationPolicy, FeedbackEvent,
+    ForageAdmissionReport, ForageCandidate, GraphLayoutRequest, GraphLayoutResponse,
+    GraphSnapshotQuery, GraphSnapshotResponse, HardSwitchRequest, HiveError, HiveEvent, HiveNode,
+    InboxDecideRequest, InboxDecideResponse, InboxError, InboxListQuery, InboxListResponse,
+    IngestRequest, MemoryMutationAudit, MigrationExportResponse, MigrationFormat,
+    MigrationImportRequest, MigrationJobRecord, MispPushRequest, MitosisSplitResult, NodeStatus,
+    PolicyUpdatePacket, ProvenanceChainNode, ProvenanceSigner, QueryPacket, QuickFixAction,
+    RecallBid, RecallCoalition, ResolveContradictionRequest, RoiPricingAssumptions,
+    SerendipityDiscoverRequest, SerendipityQuery, SerendipityResponse, SleepCycleReport,
+    SourceRevocationRecord, TaxiiPushRequest, TlpMarking, TrustZone, TurboRecallRequest,
+    TurboRecallResponse, UsageTelemetryRecord, VaccineAttestation, VaccineDryRunReport,
+    VaccinePackage, VaccineRevocation, VaultBasesQuery, VaultCanvasImportRequest,
+    VaultCanvasImportResponse, VaultCanvasQuery, VaultSyncRequest, VaultSyncResponse, FEATURE_DIM,
 };
 
 use crate::egress::{EgressError, GovernedHttpClient, OutboundGate};
@@ -65,6 +72,8 @@ pub struct AppState {
     pub enterprise_auth: bool,
     pub import_dir: Option<PathBuf>,
     pub backup_dir: Option<PathBuf>,
+    /// Supervised native Blood accelerator bridge (with deterministic Rust fallback).
+    pub blood: Arc<BloodBridge>,
     /// Per-peer fixed-window rate limiter: `peer_id -> (window_start, request_count)`
     pub rate_limits: Arc<RwLock<HashMap<String, (Instant, u32)>>>,
     /// Bounded replay-protection nonce cache: `"{peer_id}:{nonce}" -> seen_unix_secs`
@@ -106,6 +115,7 @@ impl AppState {
             enterprise_auth: false,
             import_dir,
             backup_dir: None,
+            blood: Arc::new(BloodBridge::discover(None)),
             rate_limits: Arc::new(RwLock::new(HashMap::new())),
             seen_nonces: Arc::new(RwLock::new(HashMap::new())),
         }
@@ -353,6 +363,22 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/migrate/jobs", get(list_migration_jobs))
         .route("/v1/migrate/jobs/:job_id/rollback", post(rollback_migration_job))
         .route("/v1/graph", get(get_swarm_graph))
+        .route("/v1/graph/snapshot", get(cortex_graph_snapshot))
+        .route("/v1/graph/layout", post(cortex_graph_layout))
+        .route("/v1/vault/sync", post(cortex_vault_sync))
+        .route(
+            "/v1/vault/canvas",
+            get(cortex_vault_canvas_export).post(cortex_vault_canvas_import),
+        )
+        .route("/v1/vault/bases", get(cortex_vault_bases))
+        .route("/v1/inbox", get(cortex_inbox_list))
+        .route("/v1/inbox/:id/decide", post(cortex_inbox_decide))
+        .route(
+            "/v1/serendipity",
+            get(cortex_serendipity_get).post(cortex_serendipity_post),
+        )
+        .route("/v1/recall/turbo", post(cortex_recall_turbo))
+        .route("/v1/blood/status", get(cortex_blood_status))
         .route("/v1/ingest", post(ingest))
         .route("/v1/link", post(link_engrams))
         .route("/v1/recall", post(recall))
@@ -2413,6 +2439,286 @@ async fn get_swarm_graph(
         }
     }
     Json(serde_json::json!({ "nodes": nodes, "edges": edges }))
+}
+
+// ============================================================================
+// HIVE MIND Cortex Routes (Graph, Layout, Vault, Canvas, Bases, Inbox, Serendipity, Turbo Recall, Blood)
+// ============================================================================
+
+async fn cortex_graph_snapshot(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Query(query): Query<GraphSnapshotQuery>,
+) -> Json<GraphSnapshotResponse> {
+    let node = state.node.read().await;
+    let resp = build_graph_snapshot(&node, &state.blood, auth.scoped_tenant(), &query);
+    Json(resp)
+}
+
+async fn cortex_graph_layout(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Json(req): Json<GraphLayoutRequest>,
+) -> Json<GraphLayoutResponse> {
+    let resp = {
+        let node = state.node.read().await;
+        compute_graph_layout(&node, &state.blood, auth.scoped_tenant(), &req)
+    };
+    let _ = state.tx.send(ScopedHiveEvent {
+        tenant_id: auth.scoped_tenant().map(str::to_string),
+        event: HiveEvent::GraphLayoutComputed {
+            engine: resp.engine.clone(),
+            node_count: resp.node_count,
+            elapsed_ms: resp.elapsed_ms,
+        },
+    });
+    Json(resp)
+}
+
+async fn cortex_vault_sync(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Json(req): Json<VaultSyncRequest>,
+) -> Result<Json<VaultSyncResponse>, (StatusCode, String)> {
+    let tenant_id = auth.write_tenant(req.tenant_id.as_deref())?;
+    let resp = {
+        let mut node = state.node.write().await;
+        let result = sync_vault(
+            &mut node,
+            &tenant_id,
+            state.import_dir.as_deref(),
+            state.enterprise_auth,
+            &req,
+        )
+        .map_err(|e| match e {
+            HiveError::Security(msg) => {
+                if state.enterprise_auth && state.import_dir.is_none() {
+                    (StatusCode::FORBIDDEN, msg)
+                } else {
+                    (StatusCode::BAD_REQUEST, msg)
+                }
+            }
+            HiveError::InvalidTransition(msg) => (StatusCode::BAD_REQUEST, msg),
+            other => (StatusCode::INTERNAL_SERVER_ERROR, other.to_string()),
+        })?;
+        if state.enterprise_auth {
+            record_compliance_audit_strict(
+                &mut node,
+                &tenant_id,
+                &auth,
+                "POST",
+                "/v1/vault/sync",
+                &serde_json::json!({
+                    "action": "cortex.vault_sync",
+                    "direction": result.direction,
+                    "dry_run": result.dry_run,
+                    "imported": result.imported_notes,
+                    "exported": result.exported_notes,
+                    "credentials_redacted": result.credentials_redacted
+                }),
+            )?;
+        }
+        result
+    };
+    state.flush_events().await;
+    Ok(Json(resp))
+}
+
+async fn cortex_vault_canvas_export(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Query(query): Query<VaultCanvasQuery>,
+) -> Response {
+    let node = state.node.read().await;
+    let env = export_json_canvas(&node, auth.scoped_tenant(), &query);
+    if query
+        .format
+        .as_deref()
+        .is_some_and(|f| f.trim().eq_ignore_ascii_case("json"))
+    {
+        Json(env.canvas).into_response()
+    } else {
+        Json(env).into_response()
+    }
+}
+
+async fn cortex_vault_canvas_import(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Json(req): Json<VaultCanvasImportRequest>,
+) -> Result<Json<VaultCanvasImportResponse>, (StatusCode, String)> {
+    let tenant_id = auth.write_tenant(req.tenant_id.as_deref())?;
+    let resp = {
+        let mut node = state.node.write().await;
+        let res = validate_and_import_json_canvas(&mut node, &tenant_id, &req)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+        if state.enterprise_auth {
+            record_compliance_audit_strict(
+                &mut node,
+                &tenant_id,
+                &auth,
+                "POST",
+                "/v1/vault/canvas",
+                &serde_json::json!({
+                    "action": "cortex.vault_canvas_import",
+                    "imported_nodes": res.imported_nodes,
+                    "imported_edges": res.imported_edges
+                }),
+            )?;
+        }
+        res
+    };
+    state.flush_events().await;
+    Ok(Json(resp))
+}
+
+async fn cortex_vault_bases(
+    Extension(auth): Extension<AuthContext>,
+    Query(query): Query<VaultBasesQuery>,
+) -> Response {
+    let env = generate_obsidian_bases(auth.scoped_tenant(), &query);
+    if query
+        .format
+        .as_deref()
+        .is_some_and(|f| f.trim().eq_ignore_ascii_case("yaml"))
+    {
+        (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "text/yaml; charset=utf-8")],
+            env.yaml,
+        )
+            .into_response()
+    } else {
+        Json(env).into_response()
+    }
+}
+
+async fn cortex_inbox_list(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Query(query): Query<InboxListQuery>,
+) -> Json<InboxListResponse> {
+    let node = state.node.read().await;
+    Json(list_inbox_items(&node, auth.scoped_tenant(), &query))
+}
+
+async fn cortex_inbox_decide(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(id): Path<String>,
+    Json(req): Json<InboxDecideRequest>,
+) -> Result<Json<InboxDecideResponse>, (StatusCode, String)> {
+    let actor_label = if auth.principal.subject.is_empty() {
+        "local-operator".to_string()
+    } else {
+        auth.principal.subject.clone()
+    };
+    let resp = {
+        let mut node = state.node.write().await;
+        let res = decide_inbox_item(&mut node, auth.scoped_tenant(), &id, &req, &actor_label)
+            .map_err(|e| match e {
+                InboxError::NotFound(m) => (StatusCode::NOT_FOUND, m),
+                InboxError::Conflict(m) => (StatusCode::CONFLICT, m),
+                InboxError::BadRequest(m) => (StatusCode::BAD_REQUEST, m),
+                InboxError::Internal(m) => (StatusCode::INTERNAL_SERVER_ERROR, m),
+            })?;
+        if state.enterprise_auth {
+            let tid = auth
+                .scoped_tenant()
+                .unwrap_or(&auth.principal.tenant_id)
+                .to_string();
+            record_compliance_audit_strict(
+                &mut node,
+                &tid,
+                &auth,
+                "POST",
+                &format!("/v1/inbox/{id}/decide"),
+                &serde_json::json!({
+                    "action": format!("cortex.inbox_{}", res.action),
+                    "new_status": res.new_status,
+                    "affected_engram_ids": res.affected_engram_ids
+                }),
+            )?;
+        }
+        res
+    };
+    state.flush_events().await;
+    Ok(Json(resp))
+}
+
+async fn cortex_serendipity_get(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Query(query): Query<SerendipityQuery>,
+) -> Json<SerendipityResponse> {
+    let req = SerendipityDiscoverRequest {
+        anchor_ids: Vec::new(),
+        limit: query.limit.unwrap_or(12).clamp(1, 24),
+        min_bridge_distance: 2,
+        enqueue_to_inbox: false,
+        tenant_id: None,
+    };
+    let min_score = query.min_score.unwrap_or(0.45).clamp(0.0, 1.0);
+    let mut node = state.node.write().await;
+    let resp = discover_serendipity_bridges(
+        &mut node,
+        &state.blood,
+        auth.scoped_tenant(),
+        &req,
+        query.mode.as_deref(),
+        min_score,
+    );
+    Json(resp)
+}
+
+async fn cortex_serendipity_post(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Json(req): Json<SerendipityDiscoverRequest>,
+) -> Result<Json<SerendipityResponse>, (StatusCode, String)> {
+    let tenant_id = auth.write_tenant(req.tenant_id.as_deref())?;
+    let resp = {
+        let mut node = state.node.write().await;
+        let res = discover_serendipity_bridges(
+            &mut node,
+            &state.blood,
+            Some(tenant_id.as_str()),
+            &req,
+            None,
+            0.35,
+        );
+        if state.enterprise_auth {
+            record_compliance_audit_strict(
+                &mut node,
+                &tenant_id,
+                &auth,
+                "POST",
+                "/v1/serendipity",
+                &serde_json::json!({
+                    "action": "cortex.serendipity_discover",
+                    "bridges": res.bridges.len(),
+                    "enqueued_inbox": res.enqueued_inbox_ids.len()
+                }),
+            )?;
+        }
+        res
+    };
+    state.flush_events().await;
+    Ok(Json(resp))
+}
+
+async fn cortex_recall_turbo(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Json(req): Json<TurboRecallRequest>,
+) -> Json<TurboRecallResponse> {
+    let node = state.node.read().await;
+    let resp = execute_turbo_recall(&node, &state.blood, auth.scoped_tenant(), &req);
+    Json(resp)
+}
+
+async fn cortex_blood_status(State(state): State<AppState>) -> Json<BloodStatusReport> {
+    Json(state.blood.status())
 }
 
 async fn mitosis_split(

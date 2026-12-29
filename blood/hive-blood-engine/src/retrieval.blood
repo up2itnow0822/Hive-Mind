@@ -1,0 +1,320 @@
+namespace hive_blood_engine.retrieval
+
+@derive(std.Json)
+pub struct RerankWeights {
+    pub w_vector: f64 = 0.35,
+    pub w_bm25: f64 = 0.25,
+    pub w_rrf: f64 = 0.20,
+    pub w_pheromone: f64 = 0.08,
+    pub w_tier: f64 = 0.04,
+    pub w_recency: f64 = 0.04,
+    pub w_graph: f64 = 0.04,
+    pub rrf_k: f64 = 60.0,
+    pub recency_half_life_secs: f64 = 86400.0,
+    pub binary_prefilter_k: u64 = 0u64,
+}
+
+@derive(std.Json)
+pub struct RerankCandidate {
+    pub id: str,
+    pub text: str = "",
+    pub bm25_score: f64 = 0.0,
+    pub vector_score: f64 = 0.0,
+    pub vec_f64: Vec<f64> = [],
+    pub vec_i8: Vec<i8> = [],
+    pub vec_bin: Vec<u64> = [],
+    pub pheromone: f64 = 0.0,
+    pub tier: str = "working",
+    pub age_secs: f64 = 0.0,
+    pub graph_hops: i64 = -1i64,
+}
+
+@derive(std.Json)
+pub struct RerankRequest {
+    pub query: str = "",
+    pub query_f64: Vec<f64> = [],
+    pub query_i8: Vec<i8> = [],
+    pub query_bin: Vec<u64> = [],
+    pub dims: u64 = 0u64,
+    pub top_k: u64 = 10u64,
+    pub weights: RerankWeights = RerankWeights {},
+    pub candidates: Vec<RerankCandidate> = [],
+}
+
+@derive(std.Json)
+pub struct RankedHit {
+    pub id: str,
+    pub score: f64,
+    pub vector_score: f64,
+    pub bm25_score: f64,
+    pub rrf_score: f64,
+    pub pheromone_boost: f64,
+    pub tier_boost: f64,
+    pub recency_score: f64,
+    pub graph_bonus: f64,
+    pub rank: u64,
+}
+
+/// Effect service for injecting/mocking rerank scoring policy without changing callers.
+pub service ScoringPolicy {
+    fn resolve_weights(requested: RerankWeights) -> RerankWeights;
+    fn on_scored(candidate_count: u64, top_score: f64);
+}
+
+pub layer ScoringPolicy.Default: ScoringPolicy {
+    fn resolve_weights(requested: RerankWeights) -> RerankWeights {
+        requested.clone()
+    }
+    fn on_scored(_candidate_count: u64, _top_score: f64) {}
+}
+
+pub fn tier_weight(tier: str) -> f64 {
+    if tier == "core" {
+        1.0
+    } else if tier == "procedural" {
+        0.90
+    } else if tier == "semantic" {
+        0.85
+    } else if tier == "working" {
+        0.70
+    } else if tier == "episodic" {
+        0.55
+    } else if tier == "archival" {
+        0.35
+    } else {
+        0.50
+    }
+}
+
+pub fn pheromone_signal(pheromone: f64) -> f64 {
+    if pheromone <= 0.0 {
+        return 0.0
+    }
+    1.0 - std.f64.exp(-pheromone)
+}
+
+pub fn recency_decay(age_secs: f64, half_life_secs: f64) -> f64 {
+    if age_secs <= 0.0 {
+        return 1.0
+    }
+    let hl: f64 = if half_life_secs > 1.0 { half_life_secs } else { 1.0 }
+    std.f64.exp(-0.6931471805599453 * (age_secs / hl))
+}
+
+pub fn graph_hop_bonus(hops: i64) -> f64 {
+    if hops < 0i64 {
+        return 0.0
+    }
+    1.0 / (1.0 + hops.to_f64())
+}
+
+pub fn cmp_f64_desc(a: f64, b: f64) -> std.Ordering {
+    let a_nan: bool = std.f64.is_nan(a)
+    let b_nan: bool = std.f64.is_nan(b)
+    if a_nan && b_nan {
+        return .Equal
+    }
+    if a_nan {
+        return .Greater
+    }
+    if b_nan {
+        return .Less
+    }
+    if a > b {
+        .Less
+    } else if a < b {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+@derive(Copy)
+priv struct IndexedScore {
+    idx: u64,
+    val: f64,
+}
+
+priv fn compute_ranks_desc(values: [f64]) -> Vec<u64> {
+    let n: u64 = values.len()
+    let pairs: Vec<IndexedScore> = Vec.with_capacity<IndexedScore>(n)
+    for i in 0..n {
+        pairs.push(IndexedScore { idx: i, val: values[i] })
+    }
+    pairs.sort_by { a, b =>
+        match cmp_f64_desc(a.val, b.val) {
+            .Equal => a.idx.cmp(b.idx),
+            ord => ord,
+        }
+    }
+    let ranks: Vec<u64> = Vec.filled<u64>(n, n)
+    for pos in 0..n {
+        ranks[pairs[pos].idx] = pos + 1u64
+    }
+    ranks
+}
+
+pub fn rerank(req: RerankRequest) -> Vec<RankedHit> needs { ScoringPolicy } {
+    let w: RerankWeights = ScoringPolicy.resolve_weights(req.weights)
+    let total: u64 = req.candidates.len()
+    if total == 0u64 {
+        ScoringPolicy.on_scored(0u64, 0.0)
+        return Vec.new<RankedHit>()
+    }
+
+    // Optional stage-1 binary Hamming prefilter when query_bin & binary_prefilter_k are provided.
+    let active_indices: Vec<u64> = Vec.with_capacity<u64>(total)
+    if w.binary_prefilter_k > 0u64 && w.binary_prefilter_k < total && !req.query_bin.is_empty() {
+        let pre: Vec<IndexedScore> = Vec.with_capacity<IndexedScore>(total)
+        let eff_dims: u64 = if req.dims > 0u64 { req.dims } else { req.query_bin.len() * 64u64 }
+        for i in 0..total {
+            let sim: f64 = if !req.candidates[i].vec_bin.is_empty() {
+                hive_blood_engine.quantize.hamming_similarity(
+                    req.query_bin,
+                    req.candidates[i].vec_bin,
+                    eff_dims,
+                )
+            } else {
+                req.candidates[i].vector_score
+            }
+            pre.push(IndexedScore { idx: i, val: sim })
+        }
+        pre.sort_by { a, b =>
+            match cmp_f64_desc(a.val, b.val) {
+                .Equal => a.idx.cmp(b.idx),
+                ord => ord,
+            }
+        }
+        let keep: u64 = if w.binary_prefilter_k < total { w.binary_prefilter_k } else { total }
+        for i in 0..keep {
+            active_indices.push(pre[i].idx)
+        }
+    } else {
+        for i in 0..total {
+            active_indices.push(i)
+        }
+    }
+
+    let n: u64 = active_indices.len()
+
+    // Compute BM25+ across candidate texts if query text is non-empty and any candidate has text.
+    let has_text: bool = false
+    if !req.query.is_empty() {
+        for k in 0..n {
+            if !req.candidates[active_indices[k]].text.is_empty() {
+                has_text = true
+                break
+            }
+        }
+    }
+    let computed_bm25: Vec<f64> = if has_text {
+        let texts: Vec<str> = Vec.with_capacity<str>(n)
+        for k in 0..n {
+            texts.push(req.candidates[active_indices[k]].text.clone())
+        }
+        hive_blood_engine.bm25.score_corpus(req.query, texts, hive_blood_engine.bm25.Bm25Config {})
+    } else {
+        Vec.filled<f64>(n, 0.0)
+    }
+
+    let raw_vec: Vec<f64> = Vec.with_capacity<f64>(n)
+    let raw_bm25: Vec<f64> = Vec.with_capacity<f64>(n)
+    let max_bm25: f64 = 0.0
+    let eff_dims: u64 = if req.dims > 0u64 { req.dims } else { req.query_bin.len() * 64u64 }
+
+    for k in 0..n {
+        let ci: u64 = active_indices[k]
+        let v_sim: f64 = if !req.query_f64.is_empty() && !req.candidates[ci].vec_f64.is_empty() {
+            hive_blood_engine.quantize.cosine_f64(req.query_f64, req.candidates[ci].vec_f64)
+        } else if !req.query_i8.is_empty() && !req.candidates[ci].vec_i8.is_empty() {
+            hive_blood_engine.quantize.cosine_i8_raw(req.query_i8, req.candidates[ci].vec_i8)
+        } else if !req.query_bin.is_empty() && !req.candidates[ci].vec_bin.is_empty() {
+            hive_blood_engine.quantize.hamming_similarity(
+                req.query_bin,
+                req.candidates[ci].vec_bin,
+                eff_dims,
+            )
+        } else {
+            req.candidates[ci].vector_score
+        }
+        raw_vec.push(v_sim)
+
+        let b_val: f64 = if computed_bm25[k] > 0.0 {
+            computed_bm25[k] + req.candidates[ci].bm25_score
+        } else {
+            req.candidates[ci].bm25_score
+        }
+        if b_val > max_bm25 {
+            max_bm25 = b_val
+        }
+        raw_bm25.push(b_val)
+    }
+
+    let vec_ranks: Vec<u64> = compute_ranks_desc(raw_vec)
+    let bm25_ranks: Vec<u64> = compute_ranks_desc(raw_bm25)
+    let rrf_k: f64 = if w.rrf_k > 0.0 { w.rrf_k } else { 60.0 }
+    let rrf_max: f64 = 2.0 / (rrf_k + 1.0)
+
+    let hits: Vec<RankedHit> = Vec.with_capacity<RankedHit>(n)
+    for k in 0..n {
+        let ci: u64 = active_indices[k]
+        let v_norm: f64 = (std.f64.clamp(raw_vec[k], -1.0, 1.0) + 1.0) * 0.5
+        let b_norm: f64 = if max_bm25 > 1e-12 {
+            std.f64.clamp(raw_bm25[k] / max_bm25, 0.0, 1.0)
+        } else {
+            0.0
+        }
+        let rrf_raw: f64 = (1.0 / (rrf_k + vec_ranks[k].to_f64())) + (1.0 / (rrf_k + bm25_ranks[k].to_f64()))
+        let rrf_norm: f64 = rrf_raw / rrf_max
+        let pher: f64 = pheromone_signal(req.candidates[ci].pheromone)
+        let tier_b: f64 = tier_weight(req.candidates[ci].tier)
+        let rec: f64 = recency_decay(req.candidates[ci].age_secs, w.recency_half_life_secs)
+        let graph_b: f64 = graph_hop_bonus(req.candidates[ci].graph_hops)
+
+        let combined: f64 = w.w_vector * v_norm
+            + w.w_bm25 * b_norm
+            + w.w_rrf * rrf_norm
+            + w.w_pheromone * pher
+            + w.w_tier * tier_b
+            + w.w_recency * rec
+            + w.w_graph * graph_b
+
+        hits.push(RankedHit {
+            id: req.candidates[ci].id.clone(),
+            score: combined,
+            vector_score: raw_vec[k],
+            bm25_score: raw_bm25[k],
+            rrf_score: rrf_norm,
+            pheromone_boost: pher,
+            tier_boost: tier_b,
+            recency_score: rec,
+            graph_bonus: graph_b,
+            rank: 0u64,
+        })
+    }
+
+    hits.sort_by { a, b =>
+        match cmp_f64_desc(a.score, b.score) {
+            .Equal => a.id.cmp(b.id),
+            ord => ord,
+        }
+    }
+
+    if req.top_k > 0u64 && req.top_k < hits.len() {
+        hits.truncate(req.top_k)
+    }
+
+    for i in 0..hits.len() {
+        hits[i].rank = i + 1u64
+    }
+
+    let top_s: f64 = if !hits.is_empty() { hits[0u64].score } else { 0.0 }
+    ScoringPolicy.on_scored(total, top_s)
+    hits
+}
+
+pub fn rerank_default(req: RerankRequest) -> Vec<RankedHit> {
+    provide { ScoringPolicy.Default } {
+        rerank(req)
+    }
+}

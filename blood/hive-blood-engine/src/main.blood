@@ -1,0 +1,604 @@
+namespace hive_blood_engine
+
+pub const ENGINE_VERSION: str = "0.1.0"
+pub const BLOOD_COMPILER_VERSION: str = "0.0.26"
+pub const PROTOCOL_VERSION: str = "ndjson-v1"
+
+@derive(std.Json)
+pub struct HealthResponse {
+    pub ok: bool,
+    pub engine: str,
+    pub version: str,
+    pub blood_version: str,
+    pub protocol: str,
+    pub self_test_passed: bool,
+}
+
+@derive(std.Json)
+pub struct ErrorResponse {
+    pub ok: bool,
+    pub id: Option<u64> = Option.None,
+    pub cmd: str = "",
+    pub error: str,
+}
+
+@derive(std.Json)
+pub struct PingResponse {
+    pub ok: bool,
+    pub id: Option<u64> = Option.None,
+    pub cmd: str,
+    pub pong: bool,
+    pub version: str,
+}
+
+@derive(std.Json)
+pub struct QuitResponse {
+    pub ok: bool,
+    pub id: Option<u64> = Option.None,
+    pub cmd: str,
+    pub bye: bool,
+}
+
+@derive(std.Json)
+pub struct StatsResponse {
+    pub ok: bool,
+    pub id: Option<u64> = Option.None,
+    pub cmd: str,
+    pub requests: u64,
+    pub reranks: u64,
+    pub batch_cosine_i8: u64,
+    pub batch_hamming: u64,
+    pub layouts: u64,
+    pub errors: u64,
+    pub uptime_ms: u64,
+}
+
+@derive(std.Json)
+pub struct BatchHammingReq {
+    pub id: Option<u64> = Option.None,
+    pub query: Vec<u64> = [],
+    pub dims: u64 = 0u64,
+    pub docs: Vec<Vec<u64>> = [],
+    pub top_k: u64 = 0u64,
+}
+
+@derive(std.Json)
+pub struct BatchHammingResp {
+    pub ok: bool,
+    pub id: Option<u64> = Option.None,
+    pub cmd: str,
+    pub results: Vec<hive_blood_engine.quantize.HammingMatch>,
+}
+
+@derive(std.Json)
+pub struct BatchCosineI8Req {
+    pub id: Option<u64> = Option.None,
+    pub query: Vec<i8> = [],
+    pub docs: Vec<Vec<i8>> = [],
+}
+
+@derive(std.Json)
+pub struct BatchCosineI8Resp {
+    pub ok: bool,
+    pub id: Option<u64> = Option.None,
+    pub cmd: str,
+    pub scores: Vec<f64>,
+}
+
+@derive(std.Json)
+pub struct RerankEnvelopeReq {
+    pub id: Option<u64> = Option.None,
+    pub query: str = "",
+    pub query_f64: Vec<f64> = [],
+    pub query_i8: Vec<i8> = [],
+    pub query_bin: Vec<u64> = [],
+    pub dims: u64 = 0u64,
+    pub top_k: u64 = 10u64,
+    pub weights: hive_blood_engine.retrieval.RerankWeights = hive_blood_engine.retrieval.RerankWeights {},
+    pub candidates: Vec<hive_blood_engine.retrieval.RerankCandidate> = [],
+}
+
+@derive(std.Json)
+pub struct RerankEnvelopeResp {
+    pub ok: bool,
+    pub id: Option<u64> = Option.None,
+    pub cmd: str,
+    pub hits: Vec<hive_blood_engine.retrieval.RankedHit>,
+}
+
+@derive(std.Json)
+pub struct LayoutEnvelopeReq {
+    pub id: Option<u64> = Option.None,
+    pub nodes: Vec<hive_blood_engine.force.ForceNode> = [],
+    pub links: Vec<hive_blood_engine.force.ForceLink> = [],
+    pub config: hive_blood_engine.force.ForceConfig = hive_blood_engine.force.ForceConfig {},
+}
+
+@derive(std.Json)
+pub struct LayoutEnvelopeResp {
+    pub ok: bool,
+    pub id: Option<u64> = Option.None,
+    pub cmd: str,
+    pub alpha: f64,
+    pub iterations_run: u64,
+    pub converged: bool,
+    pub kinetic_energy: f64,
+    pub nodes: Vec<hive_blood_engine.force.ForceNode>,
+}
+
+@derive(std.Json)
+pub struct BenchEntry {
+    pub name: str,
+    pub items: u64,
+    pub elapsed_ms: f64,
+    pub ops_per_sec: f64,
+    pub checksum: f64,
+}
+
+@derive(std.Json)
+pub struct BenchReport {
+    pub ok: bool,
+    pub engine: str,
+    pub version: str,
+    pub blood_version: str,
+    pub benchmarks: Vec<BenchEntry>,
+}
+
+@derive(Copy)
+pub struct DaemonStats {
+    pub start_ns: u64,
+    pub requests: u64,
+    pub reranks: u64,
+    pub batch_cosine_i8: u64,
+    pub batch_hamming: u64,
+    pub layouts: u64,
+    pub errors: u64,
+}
+
+pub fn DaemonStats.new() -> DaemonStats {
+    DaemonStats {
+        start_ns: std.perf.now_ns(),
+        requests: 0u64,
+        reranks: 0u64,
+        batch_cosine_i8: 0u64,
+        batch_hamming: 0u64,
+        layouts: 0u64,
+        errors: 0u64,
+    }
+}
+
+priv fn write_line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len() + 1u64)
+    out.push_str(s)
+    out.push_byte('\n')
+    std.sys.Stdio.write_out(out)?
+}
+
+pub fn run_self_check() -> bool {
+    let a: Vec<f64> = [1.0, 0.5, -0.5, 0.25]
+    let b: Vec<f64> = [1.0, 0.5, -0.5, 0.25]
+    let qa = hive_blood_engine.quantize.quantize_i8(a)
+    let qb = hive_blood_engine.quantize.quantize_i8(b)
+    let cos: f64 = hive_blood_engine.quantize.cosine_i8(qa, qb)
+    let fcos: f64 = hive_blood_engine.quantize.cosine_f64(a, b)
+    if cos < 0.999 || fcos < 0.999 {
+        return false
+    }
+    let ba = hive_blood_engine.quantize.quantize_binary(a)
+    let bb = hive_blood_engine.quantize.quantize_binary(b)
+    if hive_blood_engine.quantize.hamming_distance(ba.words, bb.words) != 0u64 {
+        return false
+    }
+    let bm: Vec<f64> = hive_blood_engine.bm25.score_corpus(
+        "hive cortex",
+        ["hive cortex memory engine", "unrelated entry"],
+        hive_blood_engine.bm25.Bm25Config {},
+    )
+    if bm.len() != 2u64 || bm[0u64] <= bm[1u64] {
+        return false
+    }
+    let qt = hive_blood_engine.quadtree.build([0.0, 10.0], [0.0, 0.0], [-30.0, -30.0])
+    if std.f64.abs(hive_blood_engine.quadtree.root_mass(qt) - (-60.0)) > 1e-6 {
+        return false
+    }
+    let (cx, cy) = hive_blood_engine.quadtree.root_center(qt)
+    if std.f64.abs(cx - 5.0) > 1e-6 || std.f64.abs(cy) > 1e-6 {
+        return false
+    }
+    true
+}
+
+pub fn handle_line(line: str, mut stats: DaemonStats) -> (str, bool) {
+    let trimmed: str = line.trim()
+    if trimmed.is_empty() {
+        return ("", false)
+    }
+    stats.requests += 1u64
+
+    let c: std.json.Cursor = std.json.Cursor.new(trimmed)
+    let cmd_res: Result<str, std.json.Bad> = try { c.field("cmd")?.as_str()? }
+    let cmd: str = match cmd_res {
+        .Ok(v) => v,
+        .Err(e) => {
+            stats.errors += 1u64
+            let resp = ErrorResponse { ok: false, error: "invalid request or missing cmd: ${e.format()}" }
+            return (std.json.encode(resp), false)
+        }
+    }
+    let req_id: Option<u64> = c.opt_u64("id") ?? Option.None
+
+    if cmd == "ping" {
+        let resp = PingResponse { ok: true, id: req_id, cmd: "ping", pong: true, version: ENGINE_VERSION }
+        return (std.json.encode(resp), false)
+    }
+
+    if cmd == "quit" {
+        let resp = QuitResponse { ok: true, id: req_id, cmd: "quit", bye: true }
+        return (std.json.encode(resp), true)
+    }
+
+    if cmd == "stats" {
+        let now: u64 = std.perf.now_ns()
+        let elapsed_ns: u64 = if now >= stats.start_ns { now - stats.start_ns } else { 0u64 }
+        let resp = StatsResponse {
+            ok: true,
+            id: req_id,
+            cmd: "stats",
+            requests: stats.requests,
+            reranks: stats.reranks,
+            batch_cosine_i8: stats.batch_cosine_i8,
+            batch_hamming: stats.batch_hamming,
+            layouts: stats.layouts,
+            errors: stats.errors,
+            uptime_ms: elapsed_ns / 1000000u64,
+        }
+        return (std.json.encode(resp), false)
+    }
+
+    if cmd == "batch_hamming" {
+        let parsed: Result<BatchHammingReq, std.json.Bad> = try { std.json.decode<BatchHammingReq>(trimmed)? }
+        match parsed {
+            .Ok(req) => {
+                stats.batch_hamming += 1u64
+                let matches = hive_blood_engine.quantize.batch_hamming(req.query, req.dims, req.docs, req.top_k)
+                let resp = BatchHammingResp { ok: true, id: req.id, cmd: "batch_hamming", results: move matches }
+                return (std.json.encode(resp), false)
+            }
+            .Err(e) => {
+                stats.errors += 1u64
+                let resp = ErrorResponse { ok: false, id: req_id, cmd: "batch_hamming", error: e.format() }
+                return (std.json.encode(resp), false)
+            }
+        }
+    }
+
+    if cmd == "batch_cosine_i8" {
+        let parsed: Result<BatchCosineI8Req, std.json.Bad> = try { std.json.decode<BatchCosineI8Req>(trimmed)? }
+        match parsed {
+            .Ok(req) => {
+                stats.batch_cosine_i8 += 1u64
+                let scores = hive_blood_engine.quantize.batch_cosine_i8(req.query, req.docs)
+                let resp = BatchCosineI8Resp { ok: true, id: req.id, cmd: "batch_cosine_i8", scores: move scores }
+                return (std.json.encode(resp), false)
+            }
+            .Err(e) => {
+                stats.errors += 1u64
+                let resp = ErrorResponse { ok: false, id: req_id, cmd: "batch_cosine_i8", error: e.format() }
+                return (std.json.encode(resp), false)
+            }
+        }
+    }
+
+    if cmd == "rerank" {
+        let parsed: Result<RerankEnvelopeReq, std.json.Bad> = try { std.json.decode<RerankEnvelopeReq>(trimmed)? }
+        match parsed {
+            .Ok(req) => {
+                stats.reranks += 1u64
+                let inner = hive_blood_engine.retrieval.RerankRequest {
+                    query: req.query,
+                    query_f64: req.query_f64,
+                    query_i8: req.query_i8,
+                    query_bin: req.query_bin,
+                    dims: req.dims,
+                    top_k: req.top_k,
+                    weights: req.weights,
+                    candidates: req.candidates,
+                }
+                let hits = hive_blood_engine.retrieval.rerank_default(inner)
+                let resp = RerankEnvelopeResp { ok: true, id: req.id, cmd: "rerank", hits: move hits }
+                return (std.json.encode(resp), false)
+            }
+            .Err(e) => {
+                stats.errors += 1u64
+                let resp = ErrorResponse { ok: false, id: req_id, cmd: "rerank", error: e.format() }
+                return (std.json.encode(resp), false)
+            }
+        }
+    }
+
+    if cmd == "layout" {
+        let parsed: Result<LayoutEnvelopeReq, std.json.Bad> = try { std.json.decode<LayoutEnvelopeReq>(trimmed)? }
+        match parsed {
+            .Ok(req) => {
+                stats.layouts += 1u64
+                let inner = hive_blood_engine.force.LayoutRequest {
+                    nodes: req.nodes,
+                    links: req.links,
+                    config: req.config,
+                }
+                let res = hive_blood_engine.force.step_simulation(inner)
+                let resp = LayoutEnvelopeResp {
+                    ok: true,
+                    id: req.id,
+                    cmd: "layout",
+                    alpha: res.alpha,
+                    iterations_run: res.iterations_run,
+                    converged: res.converged,
+                    kinetic_energy: res.kinetic_energy,
+                    nodes: res.nodes,
+                }
+                return (std.json.encode(resp), false)
+            }
+            .Err(e) => {
+                stats.errors += 1u64
+                let resp = ErrorResponse { ok: false, id: req_id, cmd: "layout", error: e.format() }
+                return (std.json.encode(resp), false)
+            }
+        }
+    }
+
+    stats.errors += 1u64
+    let resp = ErrorResponse { ok: false, id: req_id, cmd, error: "unknown command" }
+    (std.json.encode(resp), false)
+}
+
+pub fn run_daemon() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let stats: DaemonStats = DaemonStats.new()
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65536u64)
+
+    while true {
+        let n_read: u64 = std.sys.Stdio.read_in(mut buf)?
+        let eof: bool = n_read == 0u64
+
+        // Process all complete newline-terminated lines in buf.
+        let quit_now: bool = false
+        while true {
+            let view_b: [u8] = buf.view_of()
+            let blen: u64 = view_b.len()
+            let nl: u64 = std.bytes.find_byte(view_b, 0u64, blen, '\n')
+            if nl == blen {
+                break
+            }
+            let line_end: u64 = if nl > 0u64 && view_b[nl - 1u64] == '\r' { nl - 1u64 } else { nl }
+            let line_str: str = std.text.from_utf8_slice(view_b[0u64..line_end]) ?? ""
+            buf.consume(nl + 1u64)
+            let (reply, should_quit) = handle_line(line_str, mut stats)
+            if !reply.is_empty() {
+                write_line(reply)?
+            }
+            if should_quit {
+                quit_now = true
+                break
+            }
+        }
+        if quit_now {
+            break
+        }
+        if eof {
+            if !buf.is_empty() {
+                let tail: str = buf.to_str() ?? ""
+                buf.clear()
+                let (reply, _) = handle_line(tail, mut stats)
+                if !reply.is_empty() {
+                    write_line(reply)?
+                }
+            }
+            break
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn lcg_next(state: u64) -> u64 {
+    state * 6364136223846793005u64 + 1442695040888963407u64
+}
+
+pub fn run_benchmarks() -> BenchReport {
+    let entries: Vec<BenchEntry> = Vec.new<BenchEntry>()
+    let rng: u64 = 0x9e3779b97f4a7c15u64
+
+    // 1. Batch binary Hamming: 10,000 x 384-dim (6 u64 words)
+    let n_bin: u64 = 10000u64
+    let q_bin: Vec<u64> = [0x0f0f0f0f0f0f0f0fu64, 0xaaaaaaaaaaaaaaaa, 0x5555555555555555u64, 0x123456789abcdef0u64, 0xfedcba9876543210u64, 0xdeadbeefcafebabeu64]
+    let bin_docs: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(n_bin)
+    for _ in 0..n_bin {
+        let w: Vec<u64> = Vec.with_capacity<u64>(6u64)
+        for _ in 0..6u64 {
+            rng = lcg_next(rng)
+            w.push(rng)
+        }
+        bin_docs.push(move w)
+    }
+    let t0: u64 = std.perf.now_ns()
+    let hm = hive_blood_engine.quantize.batch_hamming(q_bin, 384u64, bin_docs, 20u64)
+    let t1: u64 = std.perf.now_ns()
+    let dt_bin_ms: f64 = (t1 - t0).to_f64() / 1000000.0
+    let ops_bin: f64 = if dt_bin_ms > 0.0 { n_bin.to_f64() / (dt_bin_ms / 1000.0) } else { 0.0 }
+    entries.push(BenchEntry {
+        name: "batch_hamming_10k_384d",
+        items: n_bin,
+        elapsed_ms: dt_bin_ms,
+        ops_per_sec: ops_bin,
+        checksum: if !hm.is_empty() { hm[0u64].similarity } else { 0.0 },
+    })
+
+    // 2. Batch int8 cosine: 10,000 x 384-dim
+    let n_i8: u64 = 10000u64
+    let dim_i8: u64 = 384u64
+    let q_i8: Vec<i8> = Vec.with_capacity<i8>(dim_i8)
+    for _ in 0..dim_i8 {
+        rng = lcg_next(rng)
+        let v: i64 = ((rng >> 32u64) % 255u64).to_i64() - 127i64
+        q_i8.push(v.to_i8())
+    }
+    let i8_docs: Vec<Vec<i8>> = Vec.with_capacity<Vec<i8>>(n_i8)
+    for _ in 0..n_i8 {
+        let dvec: Vec<i8> = Vec.with_capacity<i8>(dim_i8)
+        for _ in 0..dim_i8 {
+            rng = lcg_next(rng)
+            let v: i64 = ((rng >> 32u64) % 255u64).to_i64() - 127i64
+            dvec.push(v.to_i8())
+        }
+        i8_docs.push(move dvec)
+    }
+    let t2: u64 = std.perf.now_ns()
+    let cos_scores = hive_blood_engine.quantize.batch_cosine_i8(q_i8, i8_docs)
+    let t3: u64 = std.perf.now_ns()
+    let dt_i8_ms: f64 = (t3 - t2).to_f64() / 1000000.0
+    let ops_i8: f64 = if dt_i8_ms > 0.0 { n_i8.to_f64() / (dt_i8_ms / 1000.0) } else { 0.0 }
+    let sum_cos: f64 = 0.0
+    for i in 0..cos_scores.len() { sum_cos += cos_scores[i] }
+    entries.push(BenchEntry {
+        name: "batch_cosine_i8_10k_384d",
+        items: n_i8,
+        elapsed_ms: dt_i8_ms,
+        ops_per_sec: ops_i8,
+        checksum: sum_cos,
+    })
+
+    // 3. BM25+ + Hybrid Rerank: 1,000 candidates
+    let n_cand: u64 = 1000u64
+    let cands: Vec<hive_blood_engine.retrieval.RerankCandidate> = Vec.with_capacity<hive_blood_engine.retrieval.RerankCandidate>(n_cand)
+    let tiers: [str; 5] = ["core", "procedural", "semantic", "working", "episodic"]
+    for i in 0..n_cand {
+        rng = lcg_next(rng)
+        let txt: str = if (i % 7u64) == 0u64 {
+            "hive mind cortex stigmergic memory retrieval engine rust blood"
+        } else if (i % 3u64) == 0u64 {
+            "barnes hut quadtree force directed graph layout physics"
+        } else {
+            "distributed agent swarm knowledge graph node entry"
+        }
+        let vscore: f64 = ((rng % 1000u64).to_f64() / 1000.0) * 2.0 - 1.0
+        cands.push(hive_blood_engine.retrieval.RerankCandidate {
+            id: "mem_${i}",
+            text: txt,
+            vector_score: vscore,
+            pheromone: (i % 10u64).to_f64() * 0.25,
+            tier: tiers[i % 5u64].clone(),
+            age_secs: (i * 120u64).to_f64(),
+            graph_hops: if (i % 4u64) == 0u64 { (i % 3u64).to_i64() } else { -1i64 },
+        })
+    }
+    let rr_req = hive_blood_engine.retrieval.RerankRequest {
+        query: "hive mind cortex memory retrieval",
+        top_k: 20u64,
+        candidates: move cands,
+    }
+    let t4: u64 = std.perf.now_ns()
+    let hits = hive_blood_engine.retrieval.rerank_default(rr_req)
+    let t5: u64 = std.perf.now_ns()
+    let dt_rr_ms: f64 = (t5 - t4).to_f64() / 1000000.0
+    let ops_rr: f64 = if dt_rr_ms > 0.0 { n_cand.to_f64() / (dt_rr_ms / 1000.0) } else { 0.0 }
+    entries.push(BenchEntry {
+        name: "hybrid_rerank_1k_candidates",
+        items: n_cand,
+        elapsed_ms: dt_rr_ms,
+        ops_per_sec: ops_rr,
+        checksum: if !hits.is_empty() { hits[0u64].score } else { 0.0 },
+    })
+
+    // 4. Barnes-Hut Force Layout: 500 nodes, 1,000 links, 50 iterations
+    let n_nodes: u64 = 500u64
+    let f_nodes: Vec<hive_blood_engine.force.ForceNode> = Vec.with_capacity<hive_blood_engine.force.ForceNode>(n_nodes)
+    for i in 0..n_nodes {
+        rng = lcg_next(rng)
+        let x: f64 = ((rng % 1000u64).to_f64() - 500.0) * 0.5
+        rng = lcg_next(rng)
+        let y: f64 = ((rng % 1000u64).to_f64() - 500.0) * 0.5
+        f_nodes.push(hive_blood_engine.force.ForceNode { x, y, radius: 6.0, charge: -30.0 })
+    }
+    let f_links: Vec<hive_blood_engine.force.ForceLink> = Vec.with_capacity<hive_blood_engine.force.ForceLink>(1000u64)
+    for i in 0..1000u64 {
+        let s: u64 = i % n_nodes
+        let t: u64 = (i * 13u64 + 7u64) % n_nodes
+        if s != t {
+            f_links.push(hive_blood_engine.force.ForceLink { source: s, target: t, distance: 30.0 })
+        }
+    }
+    let l_req = hive_blood_engine.force.LayoutRequest {
+        nodes: move f_nodes,
+        links: move f_links,
+        config: hive_blood_engine.force.ForceConfig { iterations: 50u64, theta: 0.9 },
+    }
+    let t6: u64 = std.perf.now_ns()
+    let l_res = hive_blood_engine.force.step_simulation(l_req)
+    let t7: u64 = std.perf.now_ns()
+    let dt_layout_ms: f64 = (t7 - t6).to_f64() / 1000000.0
+    let ops_layout: f64 = if dt_layout_ms > 0.0 { 50.0 / (dt_layout_ms / 1000.0) } else { 0.0 }
+    entries.push(BenchEntry {
+        name: "barnes_hut_layout_500n_1000e_50it",
+        items: 50u64,
+        elapsed_ms: dt_layout_ms,
+        ops_per_sec: ops_layout,
+        checksum: l_res.kinetic_energy,
+    })
+
+    BenchReport {
+        ok: true,
+        engine: "hive-blood-engine",
+        version: ENGINE_VERSION,
+        blood_version: BLOOD_COMPILER_VERSION,
+        benchmarks: move entries,
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    let args: Vec<str> = std.os.args()
+    if !args.is_empty() {
+        let flag: str = args[0u64]
+        if flag == "--version" || flag == "-v" {
+            let line: str = "hive-blood-engine ${ENGINE_VERSION} (blood ${BLOOD_COMPILER_VERSION}, protocol ${PROTOCOL_VERSION})"
+            return try { write_line(line)?; 0u8 } catch { e => {
+                std.sys.Stdio.eprintln("hive-blood-engine write error: $e")
+                1u8
+            } }
+        }
+        if flag == "--health" {
+            let healthy: bool = run_self_check()
+            let resp = HealthResponse {
+                ok: healthy,
+                engine: "hive-blood-engine",
+                version: ENGINE_VERSION,
+                blood_version: BLOOD_COMPILER_VERSION,
+                protocol: PROTOCOL_VERSION,
+                self_test_passed: healthy,
+            }
+            let code: u8 = if healthy { 0u8 } else { 2u8 }
+            return try { write_line(std.json.encode(resp))?; code } catch { e => {
+                std.sys.Stdio.eprintln("hive-blood-engine write error: $e")
+                1u8
+            } }
+        }
+        if flag == "--bench" {
+            let report = run_benchmarks()
+            return try { write_line(std.json.encode(report))?; 0u8 } catch { e => {
+                std.sys.Stdio.eprintln("hive-blood-engine write error: $e")
+                1u8
+            } }
+        }
+        if flag == "--daemon" {
+            return try { run_daemon()?; 0u8 } catch { e => {
+                std.sys.Stdio.eprintln("hive-blood-engine daemon io error: $e")
+                1u8
+            } }
+        }
+        std.sys.Stdio.eprintln("usage: hive-blood-engine [--version | --health | --bench | --daemon]")
+        return 2u8
+    }
+
+    try { run_daemon()?; 0u8 } catch { e => {
+        std.sys.Stdio.eprintln("hive-blood-engine daemon io error: $e")
+        1u8
+    } }
+}

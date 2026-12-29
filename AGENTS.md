@@ -6,11 +6,12 @@ HIVE MIND is a **Rust + TypeScript** federated agent-memory and swarm architectu
 
 - **`crates/hive-core`** — Virtual micro-actor engine (`engram.rs`), hysteresis-guarded self-evolving memory tiers (`Temp` ↔ `Short` ↔ `Medium` ↔ `Long` ↔ `Perm` + `HardSwitch`, `tiers.rs`), homeostatic performance self-reconfigurator (`reconfig.rs`), hybrid incremental HNSW + rare-token index (`hnsw.rs`), stigmergy/pheromones/Waggle Dance/quorum sensing (`stigmergy.rs`), SIMD-friendly `f32`/`int8` embeddings + optional OpenAI/Ollama adapters (`embeddings.rs`), Guard-Cell security & Ed25519 peer cryptography (`security.rs`), quorum-signed Vaccine/Quick-Fix packages + STIX 2.1 / OSV / TAXII 2.1 / MISP collective defense (`vaccine.rs`, `taxii.rs`), hybrid RAM arena + SQLite WAL + `memory-system` bridge (`store.rs`), verified online backup & restore (`backup.rs`), commercial P1 governance/contradictions/provenance/ROI/migration (`commercial.rs`, `contradiction.rs`, `migrate.rs`), Enterprise v2.0.0 RBAC/OIDC/multi-tenant/audit-chain/fleet/k>=5 analytics/marketplace/metrics (`enterprise_types.rs`, `enterprise_store.rs`, `enterprise.rs`, `enterprise_p2.rs`), and explicit-consent Federated Recall + Byzantine-robust FL + egress audit (`federation.rs`, `node.rs`).
 - **`crates/hive-node` (`hived`)** — Async Tokio + Axum sovereign peer daemon with HTTP/JSON-RPC API, deny-by-default Enterprise RBAC + OIDC middleware & `/v1/enterprise/*` + `/metrics` (`enterprise_api.rs`), per-tenant `/v1/events` WebSocket stream, peer-to-peer auctions, FL rounds, Guard-Bee forage quarantine gate, and live 6-tab web visualizer UI (`/ui`).
-- **`crates/hive-bench`** — Native release benchmark (`37/37` canonical thresholds) validating scaling, E2E HTTP, 5-arm blind/holdout ablation, FL, privacy, immune, P1.1–P1.5 commercial audits (`commercial_bench.rs`), and Enterprise/P2 v2.0.0 audits (`enterprise_bench.rs`).
-- **`packages/hive-sdk`** — Typed Zod-validated TypeScript SDK for `hived`.
+- **`crates/hive-bench`** — Native release benchmark (`37/37` canonical thresholds) validating scaling, E2E HTTP, 5-arm blind/holdout ablation, FL, privacy, immune, P1.1–P1.5 commercial audits (`commercial_bench.rs`), Enterprise/P2 v2.0.0 audits (`enterprise_bench.rs`), and Cortex head-to-head recall evaluation.
+- **`blood/hive-blood-engine`** — Native Blood (`v0.0.26`) numerical & graph accelerator communicating via persistent `ndjson-v1` stdin/stdout `--daemon` RPC (`batch_hamming`, `batch_cosine_i8`, `rerank`, Barnes-Hut `layout`, `stats`) with automatic deterministic Rust fallback.
+- **`packages/hive-sdk`** — Typed Zod-validated TypeScript SDK for `hived`, including all 10 Cortex routes (`turboRecall`, `graphSnapshot`, `graphLayout`, `vaultSync`, `vaultCanvas`, `importVaultCanvas`, `vaultBases`, `inboxList`, `inboxDecide`, `serendipity`, `discoverSerendipity`, `bloodStatus`).
 - **`packages/hive-forager`** — Bounded concurrent Research Forager Bee swarm (`LiveHttpFetcher`, `MockWebNetwork`, pluggable `SearchProvider`s, Waggle Dance recruitment, Guard-Bee quarantine client).
-- **`packages/hive-mcp`** — Native Model Context Protocol (`stdio` JSON-RPC) server exposing HIVE MIND tools and resources to AI agents.
-- **`packages/hive-cli`** — CLI (`pnpm hive demo`, `status`, `ingest`, `recall`, `hard-switch`, `forage`).
+- **`packages/hive-mcp`** — Native Model Context Protocol (`stdio` JSON-RPC) server exposing `32` HIVE MIND tools (`22` core/commercial/enterprise + `10` Cortex) and `5` resources (`hive://status`, `hive://memory.md`, `hive://egress-audit`, `hive://graph`, `hive://inbox`).
+- **`packages/hive-cli`** — CLI (`pnpm hive demo`, `tour`, `init`, `status`, `ingest`, `recall`, `hard-switch`, `forage`, `turbo-recall`, `graph`, `vault`, `inbox`, `serendipity`, `blood`).
 
 ---
 
@@ -66,3 +67,14 @@ pnpm hive demo
     4. Merge using a descriptive **merge commit** pinned to the verified head SHA (`--merge --match-head-commit <sha>`).
 - **Enabling Headless GitHub Actions Automerge (Optional):**
   - Headless `.github/workflows/pr-automerge.yml` is intentionally not active yet because repository secrets `ANTHROPIC_API_KEY` and `AUTOMERGE_TOKEN` are not set. Once both secrets are added, copy `pr-automerge/assets/pr-automerge.yml` (replacing `actions/checkout@v4` with the SHA-256 checkout block from `.github/workflows/ci.yml`) and vendor the skill under `.github/skills/pr-automerge/`.
+
+---
+
+## Child DOX Index
+- `blood/AGENTS.md` — owns the native Blood (`v0.0.26`) accelerator package (`hive-blood-engine`) and `ndjson-v1` wire protocol.
+- `crates/hive-core/AGENTS.md` — owns the core Rust micro-actor engine, storage, security, immune, enterprise, and Cortex modules.
+- `crates/hive-node/AGENTS.md` — owns `hived` HTTP/WS routing, `route_required_permission()`, `GovernedHttpClient`, and `/ui`.
+- `crates/hive-bench/AGENTS.md` — owns canonical `37/37` release benchmarks and Cortex head-to-head evaluation rules.
+- `docs/reverse-engineering/AGENTS.md` — owns REA dossiers, evidence summary manifest, Anvil audit guide, and frozen Cortex contracts.
+- `packages/AGENTS.md` — owns TypeScript workspace packages (`hive-sdk`, `hive-forager`, `hive-mcp`, `hive-cli`).
+- Parent retains: repository-wide invariants, SHA-256 Git format, verification gate, and branch protection/automerge policy.

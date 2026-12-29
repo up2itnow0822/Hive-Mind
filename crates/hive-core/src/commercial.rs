@@ -634,6 +634,7 @@ impl HiveNode {
         self.engrams.remove(id);
         self.hnsw.remove(id);
         self.token_index.remove(id);
+        self.turbo_index.remove(id);
         for neighbor in updated_neighbors {
             let nid = neighbor.id.clone();
             self.engrams.insert(nid, neighbor);
@@ -1541,6 +1542,7 @@ impl HiveNode {
         for eid in &all_affected {
             self.hnsw.remove(eid);
             self.token_index.remove(eid);
+            self.turbo_index.remove(eid);
         }
         Ok(healed.len())
     }
@@ -1743,6 +1745,7 @@ impl HiveNode {
             self.engrams.insert(eid.clone(), actor);
             self.hnsw.remove(&eid);
             self.token_index.remove(&eid);
+            self.turbo_index.remove(&eid);
         }
         for audit in audits {
             self.mutation_audit.insert(0, audit);
@@ -2928,6 +2931,7 @@ impl HiveNode {
             self.engrams.remove(eid);
             self.hnsw.remove(eid);
             self.token_index.remove(eid);
+            self.turbo_index.remove(eid);
         }
         for survivor in updated_survivors {
             let sid = survivor.id.clone();

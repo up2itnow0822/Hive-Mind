@@ -1,6 +1,7 @@
 mod blind_corpus;
 mod commercial_bench;
 mod enterprise_bench;
+mod turbo_bench;
 
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -97,6 +98,14 @@ struct BenchArgs {
     /// Emit final structured JSON report to stdout
     #[arg(long, default_value_t = false)]
     json: bool,
+
+    /// Run the 6-arm Hive Mind Cortex Turbo head-to-head benchmark and write JSON output
+    #[arg(long, default_value_t = false)]
+    turbo_bench: bool,
+
+    /// Output path for the Cortex head-to-head JSON report (defaults to benchmarks/cortex-head-to-head.json)
+    #[arg(long)]
+    turbo_output: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -453,6 +462,17 @@ fn find_hived_binary(explicit: Option<&Path>) -> Option<PathBuf> {
 
 fn main() {
     let args = BenchArgs::parse();
+    if args.turbo_bench || args.suite.eq_ignore_ascii_case("turbo") {
+        let out_path = args
+            .turbo_output
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("benchmarks/cortex-head-to-head.json"));
+        let report = turbo_bench::run_turbo_head_to_head(Some(&out_path), args.json);
+        if args.json {
+            println!("{}", serde_json::to_string_pretty(&report).unwrap());
+        }
+        return;
+    }
     let corpus_path = args.corpus.clone().unwrap_or_else(resolve_default_corpus_path);
     let holdout_path = args
         .holdout_corpus
