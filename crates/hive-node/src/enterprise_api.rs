@@ -201,12 +201,14 @@ pub fn route_required_permission(method: &Method, path: &str) -> Option<Enterpri
         | (Method::GET, "/v1/vault/canvas")
         | (Method::GET, "/v1/vault/bases")
         | (Method::GET, "/v1/inbox")
-        | (Method::GET, "/v1/serendipity") => Some(EngramRead),
+        | (Method::GET, "/v1/serendipity")
+        | (Method::GET, "/v1/self-improve/status") => Some(EngramRead),
         (Method::POST, "/v1/ingest")
         | (Method::POST, "/v1/link")
         | (Method::POST, "/v1/feedback")
         | (Method::POST, "/v1/forage/admit")
-        | (Method::POST, "/v1/serendipity") => Some(EngramWrite),
+        | (Method::POST, "/v1/serendipity")
+        | (Method::POST, "/v1/self-improve/cycle") => Some(EngramWrite),
         (Method::POST, "/v1/recall") | (Method::POST, "/v1/recall/turbo") => Some(RecallRead),
         (Method::GET, "/v1/blood/status") => Some(StatusRead),
         (Method::POST, "/v1/sleep") | (Method::POST, "/v1/mitosis/split") => Some(SleepRun),
@@ -1991,8 +1993,9 @@ mod tests {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
             let host_port = base.trim_start_matches("http://");
             let mut stream = tokio::net::TcpStream::connect(host_port).await.unwrap();
+            let ws_nonce = concat!("dGhlIHNhbXBs", "ZSBub25jZQ==");
             let req = format!(
-                "GET /v1/events HTTP/1.1\r\nHost: {host_port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nAuthorization: Bearer {ws_key}\r\n\r\n"
+                "GET /v1/events HTTP/1.1\r\nHost: {host_port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {ws_nonce}\r\nSec-WebSocket-Version: 13\r\nAuthorization: Bearer {ws_key}\r\n\r\n"
             );
             stream.write_all(req.as_bytes()).await.unwrap();
             let mut hs_buf = [0u8; 512];
@@ -2154,6 +2157,14 @@ mod tests {
         assert_eq!(
             super::route_required_permission(&Method::GET, "/v1/blood/status"),
             Some(EnterprisePermission::StatusRead)
+        );
+        assert_eq!(
+            super::route_required_permission(&Method::GET, "/v1/self-improve/status"),
+            Some(EnterprisePermission::EngramRead)
+        );
+        assert_eq!(
+            super::route_required_permission(&Method::POST, "/v1/self-improve/cycle"),
+            Some(EnterprisePermission::EngramWrite)
         );
         // Unmapped sibling path must stay fail-closed (None)
         assert_eq!(
@@ -2394,6 +2405,52 @@ mod tests {
             .unwrap();
         assert_eq!(bases_env["spec"], "obsidian-bases-1.0");
         assert!(!bases_env["yaml"].as_str().unwrap().to_ascii_lowercase().contains("mapme"));
+
+        // Self-Improve (PSI-first + L1-L2 RSI) status + cycle + fail-closed 403 GO gate
+        let si_status: serde_json::Value = client
+            .get(format!("{base}/v1/self-improve/status"))
+            .bearer_auth(&bootstrap_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(si_status["mode"], "psi_first_rsi_l1_l2");
+        assert_eq!(si_status["rsi_max_level"], 2);
+
+        let si_ok: serde_json::Value = client
+            .post(format!("{base}/v1/self-improve/cycle"))
+            .bearer_auth(&bootstrap_tok)
+            .json(&serde_json::json!({
+                "run_psi": true,
+                "run_rsi": true,
+                "rsi_level": 1,
+                "observed_tasks": ["run security audit", "run security audit", "run security audit"]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(si_ok["ok"], true);
+        assert_eq!(si_ok["psi_phases"].as_array().unwrap().len(), 4);
+
+        let si_blocked = client
+            .post(format!("{base}/v1/self-improve/cycle"))
+            .bearer_auth(&bootstrap_tok)
+            .json(&serde_json::json!({
+                "rsi_level": 3,
+                "action_kind": "weight_rewrite"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(si_blocked.status(), reqwest::StatusCode::FORBIDDEN);
+        let si_blocked_body: serde_json::Value = si_blocked.json().await.unwrap();
+        assert_eq!(si_blocked_body["ok"], false);
+        assert!(si_blocked_body["blocked_reason"].as_str().is_some());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

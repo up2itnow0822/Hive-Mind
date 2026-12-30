@@ -5,8 +5,6 @@ import {
   BackupSummarySchema,
   BackupVerificationReport,
   BackupVerificationReportSchema,
-  BloodStatusResponse,
-  BloodStatusResponseSchema,
   ContradictionStatus,
   CreateVaccineInput,
   EgressAuditReport,
@@ -22,27 +20,9 @@ import {
   ForageAdmissionReport,
   ForageAdmissionReportSchema,
   ForageCandidate,
-  GraphLayoutRequest,
-  GraphLayoutRequestSchema,
-  GraphLayoutResponse,
-  GraphLayoutResponseSchema,
-  GraphSnapshotQuery,
-  GraphSnapshotQuerySchema,
-  GraphSnapshotResponse,
-  GraphSnapshotResponseSchema,
   HardSwitchRequest,
-  InboxDecideRequest,
-  InboxDecideRequestSchema,
-  InboxDecideResponse,
-  InboxDecideResponseSchema,
-  InboxListQuery,
-  InboxListQuerySchema,
-  InboxListResponse,
-  InboxListResponseSchema,
   IngestRequest,
   IngestRequestSchema,
-  JsonCanvas,
-  JsonCanvasSchema,
   MemoryKind,
   MigrationFormat,
   MigrationImportRequest,
@@ -52,34 +32,39 @@ import {
   RecallCoalition,
   RecallCoalitionSchema,
   ResolveContradictionRequest,
-  SerendipityDiscoverRequest,
-  SerendipityDiscoverRequestSchema,
-  SerendipityQuery,
-  SerendipityQuerySchema,
-  SerendipityResponse,
-  SerendipityResponseSchema,
   SlaBudget,
-  TurboRecallRequest,
-  TurboRecallRequestSchema,
-  TurboRecallResponse,
-  TurboRecallResponseSchema,
-  VaultBasesEnvelope,
-  VaultBasesEnvelopeSchema,
-  VaultBasesQuery,
-  VaultBasesQuerySchema,
-  VaultCanvasEnvelope,
-  VaultCanvasEnvelopeSchema,
-  VaultCanvasImportRequest,
-  VaultCanvasImportRequestSchema,
-  VaultCanvasImportResponse,
-  VaultCanvasImportResponseSchema,
-  VaultCanvasQuery,
-  VaultCanvasQuerySchema,
-  VaultSyncRequest,
-  VaultSyncRequestSchema,
-  VaultSyncResponse,
-  VaultSyncResponseSchema,
 } from "./types.js";
+import {
+  BloodStatusResponse,
+  CortexApi,
+  SelfImproveCycleRequest,
+  SelfImproveCycleResponse,
+  SelfImproveStatusResponse,
+  TurboRecallRequest,
+  TurboRecallResponse,
+} from "./cortex.js";
+import {
+  GraphLayoutRequest,
+  GraphLayoutResponse,
+  GraphSnapshotQuery,
+  GraphSnapshotResponse,
+  InboxDecideRequest,
+  InboxDecideResponse,
+  InboxListQuery,
+  InboxListResponse,
+  JsonCanvas,
+  SerendipityDiscoverRequest,
+  SerendipityQuery,
+  SerendipityResponse,
+  VaultBasesEnvelope,
+  VaultBasesQuery,
+  VaultCanvasEnvelope,
+  VaultCanvasImportRequest,
+  VaultCanvasImportResponse,
+  VaultCanvasQuery,
+  VaultSyncRequest,
+  VaultSyncResponse,
+} from "./cortex-types.js";
 
 /**
  * Structured HTTP error thrown by `HiveClient` whenever `hived` returns a non-2xx status.
@@ -109,6 +94,7 @@ export class HiveClient {
   private readonly apiToken?: string;
   private readonly tenantId?: string;
   private readonly timeoutMs: number;
+  private readonly cortex: CortexApi;
 
   constructor(
     baseUrl = "http://127.0.0.1:7701",
@@ -118,6 +104,22 @@ export class HiveClient {
     this.apiToken = opts?.apiToken ?? process.env.HIVE_API_TOKEN;
     this.tenantId = opts?.tenantId ?? process.env.HIVE_TENANT_ID;
     this.timeoutMs = opts?.timeoutMs ?? 15_000;
+    this.cortex = new CortexApi({
+      requestJson: (p, i) => this.requestJson(p, i),
+      requestText: (p) => this.requestText(p),
+    });
+  }
+
+  private async requestText(path: string): Promise<string> {
+    const resp = await fetch(`${this.baseUrl}${path}`, {
+      signal: AbortSignal.timeout(this.timeoutMs),
+      headers: this.authHeaders(),
+    });
+    if (!resp.ok) {
+      const body = await resp.text();
+      throw new HiveHttpError("GET", path, resp.status, resp.statusText, body);
+    }
+    return await resp.text();
   }
 
   private authHeaders(): Record<string, string> {
@@ -784,151 +786,22 @@ export class HiveClient {
     return await resp.text();
   }
 
-  async turboRecall(req: TurboRecallRequest): Promise<TurboRecallResponse> {
-    const parsed = TurboRecallRequestSchema.parse(req);
-    const raw = await this.requestJson<unknown>("/v1/recall/turbo", {
-      method: "POST",
-      body: JSON.stringify(parsed),
-    });
-    return TurboRecallResponseSchema.parse(raw);
-  }
-
-  async graphSnapshot(query: GraphSnapshotQuery = {}): Promise<GraphSnapshotResponse> {
-    const parsed = GraphSnapshotQuerySchema.parse(query);
-    const params = new URLSearchParams();
-    if (typeof parsed.limit === "number") params.set("limit", String(parsed.limit));
-    if (typeof parsed.offset === "number") params.set("offset", String(parsed.offset));
-    if (parsed.tier) params.set("tier", parsed.tier);
-    if (parsed.tag) params.set("tag", parsed.tag);
-    if (typeof parsed.as_of === "number") params.set("as_of", String(parsed.as_of));
-    if (typeof parsed.include_quarantined === "boolean") {
-      params.set("include_quarantined", String(parsed.include_quarantined));
-    }
-    if (typeof parsed.include_layout === "boolean") {
-      params.set("include_layout", String(parsed.include_layout));
-    }
-    const qs = params.toString();
-    const raw = await this.requestJson<unknown>(qs ? `/v1/graph/snapshot?${qs}` : "/v1/graph/snapshot");
-    return GraphSnapshotResponseSchema.parse(raw);
-  }
-
-  async graphLayout(req: GraphLayoutRequest = {}): Promise<GraphLayoutResponse> {
-    const parsed = GraphLayoutRequestSchema.parse(req);
-    const raw = await this.requestJson<unknown>("/v1/graph/layout", {
-      method: "POST",
-      body: JSON.stringify(parsed),
-    });
-    return GraphLayoutResponseSchema.parse(raw);
-  }
-
-  async vaultSync(req: VaultSyncRequest): Promise<VaultSyncResponse> {
-    const parsed = VaultSyncRequestSchema.parse(req);
-    const raw = await this.requestJson<unknown>("/v1/vault/sync", {
-      method: "POST",
-      body: JSON.stringify(parsed),
-    });
-    return VaultSyncResponseSchema.parse(raw);
-  }
-
-  async vaultCanvas(query: Omit<VaultCanvasQuery, "format"> & { format: "json" }): Promise<JsonCanvas>;
-  async vaultCanvas(
-    query?: Omit<VaultCanvasQuery, "format"> & { format?: "envelope" }
-  ): Promise<VaultCanvasEnvelope>;
-  async vaultCanvas(query: VaultCanvasQuery = {}): Promise<VaultCanvasEnvelope | JsonCanvas> {
-    const parsed = VaultCanvasQuerySchema.parse(query);
-    const params = new URLSearchParams();
-    if (parsed.group_by) params.set("group_by", parsed.group_by);
-    if (typeof parsed.limit === "number") params.set("limit", String(parsed.limit));
-    if (typeof parsed.include_edges === "boolean") {
-      params.set("include_edges", String(parsed.include_edges));
-    }
-    if (parsed.format) params.set("format", parsed.format);
-    const qs = params.toString();
-    const raw = await this.requestJson<unknown>(qs ? `/v1/vault/canvas?${qs}` : "/v1/vault/canvas");
-    if (parsed.format === "json") {
-      return JsonCanvasSchema.parse(raw);
-    }
-    return VaultCanvasEnvelopeSchema.parse(raw);
-  }
-
-  async importVaultCanvas(req: VaultCanvasImportRequest): Promise<VaultCanvasImportResponse> {
-    const parsed = VaultCanvasImportRequestSchema.parse(req);
-    const raw = await this.requestJson<unknown>("/v1/vault/canvas", {
-      method: "POST",
-      body: JSON.stringify(parsed),
-    });
-    return VaultCanvasImportResponseSchema.parse(raw);
-  }
-
-  async vaultBases(query: Omit<VaultBasesQuery, "format"> & { format: "yaml" }): Promise<string>;
-  async vaultBases(
-    query?: Omit<VaultBasesQuery, "format"> & { format?: "envelope" }
-  ): Promise<VaultBasesEnvelope>;
-  async vaultBases(query: VaultBasesQuery = {}): Promise<VaultBasesEnvelope | string> {
-    const parsed = VaultBasesQuerySchema.parse(query);
-    const params = new URLSearchParams();
-    if (parsed.preset) params.set("preset", parsed.preset);
-    if (parsed.format) params.set("format", parsed.format);
-    const qs = params.toString();
-    const path = qs ? `/v1/vault/bases?${qs}` : "/v1/vault/bases";
-    if (parsed.format === "yaml") {
-      const resp = await fetch(`${this.baseUrl}${path}`, {
-        signal: AbortSignal.timeout(this.timeoutMs),
-        headers: this.authHeaders(),
-      });
-      if (!resp.ok) {
-        const body = await resp.text();
-        throw new HiveHttpError("GET", path, resp.status, resp.statusText, body);
-      }
-      return await resp.text();
-    }
-    const raw = await this.requestJson<unknown>(path);
-    return VaultBasesEnvelopeSchema.parse(raw);
-  }
-
-  async inboxList(query: InboxListQuery = {}): Promise<InboxListResponse> {
-    const parsed = InboxListQuerySchema.parse(query);
-    const params = new URLSearchParams();
-    if (parsed.category) params.set("category", parsed.category);
-    if (parsed.status) params.set("status", parsed.status);
-    if (typeof parsed.offset === "number") params.set("offset", String(parsed.offset));
-    if (typeof parsed.limit === "number") params.set("limit", String(parsed.limit));
-    const qs = params.toString();
-    const raw = await this.requestJson<unknown>(qs ? `/v1/inbox?${qs}` : "/v1/inbox");
-    return InboxListResponseSchema.parse(raw);
-  }
-
-  async inboxDecide(id: string, req: InboxDecideRequest): Promise<InboxDecideResponse> {
-    const parsed = InboxDecideRequestSchema.parse(req);
-    const raw = await this.requestJson<unknown>(`/v1/inbox/${encodeURIComponent(id)}/decide`, {
-      method: "POST",
-      body: JSON.stringify(parsed),
-    });
-    return InboxDecideResponseSchema.parse(raw);
-  }
-
-  async serendipity(query: SerendipityQuery = {}): Promise<SerendipityResponse> {
-    const parsed = SerendipityQuerySchema.parse(query);
-    const params = new URLSearchParams();
-    if (parsed.mode) params.set("mode", parsed.mode);
-    if (typeof parsed.limit === "number") params.set("limit", String(parsed.limit));
-    if (typeof parsed.min_score === "number") params.set("min_score", String(parsed.min_score));
-    const qs = params.toString();
-    const raw = await this.requestJson<unknown>(qs ? `/v1/serendipity?${qs}` : "/v1/serendipity");
-    return SerendipityResponseSchema.parse(raw);
-  }
-
-  async discoverSerendipity(req: SerendipityDiscoverRequest = {}): Promise<SerendipityResponse> {
-    const parsed = SerendipityDiscoverRequestSchema.parse(req);
-    const raw = await this.requestJson<unknown>("/v1/serendipity", {
-      method: "POST",
-      body: JSON.stringify(parsed),
-    });
-    return SerendipityResponseSchema.parse(raw);
-  }
-
-  async bloodStatus(): Promise<BloodStatusResponse> {
-    const raw = await this.requestJson<unknown>("/v1/blood/status");
-    return BloodStatusResponseSchema.parse(raw);
-  }
+  turboRecall(req: TurboRecallRequest): Promise<TurboRecallResponse> { return this.cortex.turboRecall(req); }
+  graphSnapshot(query?: GraphSnapshotQuery): Promise<GraphSnapshotResponse> { return this.cortex.graphSnapshot(query); }
+  graphLayout(req?: GraphLayoutRequest): Promise<GraphLayoutResponse> { return this.cortex.graphLayout(req); }
+  vaultSync(req: VaultSyncRequest): Promise<VaultSyncResponse> { return this.cortex.vaultSync(req); }
+  vaultCanvas(query: Omit<VaultCanvasQuery, "format"> & { format: "json" }): Promise<JsonCanvas>;
+  vaultCanvas(query?: Omit<VaultCanvasQuery, "format"> & { format?: "envelope" }): Promise<VaultCanvasEnvelope>;
+  vaultCanvas(query?: VaultCanvasQuery): Promise<VaultCanvasEnvelope | JsonCanvas> { return this.cortex.vaultCanvas(query as never); }
+  importVaultCanvas(req: VaultCanvasImportRequest): Promise<VaultCanvasImportResponse> { return this.cortex.importVaultCanvas(req); }
+  vaultBases(query: Omit<VaultBasesQuery, "format"> & { format: "yaml" }): Promise<string>;
+  vaultBases(query?: Omit<VaultBasesQuery, "format"> & { format?: "envelope" }): Promise<VaultBasesEnvelope>;
+  vaultBases(query?: VaultBasesQuery): Promise<VaultBasesEnvelope | string> { return this.cortex.vaultBases(query as never); }
+  inboxList(query?: InboxListQuery): Promise<InboxListResponse> { return this.cortex.inboxList(query); }
+  inboxDecide(id: string, req: InboxDecideRequest): Promise<InboxDecideResponse> { return this.cortex.inboxDecide(id, req); }
+  serendipity(query?: SerendipityQuery): Promise<SerendipityResponse> { return this.cortex.serendipity(query); }
+  discoverSerendipity(req?: SerendipityDiscoverRequest): Promise<SerendipityResponse> { return this.cortex.discoverSerendipity(req); }
+  bloodStatus(): Promise<BloodStatusResponse> { return this.cortex.bloodStatus(); }
+  selfImproveStatus(): Promise<SelfImproveStatusResponse> { return this.cortex.selfImproveStatus(); }
+  selfImproveCycle(req?: SelfImproveCycleRequest): Promise<SelfImproveCycleResponse> { return this.cortex.selfImproveCycle(req); }
 }

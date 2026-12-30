@@ -34,17 +34,45 @@ Multi-milestone commercial & enterprise delivery plan gated by independent adver
 - [x] Closed all `N1`–`N9` (Code Critic) and `NEW-H1`, `NEW-M1`–`NEW-M2`, `NEW-L1`–`NEW-L4` (Security Auditor) with permanent positive & negative regression tests (`72/72` Rust, `12/12` TS).
 - [x] Generated `benchmarks/evidence-v2.0.2.json` (`37/37` canonical thresholds passed) and merged PR #43 (`25f0b4a`).
 
-### Branch `feat/hive-cortex-rust-blood` — HIVE MIND Cortex (Rust + Blood + Obsidian Vault + Canvas Graph)
-**Branch Status:** active (Wave 1 complete; Wave 2 contracts frozen in `docs/reverse-engineering/integration-architecture.md`)
+### Branch `feat/hive-cortex-rust-blood` — HIVE MIND Cortex (Rust + Blood + Obsidian Vault + Canvas Graph + PSI/RSI Doctrine)
+**Branch Status:** active (Wave 1–3 complete; Wave 4 PSI/RSI doctrine + Preflight evaluation + hardening in progress; pre-doctrine undo archive saved at `docs/archive/pre-psi-rsi-20261229/GOAL.md`)
 - [x] **Wave 1 (RE & Contracts):** Cloned reference targets, ran REA `7.2.0` (`analyze-javascript-application`) on `~/MapMe/dist`, `~/MapMe/web`, and `targets/force-graph/src`, wrote `mapme-dossier.md`, `obsidian-force-graph-dossier.md`, `integration-architecture.md`, `rea-evidence-summary.json`, and `anvil-audit-guide.md`.
-- [ ] **Wave 2A (`rust-core`):** Implement `vault_sync`, `inbox`, `serendipity`, `turbo_recall`, `graph_layout` (Barnes-Hut $O(N \log N)$), `blood_bridge`, `credential_guard`, SQLite WAL tables, and all 10 routes + exact `route_required_permission()` RBAC mappings in `crates/hive-core` & `crates/hive-node` (strict multi-tenant isolation, `PrivacyTier::LocalOnly` default, zero query-string tokens, zero `MapMe` branding).
+- [x] **Wave 2A (`rust-core`):** Implemented `turbo_index`, `blood_bridge`, `graph_layout`, `vault`, `credential_guard`, `inbox`, `serendipity`, SQLite `v2.1.0_cortex` migration, all 10 Cortex routes + fail-closed `route_required_permission()` RBAC mappings, and 6-arm `benchmarks/cortex-head-to-head.json` (`83/83` Rust tests, `37/37` canonical thresholds).
 - [x] **Wave 2B (`blood-eng`):** Implemented and verified `blood/hive-blood-engine/` (`538 KiB` native arm64 binary compiled with `blood 0.0.26`, `15/15` Blood tests + `0` lint findings, `ndjson-v1` persistent `--daemon` protocol: `ping`, `batch_hamming`, `batch_cosine_i8`, `rerank`, `layout`, `stats`, `quit`; `0.155 ms` RPC round-trip).
-- [ ] **Wave 2C (`ui-graphics`):** Implement HIVE MIND Cortex high-DPI HTML5 Canvas graph (`devicePixelRatio`, zoom/pan, quadtree hit-testing, curved Bezier edges, directional arrows, animated spreading-activation photons, LOD labels, drag pin/unpin, `asOf` scrubber, reduced-motion pre-converge) + Vault/Inbox/Serendipity/Blood panels in `crates/hive-node/src/ui.rs` with zero inline `onclick=`.
-- [ ] **Wave 2D (`mcp-sdk`):** Wire typed Zod SDK methods (`packages/hive-sdk`), 9 new MCP tools (`packages/hive-mcp`), and CLI subcommands (`packages/hive-cli`) with integration tests.
-- [ ] **Wave 3 (`critic` Verification & Anvil Audit):** Pass `cargo test --workspace`, `cargo build --workspace`, `pnpm -r build`, `pnpm -r test`, `cargo run --release -p hive-bench`, `pnpm hive demo`, plus Anvil `quality --scope diff --base-ref main` (0 high, 0 net-new mocks), `security` (0 critical/high), `market audit`, and black-box HTTP UAT across all 10 routes in both local and `--enterprise-auth` modes.
+- [x] **Wave 2C (`ui-graphics`):** Implemented HIVE MIND Cortex high-DPI HTML5 Canvas graph + Vault/Inbox/Serendipity/Blood panels in `crates/hive-node/ui_assets/` & `crates/hive-node/src/ui.rs` with zero inline `onclick=`.
+- [x] **Wave 2D (`mcp-sdk`):** Wired typed Zod SDK methods (`packages/hive-sdk`), new MCP tools (`packages/hive-mcp`), and CLI subcommands (`packages/hive-cli`) with integration tests.
+- [x] **Wave 4A (`re-analyst` — `goal-bill`, Preflight Eval & PSI/RSI Doctrine):** Installed & SHA-256-verified `goal-bill` skill, completed evidence-backed `docs/reverse-engineering/preflight-evaluation.md` (verdict: native Rust + Blood integration, NOT Python vendoring), archived pre-edit `GOAL.md`/`WORKFLOW.md` under `docs/archive/pre-psi-rsi-20261229/`, and codified Bill's PSI-first / Governed RSI doctrine below.
+- [ ] **Wave 4B (PSI/RSI Engine, Anvil Security=0 & Quality Modularization):** Implement `crates/hive-core/src/self_improve.rs` (`/v1/self-improve/status`, `/v1/self-improve/cycle`), achieve `anvil security` `PASS` (`0` critical/high/medium), eliminate `anvil quality` mediums across Cortex Rust/UI/TS modules, add `scripts/build-blood.sh`, and pass final independent Critic sign-off.
+
+## Self-Improvement Doctrine (PSI-First + Governed RSI)
+
+> **Core Principle:** **PSI comes first, RSI still runs.** Non-destructive undo snapshots are archived before replacing conflicting or duplicate doctrine (`docs/archive/pre-psi-rsi-20261229/`).
+
+### 1. Proactive Self-Improvement (PSI) — 4-Phase Cycle
+Every improvement cycle executes the four canonical PSI phases **before** RSI review:
+1. **Guided Exploration** *(formerly "iterate")* — targeted, evidence-driven refinement within the current design basin to eliminate observed bottlenecks, defects, or user friction.
+2. **Out-of-Basin Utility** *(formerly "novel")* — deliberate search beyond incremental local optima for high-leverage capabilities, tools, models, or architectures not yet present in the stack.
+3. **Compositional Synthesis** *(formerly "chaining")* — combining verified primitives across modules/tools into higher-order workflows or unified engines (e.g., Rust `TurboIndex` + Blood `ndjson-v1` + Obsidian Vault + Preflight Gate).
+4. **Quality-Gated Adoption** — every candidate must pass automated quality/security/benchmark gates AND preserve a non-destructive undo archive of any superseded or conflicting wording/config before adoption. **All PSI proposals remain in sandbox or draft PR; host installs and production activations stay exclusively with Bill.**
+
+### 2. Governed Recursive Self-Improvement (RSI, L1–L2 Only)
+- **Permitted Scope (L1–L2):** Bounded sandbox experimentation and measured updates to retrieval heuristics, skills, prompts, and memory hygiene — always tested and measured in sandbox before proposing adoption.
+- **Fail-Closed Hard Blocks (NEVER executed without Bill's explicit GO + finite `cost_cap_usd > 0`):**
+  - `level >= 3` autonomous self-modification
+  - `weight_rewrite` (model weight edits / fine-tuning runs)
+  - `aide_squared` (AIDE² — self-modifying improvement loops that alter the improvement loop itself)
+  - `live_production` (first-time production deploys / host hook installs)
+  - `wallet` (live financial / payment / on-chain spend)
+  - `credentials` (minting, rotating, or widening access to live secrets/keys)
+
+### 3. Reuse Escalation Rule
+- **3× recurring task** → extract into a reusable **skill or script**.
+- **3+ similar skills** → consolidate into a cohesive **plugin**.
+- **Regular-use plugin** → promote into a first-class **project harness** capability (gated by Bill's GO).
 
 ## Work log
 - 2026-12-12 — Completed v1.0.0 (`32/100`) through v1.1.3 (`70/100`).
 - 2026-12-13 — Shipped v1.1.4–v1.1.8 (`79/100` CP2H GO) and immutable v1.2.0–v1.2.3 (`480513787`–`480843222`).
 - 2026-12-18 — Published immutable `v1.2.4`–`v1.2.6` (`488585174`, CP3F unanimous GO for `v2.0.0`), immutable `v2.0.0` (`488625209`, PR #41), immutable `v2.0.1` (`488661833`, PR #42, `0` Critical), and implemented complete `v2.0.2` Dual-Critic final closure (`72/72` Rust, `12/12` TS, `37/37` gates).
 - 2026-12-29 — Started `feat/hive-cortex-rust-blood` branch; completed Wave 1 REA static analysis (`ev_1e10017d...`, `ev_45bfb2a0...`, `ev_ca166771...`), dossiers, frozen HTTP/RBAC/WS/Blood integration contracts, and Anvil audit guide.
+- 2026-12-29 — Installed `goal-bill` skill (SHA-256 verified), authored `docs/reverse-engineering/preflight-evaluation.md` (recommending native Rust+Blood integration over Python vendoring), archived pre-edit `GOAL.md`/`WORKFLOW.md` under `docs/archive/pre-psi-rsi-20261229/`, and codified Bill's PSI-first + Governed RSI (L1–L2) + 3× Reuse Escalation doctrine.

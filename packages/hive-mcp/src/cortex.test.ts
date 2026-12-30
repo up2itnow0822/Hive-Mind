@@ -38,6 +38,8 @@ const CORTEX_10_TOOLS = [
   "hive_inbox_decide",
   "hive_serendipity",
   "hive_blood_status",
+  "hive_self_improve_status",
+  "hive_self_improve_cycle",
 ];
 
 describe("HiveMcpServer Cortex tools & resources", () => {
@@ -210,6 +212,31 @@ describe("HiveMcpServer Cortex tools & resources", () => {
         });
         return;
       }
+      if (req.method === "GET" && parsed.pathname === "/v1/self-improve/status") {
+        sendJson({
+          ok: true,
+          mode: "psi_first_rsi_l1_l2",
+          psi_enabled: true,
+          rsi_max_level: 2,
+          go_required_gates: ["weight_rewrite", "aide_squared", "live_production", "wallet", "credentials"],
+          cycles_total: 0,
+          pending_proposals: 0,
+          reuse_candidates: [],
+          last_cycle: null,
+          undo_archive_count: 0,
+        });
+        return;
+      }
+      if (req.method === "POST" && parsed.pathname === "/v1/self-improve/cycle") {
+        sendJson({
+          ok: true,
+          cycle: { id: "cyc_mcp" },
+          psi_phases: [],
+          rsi_review: { level: 1, status: "sandbox_passed", findings: [], reuse_escalations: [] },
+          blocked_reason: null,
+        });
+        return;
+      }
       sendJson({ error: "not_found" }, 404);
     });
 
@@ -222,9 +249,9 @@ describe("HiveMcpServer Cortex tools & resources", () => {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   });
 
-  it("exposes all 32 tools (22 legacy + 10 Cortex) and 5 resources with zero foreign branding", () => {
+  it("exposes all 34 tools (22 legacy + 12 Cortex/Self-Improve) and 5 resources with zero foreign branding", () => {
     const toolNames = MCP_TOOLS.map((t) => t.name);
-    expect(toolNames).toHaveLength(32);
+    expect(toolNames).toHaveLength(34);
     for (const name of [...LEGACY_22_TOOLS, ...CORTEX_10_TOOLS]) {
       expect(toolNames).toContain(name);
     }
@@ -273,6 +300,8 @@ describe("HiveMcpServer Cortex tools & resources", () => {
       "rust"
     );
     expect((await callTool(12, "hive_blood_status")).self_test_passed).toBe(true);
+    expect((await callTool(121, "hive_self_improve_status")).mode).toBe("psi_first_rsi_l1_l2");
+    expect((await callTool(122, "hive_self_improve_cycle", { rsi_level: 1 })).cycle.id).toBe("cyc_mcp");
 
     const graphRes = await mcp.handleRequest({
       jsonrpc: "2.0",

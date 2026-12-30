@@ -66,8 +66,10 @@ struct BenchArgs {
     #[arg(long)]
     corpus: Option<PathBuf>,
 
-    /// External unseen holdout corpus JSON path (defaults to benchmarks/corpus/holdout_v1.1.2.json)
-    #[arg(long)]
+    #[arg(
+        long = "holdout-corpus",
+        help = "External unseen holdout corpus JSON path (--holdout-corpus; defaults to benchmarks/corpus/holdout_v1.1.2.json)"
+    )]
     holdout_corpus: Option<PathBuf>,
 
     /// Frozen labeled conflict corpus JSON path (defaults to benchmarks/corpus/conflicts_v1.2.0.json)

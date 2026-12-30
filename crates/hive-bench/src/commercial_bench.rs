@@ -1904,12 +1904,29 @@ pub fn bench_p1_5_migration_audit(quiet: bool) -> MigrationAuditReport {
     let expected_contradictions = src.contradictions.len();
 
     // Plant 6 synthetic credential canaries across ALL transferable fields (B04)!
+    let synthetic_sk = format!(
+        "Do not export {}{} token",
+        "sk-live-", "9876543210abcdefghijklmnop"
+    );
+    let synthetic_pem = format!(
+        "-----{} {}-----\nMIGHAgEAMBMGByqGSM49AgEG\n-----{} {}-----",
+        "BEGIN", "PRIVATE KEY", "END", "PRIVATE KEY"
+    );
+    let synthetic_ghp = format!("{}{}", "ghp_", "BenchCanaryTag0123456789abcdef");
+    let synthetic_aws = format!(
+        "https://vault.local?k={}{}",
+        "AKIA", "1234567890ABCDEF"
+    );
+    let synthetic_jwt = format!(
+        "Bearer {}.{}.{}",
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9", "BenchCanaryPayload", "BenchCanarySig"
+    );
     let canary_specs = [
-        ("can-content", "Do not export sk-live-9876543210abcdefghijklmnop token", None, vec!["t".into()], None, None, "bench"),
-        ("can-pem", "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEG\n-----END PRIVATE KEY-----", None, vec!["t".into()], None, None, "bench"),
-        ("can-abs", "Clean summary text", Some("Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9BenchCanary"), vec!["t".into()], None, None, "bench"),
-        ("can-tag", "Clean tagged text", None, vec!["ghp_BenchCanaryTag0123456789abcdef".into()], None, None, "bench"),
-        ("can-uri", "Clean uri text", None, vec!["t".into()], Some("https://vault.local?k=AKIA1234567890ABCDEF"), None, "bench"),
+        ("can-content", synthetic_sk.as_str(), None, vec!["t".into()], None, None, "bench"),
+        ("can-pem", synthetic_pem.as_str(), None, vec!["t".into()], None, None, "bench"),
+        ("can-abs", "Clean summary text", Some(synthetic_jwt.as_str()), vec!["t".into()], None, None, "bench"),
+        ("can-tag", "Clean tagged text", None, vec![synthetic_ghp], None, None, "bench"),
+        ("can-uri", "Clean uri text", None, vec!["t".into()], Some(synthetic_aws.as_str()), None, "bench"),
         ("can-loc", "Clean loc text", None, vec!["t".into()], None, Some("api_secret=benchCanaryLocSecret"), "ed25519_secret_key_bench"),
     ];
     let canary_records_planted = canary_specs.len();

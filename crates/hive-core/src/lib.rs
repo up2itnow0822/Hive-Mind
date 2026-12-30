@@ -17,6 +17,7 @@ pub mod migrate;
 pub mod node;
 pub mod reconfig;
 pub mod security;
+pub mod self_improve;
 pub mod serendipity;
 pub mod stigmergy;
 pub mod store;
@@ -112,6 +113,13 @@ pub use graph_layout::{
 pub use inbox::{
     decide_inbox_item, enqueue_inbox_item, list_inbox_items, InboxCounts, InboxDecideRequest,
     InboxDecideResponse, InboxError, InboxItem, InboxListQuery, InboxListResponse,
+};
+pub use self_improve::{
+    build_reuse_candidates, evaluate_governance_gate, get_self_improve_status, normalize_task_key,
+    run_self_improve_cycle, PsiPhaseReport, ReuseCandidate, RsiReviewReport,
+    SelfImproveCycleRecord, SelfImproveCycleRequest, SelfImproveCycleResponse, SelfImproveState,
+    SelfImproveStatusResponse, UndoArchiveEntry, GO_REQUIRED_GATES, RSI_MAX_AUTONOMOUS_LEVEL,
+    SELF_IMPROVE_MODE,
 };
 pub use serendipity::{
     discover_serendipity_bridges, SerendipityBridge, SerendipityDiscoverRequest,

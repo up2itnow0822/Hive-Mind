@@ -1,0 +1,11 @@
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Ignore gitignored build output directories and compiled Rust metadata artifacts"
+paths = [
+  '''^target/''',
+  '''^blood/hive-blood-engine/target/''',
+  '''^node_modules/''',
+  '''^packages/.*/dist/''',
+]

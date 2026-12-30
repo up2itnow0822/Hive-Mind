@@ -1,5 +1,6 @@
 mod api;
 mod consolidator;
+mod cortex_api;
 mod egress;
 mod embedders;
 mod enterprise_api;
@@ -163,8 +164,10 @@ struct Args {
     #[arg(long)]
     oidc_expected_aud: Option<String>,
 
-    /// Optional hex-encoded Ed25519 publisher root key for marketplace manifest verification (env: HIVE_MARKETPLACE_PUBLISHER_PUBKEY)
-    #[arg(long)]
+    #[arg(
+        long = "marketplace-publisher-pubkey",
+        help = "Optional hex-encoded Ed25519 publisher root key for marketplace manifest verification (--marketplace-publisher-pubkey; env: HIVE_MARKETPLACE_PUBLISHER_PUBKEY)"
+    )]
     marketplace_publisher_pubkey: Option<String>,
 
     /// Optional directory allowlist confining `/v1/bridge/import-memory-db` (defaults to ~/.hive-mind)

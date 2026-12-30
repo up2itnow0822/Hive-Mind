@@ -22,18 +22,16 @@ Independently executes:
 
 import argparse
 import hashlib
+import http.client
 import importlib.util
 import json
 import os
 import platform
-import signal
 import socket
 import subprocess
-import sys
 import tarfile
 import tempfile
 import time
-import urllib.request
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -70,22 +68,13 @@ def host_target() -> str:
     raise RuntimeError(f"Unsupported host platform: {os_name}-{mach}")
 
 
-def verify_release_directory(td: str, tag: str, ver: str, ci_done: str = "offline", pub_at: str = "offline"):
-    expected_assets = {
-        f"hived-{tag}-darwin-arm64.tar.gz",
-        f"hived-{tag}-darwin-x86_64.tar.gz",
-        f"hived-{tag}-linux-x86_64.tar.gz",
-        "install.sh",
-        f"evidence-{tag}.json",
-        "SHA256SUMS.txt",
-    }
+def _verify_asset_checksums(td: str, tag: str, expected_assets: set[str]) -> None:
     present = {f for f in os.listdir(td) if os.path.isfile(os.path.join(td, f)) and f in expected_assets}
     assert present == expected_assets, (
         f"Release directory asset mismatch: expected {sorted(expected_assets)}, got {sorted(present)}"
     )
-    sums_path = os.path.join(td, "SHA256SUMS.txt")
     parsed_sums = {}
-    with open(sums_path, "r", encoding="utf-8") as f:
+    with open(os.path.join(td, "SHA256SUMS.txt"), "r", encoding="utf-8") as f:
         for line in f:
             parts = line.strip().split()
             if len(parts) >= 2:
@@ -97,77 +86,102 @@ def verify_release_directory(td: str, tag: str, ver: str, ci_done: str = "offlin
     for fname, exp_sha in sorted(parsed_sums.items()):
         got_sha = sha256_file(os.path.join(td, fname))
         assert got_sha == exp_sha, f"Asset '{fname}' SHA-256 mismatch: {got_sha} != {exp_sha}"
-
     assert sha256_file(os.path.join(td, "install.sh")) == sha256_file(os.path.join(REPO_ROOT, "scripts", "install.sh"))
     assert sha256_file(os.path.join(td, f"evidence-{tag}.json")) == sha256_file(
         os.path.join(REPO_ROOT, "benchmarks", f"evidence-{tag}.json")
     )
 
+
+def _extract_and_check_platform_binaries(td: str, tag: str, work_dir: str, ht: str) -> str:
     expected_magic = {
         "darwin-arm64": ("Mach-O", "arm64"),
         "darwin-x86_64": ("Mach-O", "x86_64"),
         "linux-x86_64": ("ELF", "x86-64"),
     }
+    host_bin_path = None
+    for plat, (fmt_tok, arch_tok) in expected_magic.items():
+        ext_dir = os.path.join(work_dir, f"extract-{plat}")
+        os.makedirs(ext_dir)
+        with tarfile.open(os.path.join(td, f"hived-{tag}-{plat}.tar.gz"), "r:gz") as tf:
+            member = tf.getmember("hived")
+            with tf.extractfile(member) as src, open(os.path.join(ext_dir, "hived"), "wb") as dst:
+                dst.write(src.read())
+        bpath = os.path.join(ext_dir, "hived")
+        os.chmod(bpath, 0o700)
+        f_out = subprocess.check_output(["file", bpath], text=True).strip()
+        assert fmt_tok in f_out and arch_tok in f_out, f"Unexpected binary format for {plat}: {f_out}"
+        if plat == ht:
+            host_bin_path = bpath
+    assert host_bin_path is not None
+    return host_bin_path
+
+
+def _http_get_json(port: int, path: str, timeout: float) -> dict:
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    try:
+        conn.request("GET", path)
+        resp = conn.getresponse()
+        return json.loads(resp.read().decode())
+    finally:
+        conn.close()
+
+
+def _smoke_test_hived_binary(host_bin_path: str, work_dir: str, ver: str) -> None:
+    ver_str = subprocess.check_output([host_bin_path, "--version"], text=True).strip()
+    assert ver_str == f"hived {ver}", f"Downloaded binary reported '{ver_str}', expected 'hived {ver}'"
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    proc = subprocess.Popen(
+        [
+            host_bin_path,
+            "--node-id",
+            "published-smoke",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "--db",
+            os.path.join(work_dir, "smoke.db"),
+            "--federation-mode",
+            "local-only",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        ready = False
+        for _ in range(60):
+            try:
+                h = _http_get_json(port, "/health", 1.0)
+                if h.get("ok") is True and h.get("service") == "hived" and h.get("version") == ver:
+                    ready = True
+                    break
+            except Exception:
+                time.sleep(0.1)
+        assert ready, f"Published hived {ver} failed health check"
+        c = _http_get_json(port, "/v1/federation/consent", 2.0)
+        assert c["mode"] == "local_only" and c["allow_peer_recall"] is False, c
+    finally:
+        proc.terminate()
+        proc.wait(timeout=10)
+
+
+def verify_release_directory(td: str, tag: str, ver: str, ci_done: str = "offline", pub_at: str = "offline"):
+    expected_assets = {
+        f"hived-{tag}-darwin-arm64.tar.gz",
+        f"hived-{tag}-darwin-x86_64.tar.gz",
+        f"hived-{tag}-linux-x86_64.tar.gz",
+        "install.sh",
+        f"evidence-{tag}.json",
+        "SHA256SUMS.txt",
+    }
+    _verify_asset_checksums(td, tag, expected_assets)
     ht = host_target()
     with tempfile.TemporaryDirectory(prefix=f"hive-verify-bin-{tag}-") as work_dir:
-        host_bin_path = None
-        for plat, (fmt_tok, arch_tok) in expected_magic.items():
-            ext_dir = os.path.join(work_dir, f"extract-{plat}")
-            os.makedirs(ext_dir)
-            with tarfile.open(os.path.join(td, f"hived-{tag}-{plat}.tar.gz"), "r:gz") as tf:
-                member = tf.getmember("hived")
-                with tf.extractfile(member) as src, open(os.path.join(ext_dir, "hived"), "wb") as dst:
-                    dst.write(src.read())
-            bpath = os.path.join(ext_dir, "hived")
-            os.chmod(bpath, 0o755)
-            f_out = subprocess.check_output(["file", bpath], text=True).strip()
-            assert fmt_tok in f_out and arch_tok in f_out, f"Unexpected binary format for {plat}: {f_out}"
-            if plat == ht:
-                host_bin_path = bpath
-
-        assert host_bin_path is not None
-        ver_str = subprocess.check_output([host_bin_path, "--version"], text=True).strip()
-        assert ver_str == f"hived {ver}", f"Downloaded binary reported '{ver_str}', expected 'hived {ver}'"
-
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.bind(("127.0.0.1", 0))
-            port = s.getsockname()[1]
-        proc = subprocess.Popen(
-            [
-                host_bin_path,
-                "--node-id",
-                "published-smoke",
-                "--host",
-                "127.0.0.1",
-                "--port",
-                str(port),
-                "--db",
-                os.path.join(work_dir, "smoke.db"),
-                "--federation-mode",
-                "local-only",
-            ],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        try:
-            ready = False
-            for _ in range(60):
-                try:
-                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=1) as resp:
-                        h = json.loads(resp.read().decode())
-                        if h.get("ok") is True and h.get("service") == "hived" and h.get("version") == ver:
-                            ready = True
-                            break
-                except Exception:
-                    time.sleep(0.1)
-            assert ready, f"Published hived {ver} failed health check"
-            with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/federation/consent", timeout=2) as resp:
-                c = json.loads(resp.read().decode())
-                assert c["mode"] == "local_only" and c["allow_peer_recall"] is False, c
-        finally:
-            proc.terminate()
-            proc.wait(timeout=10)
-
+        host_bin_path = _extract_and_check_platform_binaries(td, tag, work_dir, ht)
+        _smoke_test_hived_binary(host_bin_path, work_dir, ver)
     print(
         f"[5/5 PASS] Release {tag} assets verified end-to-end (ci={ci_done}, pub={pub_at}): "
         f"exact 6 assets SHA-256 verified, 3 platform binaries verified, host binary ({ht}) executed live!"

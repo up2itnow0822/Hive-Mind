@@ -112,6 +112,12 @@ describe("HIVE CLI argument parser (v2.0.1 Enterprise flags)", () => {
         flags: { "--mode": "bridge", "--anchors": "a,b", "--min-distance": "2" },
         bools: ["--enqueue"],
       },
+      {
+        argv: ["cycle", "--no-psi", "--level", "2", "--action-kind", "skill_update", "--explicit-go", "--cost-cap-usd", "1.5"],
+        pos: ["cycle"],
+        flags: { "--level": "2", "--action-kind": "skill_update", "--cost-cap-usd": "1.5" },
+        bools: ["--no-psi", "--explicit-go"],
+      },
     ];
 
     for (const tc of cases) {

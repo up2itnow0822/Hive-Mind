@@ -9,7 +9,8 @@ Owns the core Rust library for HIVE MIND: virtual micro-actor memories (`EngramA
 - Security, immune & federation: `security.rs`, `vaccine.rs`, `taxii.rs`, `federation.rs`.
 - Commercial P1 governance: `commercial.rs`, `contradiction.rs`, `migrate.rs`.
 - Enterprise v2.0.x: `enterprise_types.rs`, `enterprise_store.rs`, `enterprise.rs`, `enterprise_p2.rs`.
-- Cortex extensions: `turbo_index.rs`, `blood_bridge.rs`, `graph_layout.rs`, `vault.rs`, `inbox.rs`, `serendipity.rs`, `credential_guard.rs`.
+- Cortex & Self-Improve extensions: `turbo_index/`, `blood_bridge/`, `graph_layout/`, `vault/`, `inbox/`, `serendipity/`, `self_improve/`, `credential_guard.rs`.
+- **PSI-first + L1–L2 RSI:** `self_improve/` runs PSI 4 phases before RSI L1–L2 sandbox review, persists `self_improve_cycles` / `reuse_tracker`, and fails closed (`403`) on `rsi_level >= 3`, `weight_rewrite`, `aide_squared`, `live_production`, `wallet`, or `credentials` without `explicit_go == true` and finite `cost_cap_usd > 0`.
 
 ## Local Contracts
 - **Privacy & federation defaults:** `PrivacyTier::LocalOnly`, `QueryPacket.include_peers = false`, `FederationMode::LocalOnly`, `strip_query_metadata = true`. Raw per-memory embeddings never leave the node.

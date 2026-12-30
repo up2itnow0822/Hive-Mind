@@ -206,6 +206,8 @@ pub struct HiveNode {
     pub turbo_index: crate::turbo_index::TurboIndex,
     /// Persistent owner-confirmed Review Inbox items (`id -> InboxItem`).
     pub cortex_inbox: HashMap<String, crate::inbox::InboxItem>,
+    /// PSI-first + Governed L1-L2 RSI self-improvement state & 3x reuse escalation tracker.
+    pub self_improve: crate::self_improve::SelfImproveState,
 
     pub tier_policy: TierEvolutionPolicy,
     pub stigmergy: StigmergyField,
@@ -281,6 +283,7 @@ impl HiveNode {
             token_index: DiscriminativeTokenIndex::default(),
             turbo_index: crate::turbo_index::TurboIndex::new(embed_dim),
             cortex_inbox: HashMap::new(),
+            self_improve: crate::self_improve::SelfImproveState::default(),
             tier_policy: TierEvolutionPolicy::default(),
             stigmergy: StigmergyField::default(),
             controller: HomeostaticController::default(),
@@ -655,6 +658,9 @@ impl HiveNode {
         for item in store.load_cortex_inbox_items()? {
             node.cortex_inbox.insert(item.id.clone(), item);
         }
+        node.self_improve.cycles = store.load_self_improve_cycles()?;
+        node.self_improve.reuse_counts = store.load_reuse_tracker()?;
+        node.self_improve.undo_archive = store.load_self_improve_undo()?;
         node.store = Some(store);
         node.hydrate_enterprise_state()?;
         // Crash-recovery convergence: ensure any previously recorded revoked source has its

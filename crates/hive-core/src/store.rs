@@ -785,7 +785,33 @@ impl HiveStore {
                  PRIMARY KEY (tenant_id, id)
              );
              CREATE INDEX IF NOT EXISTS idx_cortex_serendipity_tenant_score
-                 ON cortex_serendipity_bridges(tenant_id, score DESC);",
+                 ON cortex_serendipity_bridges(tenant_id, score DESC);
+
+             CREATE TABLE IF NOT EXISTS self_improve_cycles (
+                 tenant_id TEXT NOT NULL DEFAULT 'default',
+                 id TEXT NOT NULL,
+                 timestamp INTEGER NOT NULL,
+                 payload_json TEXT NOT NULL,
+                 PRIMARY KEY (tenant_id, id)
+             );
+             CREATE INDEX IF NOT EXISTS idx_self_improve_cycles_ts
+                 ON self_improve_cycles(tenant_id, timestamp DESC);
+
+             CREATE TABLE IF NOT EXISTS reuse_tracker (
+                 tenant_id TEXT NOT NULL DEFAULT 'default',
+                 task_key TEXT NOT NULL,
+                 count INTEGER NOT NULL,
+                 updated_at INTEGER NOT NULL,
+                 PRIMARY KEY (tenant_id, task_key)
+             );
+
+             CREATE TABLE IF NOT EXISTS self_improve_undo_archive (
+                 tenant_id TEXT NOT NULL DEFAULT 'default',
+                 id TEXT NOT NULL,
+                 created_at INTEGER NOT NULL,
+                 payload_json TEXT NOT NULL,
+                 PRIMARY KEY (tenant_id, id)
+             );",
         )
         .map_err(|e| HiveError::Storage(format!("v2.1.0_cortex schema creation failed: {e}")))?;
 
@@ -2895,6 +2921,100 @@ impl HiveStore {
             ],
         )?;
         Ok(())
+    }
+
+    pub fn insert_self_improve_cycle(
+        &self,
+        rec: &crate::self_improve::SelfImproveCycleRecord,
+    ) -> HiveResult<()> {
+        let conn = self.lock_conn()?;
+        let payload_json = serde_json::to_string(rec)?;
+        conn.execute(
+            "INSERT OR REPLACE INTO self_improve_cycles (tenant_id, id, timestamp, payload_json)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![rec.tenant_id, rec.id, rec.timestamp, payload_json],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_self_improve_cycles(
+        &self,
+    ) -> HiveResult<Vec<crate::self_improve::SelfImproveCycleRecord>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT payload_json FROM self_improve_cycles ORDER BY timestamp ASC",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            if let Ok(rec) = serde_json::from_str(&row?) {
+                out.push(rec);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_reuse_tracker(
+        &self,
+        tenant_id: &str,
+        task_key: &str,
+        count: u64,
+        updated_at: i64,
+    ) -> HiveResult<()> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO reuse_tracker (tenant_id, task_key, count, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(tenant_id, task_key) DO UPDATE SET
+                 count = excluded.count,
+                 updated_at = excluded.updated_at",
+            params![tenant_id, task_key, count as i64, updated_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_reuse_tracker(&self) -> HiveResult<std::collections::HashMap<String, u64>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare("SELECT task_key, count FROM reuse_tracker")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+        let mut map = std::collections::HashMap::new();
+        for row in rows {
+            let (k, c) = row?;
+            let entry = map.entry(k).or_insert(0u64);
+            *entry = (*entry).max(c.max(0) as u64);
+        }
+        Ok(map)
+    }
+
+    pub fn insert_self_improve_undo(
+        &self,
+        entry: &crate::self_improve::UndoArchiveEntry,
+    ) -> HiveResult<()> {
+        let conn = self.lock_conn()?;
+        let payload_json = serde_json::to_string(entry)?;
+        conn.execute(
+            "INSERT OR REPLACE INTO self_improve_undo_archive (tenant_id, id, created_at, payload_json)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![entry.tenant_id, entry.id, entry.created_at, payload_json],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_self_improve_undo(
+        &self,
+    ) -> HiveResult<Vec<crate::self_improve::UndoArchiveEntry>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT payload_json FROM self_improve_undo_archive ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            if let Ok(rec) = serde_json::from_str(&row?) {
+                out.push(rec);
+            }
+        }
+        Ok(out)
     }
 }
 

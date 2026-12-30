@@ -315,6 +315,52 @@ describe("HiveClient Cortex routes (Zod validation, Bearer auth, zero query toke
         return;
       }
 
+      if (req.method === "GET" && parsedUrl.pathname === "/v1/self-improve/status") {
+        sendJson({
+          ok: true,
+          mode: "psi_first_rsi_l1_l2",
+          psi_enabled: true,
+          rsi_max_level: 2,
+          go_required_gates: ["weight_rewrite", "aide_squared", "live_production", "wallet", "credentials"],
+          cycles_total: 1,
+          pending_proposals: 1,
+          reuse_candidates: [{ key: "deploy_check", count: 3, stage: "skill", recommendation: "promote_to_skill" }],
+          last_cycle: { id: "cyc_1" },
+          undo_archive_count: 1,
+        });
+        return;
+      }
+
+      if (req.method === "POST" && parsedUrl.pathname === "/v1/self-improve/cycle") {
+        const parsedBody = JSON.parse(body || "{}") as {
+          rsi_level?: number;
+          action_kind?: string;
+          explicit_go?: boolean;
+          cost_cap_usd?: number;
+        };
+        if ((parsedBody.rsi_level ?? 1) > 2 || (parsedBody.action_kind === "weight_rewrite" && !parsedBody.explicit_go)) {
+          sendJson({ ok: false, blocked_reason: "explicit_go_and_cost_cap_required" }, 403);
+          return;
+        }
+        sendJson({
+          ok: true,
+          cycle: { id: "cyc_2" },
+          psi_phases: [
+            {
+              phase: "guided_exploration",
+              status: "completed",
+              candidates_found: 2,
+              quality_score: 0.85,
+              archived_count: 0,
+              summary: "ok",
+            },
+          ],
+          rsi_review: { level: 1, status: "sandbox_passed", findings: [], reuse_escalations: [] },
+          blocked_reason: null,
+        });
+        return;
+      }
+
       sendJson({ error: "not_found" }, 404);
     });
 
@@ -374,6 +420,18 @@ describe("HiveClient Cortex routes (Zod validation, Bearer auth, zero query toke
     const blood = await client.bloodStatus();
     expect(blood.protocol).toBe("ndjson-v1");
     expect(blood.self_test_passed).toBe(true);
+
+    const siStatus = await client.selfImproveStatus();
+    expect(siStatus.mode).toBe("psi_first_rsi_l1_l2");
+    expect(siStatus.rsi_max_level).toBe(2);
+
+    const siCycle = await client.selfImproveCycle({ run_psi: true, run_rsi: true, rsi_level: 1 });
+    expect(siCycle.ok).toBe(true);
+    expect(siCycle.psi_phases[0].phase).toBe("guided_exploration");
+
+    await expect(
+      client.selfImproveCycle({ action_kind: "weight_rewrite", rsi_level: 3 })
+    ).rejects.toMatchObject({ name: "HiveHttpError", status: 403 });
 
     for (const r of requests) {
       expect(r.authorization).toBe("Bearer hive_ent_secret_test");

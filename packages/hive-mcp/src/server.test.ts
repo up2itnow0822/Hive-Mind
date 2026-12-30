@@ -214,10 +214,10 @@ describe("HiveMcpServer live JSON-RPC integration against hived", () => {
     expect(exp.payload).not.toContain("adr:otel-2025");
     expect(exp.payload).toContain(b.id);
 
-    // v2.0.2 + Cortex MCP tools (32 tools total, 5 resources total)
+    // v2.0.2 + Cortex + Self-Improve MCP tools (34 tools total, 5 resources total)
     const toolsList = await mcp.handleRequest({ jsonrpc: "2.0", id: 31, method: "tools/list" });
     const allToolNames = (toolsList?.result as { tools: Array<{ name: string }> }).tools.map((t) => t.name);
-    expect(allToolNames.length).toBe(32);
+    expect(allToolNames.length).toBe(34);
     expect(allToolNames).toContain("hive_enterprise_audit");
     expect(allToolNames).toContain("hive_fleet_status");
     expect(allToolNames).toContain("hive_learning_analytics");
@@ -232,6 +232,8 @@ describe("HiveMcpServer live JSON-RPC integration against hived", () => {
     expect(allToolNames).toContain("hive_inbox_decide");
     expect(allToolNames).toContain("hive_serendipity");
     expect(allToolNames).toContain("hive_blood_status");
+    expect(allToolNames).toContain("hive_self_improve_status");
+    expect(allToolNames).toContain("hive_self_improve_cycle");
 
     const resList = await mcp.handleRequest({ jsonrpc: "2.0", id: 311, method: "resources/list" });
     const allResUris = (resList?.result as { resources: Array<{ uri: string }> }).resources.map((r) => r.uri);
