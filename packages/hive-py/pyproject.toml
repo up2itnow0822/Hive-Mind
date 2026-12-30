@@ -1,0 +1,26 @@
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "hive-mind-py"
+version = "2.1.0"
+description = "Typed synchronous, asynchronous, and streaming Python SDK with LangGraph, CrewAI, and OpenAI Agents adapters for HIVE MIND (hived)."
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.10"
+dependencies = [
+    "pydantic>=2.6,<3.0",
+    "httpx>=0.27,<1.0",
+]
+
+[project.optional-dependencies]
+streaming = ["websockets>=13.0"]
+dev = ["pytest>=8.0", "pytest-asyncio>=0.24", "websockets>=13.0"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/hive_mind"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]

@@ -4,10 +4,11 @@
 Owns the pnpm TypeScript workspace packages connecting AI agents, operator shells, and web-research swarms to a sovereign `hived` node over REST and stdio MCP JSON-RPC.
 
 ## Ownership
-- `packages/hive-sdk/` (`@hive-mind/sdk`) — Typed Zod-validated `HiveClient`, `HiveHttpError`, and modular `cortex-types.ts`, `cortex.ts`, `sota-types.ts`, `sota.ts` covering all core, commercial, enterprise, Cortex, Self-Improve, and Phase 2 SOTA routes.
+- `packages/hive-sdk/` (`@hive-mind/sdk`) — Typed Zod-validated `HiveClient`, `HiveHttpError`, modular `cortex-types.ts`, `cortex.ts`, `sota-types.ts`, `sota.ts`, and Vercel AI SDK adapter `ai-sdk.ts` (`createHiveMemoryTools`, `prepareHiveSystemContext`) covering all core, commercial, enterprise, Cortex, Self-Improve, and Phase 2 SOTA routes.
 - `packages/hive-forager/` (`@hive-mind/forager`) — Bounded concurrent Research Forager Bee swarm (`LiveHttpFetcher` with pinned-IP SSRF protection, `MockWebNetwork`, pluggable `SearchProvider`s, Waggle Dance recruitment, Guard-Bee quarantine admission).
 - `packages/hive-mcp/` (`@hive-mind/mcp`) — Native `stdio` JSON-RPC 2.0 MCP server (`server.ts` + `cortex.ts` + `sota.ts`) exposing `47` tools (`22` legacy + `12` Cortex/Self-Improve + `13` Phase 2 SOTA) and `7` resources (`hive://status`, `hive://memory.md`, `hive://egress-audit`, `hive://graph`, `hive://inbox`, `hive://core-memory`, `hive://preflight`).
 - `packages/hive-cli/` (`@hive-mind/cli`) — `hive` CLI (`index.ts` + `cortex.ts` + `sota.ts`) exposing all legacy commands plus `turbo-recall`, `graph`, `vault`, `inbox`, `serendipity`, `blood`, `self-improve`, `ingest-conversation`, `core-memory`, `context-pack`, and `preflight`.
+- `packages/hive-py/` (`hive-mind-py`) — Typed Python `>=3.10` / Pydantic v2 SDK (`HiveClient`, `AsyncHiveClient`, WebSocket/SSE `streaming.py`) and zero-heavy-dep adapters for LangGraph, CrewAI, and OpenAI Agents SDK (`src/hive_mind/adapters/`).
 
 ## Local Contracts
 - **Zero query-string credentials:** Send `HIVE_API_TOKEN` exclusively as `Authorization: Bearer <token>` and `HIVE_TENANT_ID` as `x-hive-tenant-id`. Never put tokens in URL query strings.
@@ -29,6 +30,7 @@ Owns the pnpm TypeScript workspace packages connecting AI agents, operator shell
 ./node_modules/.bin/tsc -p packages/hive-mcp/tsconfig.json
 ./node_modules/.bin/tsc -p packages/hive-cli/tsconfig.json
 for pkg in hive-sdk hive-forager hive-cli hive-mcp; do (cd "packages/$pkg" && ../../node_modules/.bin/vitest run) || exit 1; done
+python3 -B -m pytest packages/hive-py/tests -v
 ```
 
 ## Child DOX Index

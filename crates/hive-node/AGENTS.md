@@ -14,7 +14,7 @@ Owns the async Tokio + Axum HTTP/WebSocket daemon (`hived`), centralized governe
 - `crates/hive-node/src/consolidator.rs` — Optional local Ollama Nurse-Bee sleep distillation.
 - `crates/hive-node/src/embedders.rs` — Optional OpenAI/Ollama HTTP embedder adapters.
 - `crates/hive-node/src/gossip.rs` — Periodic peer manifest/immune gossip loop (off under `local_only`).
-- `crates/hive-node/src/ui.rs` + `crates/hive-node/ui_assets/` — Embedded HTML/CSS and modular JS command center & Cortex Graph visualizer served at `/ui` (`include_str!`).
+- `crates/hive-node/src/ui.rs` + `crates/hive-node/ui_assets/` — Embedded HTML/CSS and modular JS command center & Cortex Graph visualizer served at `/ui` (`include_str!`), including `04b-graph-webgl.js` (WebGL2 instanced renderer auto-engaged above 2,000 nodes with Canvas2D fallback) and `11-self-improve-sota.js` (PSI/RSI + Undo Archive + Core Memory + Context Pack + Preflight UI).
 
 ## Local Contracts
 - **Fail-closed RBAC:** Every REST and WebSocket route MUST be mapped explicitly in `route_required_permission()` (`enterprise_api.rs`). Unmapped routes return `403`.

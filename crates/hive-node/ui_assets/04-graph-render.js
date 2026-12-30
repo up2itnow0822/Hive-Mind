@@ -316,6 +316,10 @@ function drawEmptyGraphState(ctx, w, h) {
 }
 
 function drawCortexFrame(now) {
+  const useGl = shouldUseWebgl2();
+  syncRendererVisibility(useGl);
+  if (useGl) { drawCortexWebgl2(now); return; }
+  const t0 = performance.now();
   const canvas = byId('cortexCanvas');
   if (!canvas) return;
   const ctx = canvas.getContext('2d');
@@ -343,6 +347,7 @@ function drawCortexFrame(now) {
   const phase = (now * 0.003) % (Math.PI * 2);
   for (const n of cortex.nodes) if (isNodeVisible(n)) drawCortexNode(ctx, n, now, k, phase);
   drawLodLabels(ctx, k);
+  updateRendererBadge(false, now, performance.now() - t0);
 }
 
 function advanceCamTween(now) {
@@ -411,8 +416,10 @@ function resizeCortexCanvas() {
   cortex.width = rect.width;
   cortex.height = rect.height;
   cortex.dpr = Math.min(window.devicePixelRatio || 1, 2);
-  canvas.width = Math.round(rect.width * cortex.dpr);
-  canvas.height = Math.round(rect.height * cortex.dpr);
+  const pw = Math.round(rect.width * cortex.dpr), ph = Math.round(rect.height * cortex.dpr);
+  canvas.width = pw; canvas.height = ph;
+  const glc = byId('cortexWebglCanvas');
+  if (glc) { glc.width = pw; glc.height = ph; }
   cortex.needsRedraw = true;
   ensureCortexLoop();
 }

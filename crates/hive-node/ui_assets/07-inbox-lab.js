@@ -109,8 +109,12 @@ function renderBloodStatsGrid(s) {
   );
 }
 
+function isBloodActive(backend) {
+  return String(backend || '').toLowerCase().startsWith('blood');
+}
+
 function renderBloodPanel(panel, st) {
-  const isBlood = st.active_backend === 'blood';
+  const isBlood = isBloodActive(st.active_backend);
   const sha = String(st.accelerator_sha256 || 'n/a').slice(0, 24) + '...';
   setDom(panel,
     h('div', { class: 'row', style: 'margin-bottom:8px;' }, pillEl(isBlood ? 'blood' : 'cyan', 'backend: ' + st.active_backend), pillEl('live', 'self-test: ' + (st.self_test_passed ? 'PASS' : 'FAIL')), pillEl('', st.protocol || 'ndjson-v1')),
@@ -133,9 +137,11 @@ async function refreshBloodStatus() {
     return;
   }
   const st = await resp.json();
-  const isBlood = st.active_backend === 'blood';
+  const isBlood = isBloodActive(st.active_backend);
+  const modeTag = st.active_backend === 'blood_ffi' ? 'FFI' : 'ACTIVE';
+  const lat = st.stats?.avg_latency_ms || 0;
   if (badge) {
-    badge.textContent = isBlood ? 'BLOOD: ACTIVE (' + fmtLatency(st.stats?.avg_latency_ms || 0) + ')' : 'BLOOD: RUST FALLBACK';
+    badge.textContent = isBlood ? 'BLOOD: ' + modeTag + (lat > 0 ? ' (' + fmtLatency(lat) + ')' : '') : 'BLOOD: RUST FALLBACK';
     badge.className = isBlood ? 'pill blood' : 'pill cyan';
   }
   if (panel) renderBloodPanel(panel, st);

@@ -8,12 +8,14 @@ const CORTEX_JS_PARTS: &[&str] = &[
     include_str!("../ui_assets/02-graph-math.js"),
     include_str!("../ui_assets/03-graph-physics.js"),
     include_str!("../ui_assets/04-graph-render.js"),
+    include_str!("../ui_assets/04b-graph-webgl.js"),
     include_str!("../ui_assets/05-graph-ui.js"),
     include_str!("../ui_assets/06-spatial-bases.js"),
     include_str!("../ui_assets/07-inbox-lab.js"),
     include_str!("../ui_assets/08-overview.js"),
     include_str!("../ui_assets/09-tabs-extra.js"),
     include_str!("../ui_assets/10-enterprise-boot.js"),
+    include_str!("../ui_assets/11-self-improve-sota.js"),
 ];
 
 pub async fn visualizer_html() -> impl IntoResponse {

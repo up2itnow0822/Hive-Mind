@@ -25,10 +25,6 @@ pub fn preflight_router() -> Router<AppState> {
         )
 }
 
-pub fn preflight_routes() -> Router<AppState> {
-    preflight_router()
-}
-
 fn map_preflight_error(err: HiveError) -> (StatusCode, String) {
     match err {
         HiveError::Security(msg) | HiveError::InvalidTransition(msg) => {

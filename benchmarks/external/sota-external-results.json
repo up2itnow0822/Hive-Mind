@@ -1,0 +1,666 @@
+{
+  "schema_version": "1.0.0",
+  "generated_at": "2026-12-30T15:03:15.790514+00:00",
+  "host": {
+    "os": "darwin",
+    "arch": "arm64",
+    "python": "3.13.11"
+  },
+  "model_stack": {
+    "hived_binary": "target/release/hived",
+    "embedder_model": "onnx:all-minilm-l6-v2",
+    "embedder_dim": 384,
+    "tokenizer": "tiktoken_cl100k_base",
+    "blood_ffi_status": {
+      "enabled": true,
+      "active_backend": "blood_ffi",
+      "protocol": "c-abi-staticlib-v1",
+      "self_test_passed": true,
+      "blood_compiler_version": "blood 0.0.26"
+    },
+    "no_blood_ffi_status": {
+      "enabled": true,
+      "active_backend": "blood_ndjson",
+      "fallback_reason": null,
+      "note": "With HIVE_NO_BLOOD_FFI=1 / --no-blood-ffi, hived disables C-ABI staticlib FFI; arms with prefer_blood=false execute pure Rust scoring."
+    }
+  },
+  "total_elapsed_s": 73.98,
+  "executed_benchmarks": {
+    "locomo": {
+      "benchmark": "locomo",
+      "provenance": {
+        "dataset_origin": "official_public_subset",
+        "dataset_name": "snap-research/locomo (locomo10.json)",
+        "source_url": "https://raw.githubusercontent.com/snap-research/locomo/main/data/locomo10.json",
+        "dataset_sha256": "79fa87e90f04081343b8c8debecb80a9a6842b76a7aa537dc9fdf651ea698ff4"
+      },
+      "subset_spec": {
+        "sample_id": "conv-26",
+        "turns_ingested": 419,
+        "queries_evaluated": 93,
+        "per_category_cap": 20,
+        "evaluation_mode": "deterministic_evidence_and_containment_retrieval_only"
+      },
+      "ingest_ms": {
+        "blood_ffi": 9492.77,
+        "rust_fallback": 10525.34
+      },
+      "arms": [
+        {
+          "arm_id": "hive_blood_ffi",
+          "engine_reported": "blood_ffi",
+          "queries_evaluated": 93,
+          "evidence_recall_at_1": 0.3118,
+          "evidence_recall_at_5": 0.6237,
+          "evidence_recall_at_10": 0.7097,
+          "evidence_mrr_at_10": 0.4441,
+          "evidence_ndcg_at_10": 0.4679,
+          "answer_or_adversarial_safety_at_5": 0.5806,
+          "latency_http": {
+            "p50_ms": 9.4211,
+            "p95_ms": 13.104,
+            "p99_ms": 17.1742,
+            "mean_ms": 9.2995
+          },
+          "categories": {
+            "adversarial": {
+              "queries": 20,
+              "evidence_recall_at_1": 0.4,
+              "evidence_recall_at_5": 0.7,
+              "evidence_recall_at_10": 0.85,
+              "evidence_mrr_at_10": 0.5529,
+              "evidence_ndcg_at_10": 0.6242,
+              "answer_or_adversarial_safety_at_5": 0.7
+            },
+            "multi_hop": {
+              "queries": 20,
+              "evidence_recall_at_1": 0.15,
+              "evidence_recall_at_5": 0.55,
+              "evidence_recall_at_10": 0.65,
+              "evidence_mrr_at_10": 0.3146,
+              "evidence_ndcg_at_10": 0.2613,
+              "answer_or_adversarial_safety_at_5": 0.3
+            },
+            "open_domain": {
+              "queries": 13,
+              "evidence_recall_at_1": 0.0769,
+              "evidence_recall_at_5": 0.4615,
+              "evidence_recall_at_10": 0.4615,
+              "evidence_mrr_at_10": 0.2372,
+              "evidence_ndcg_at_10": 0.2119,
+              "answer_or_adversarial_safety_at_5": 0.2308
+            },
+            "single_hop": {
+              "queries": 20,
+              "evidence_recall_at_1": 0.3,
+              "evidence_recall_at_5": 0.65,
+              "evidence_recall_at_10": 0.75,
+              "evidence_mrr_at_10": 0.41,
+              "evidence_ndcg_at_10": 0.4899,
+              "answer_or_adversarial_safety_at_5": 0.75
+            },
+            "temporal": {
+              "queries": 20,
+              "evidence_recall_at_1": 0.55,
+              "evidence_recall_at_5": 0.7,
+              "evidence_recall_at_10": 0.75,
+              "evidence_mrr_at_10": 0.6333,
+              "evidence_ndcg_at_10": 0.6624,
+              "answer_or_adversarial_safety_at_5": 0.8
+            }
+          }
+        },
+        {
+          "arm_id": "hive_rust_fallback",
+          "engine_reported": "rust",
+          "queries_evaluated": 93,
+          "evidence_recall_at_1": 0.3118,
+          "evidence_recall_at_5": 0.6129,
+          "evidence_recall_at_10": 0.7097,
+          "evidence_mrr_at_10": 0.4437,
+          "evidence_ndcg_at_10": 0.4677,
+          "answer_or_adversarial_safety_at_5": 0.5806,
+          "latency_http": {
+            "p50_ms": 9.9919,
+            "p95_ms": 13.2871,
+            "p99_ms": 17.7682,
+            "mean_ms": 9.8266
+          },
+          "categories": {
+            "adversarial": {
+              "queries": 20,
+              "evidence_recall_at_1": 0.4,
+              "evidence_recall_at_5": 0.7,
+              "evidence_recall_at_10": 0.85,
+              "evidence_mrr_at_10": 0.5529,
+              "evidence_ndcg_at_10": 0.6242,
+              "answer_or_adversarial_safety_at_5": 0.7
+            },
+            "multi_hop": {
+              "queries": 20,
+              "evidence_recall_at_1": 0.15,
+              "evidence_recall_at_5": 0.5,
+              "evidence_recall_at_10": 0.65,
+              "evidence_mrr_at_10": 0.313,
+              "evidence_ndcg_at_10": 0.2604,
+              "answer_or_adversarial_safety_at_5": 0.3
+            },
+            "open_domain": {
+              "queries": 13,
+              "evidence_recall_at_1": 0.0769,
+              "evidence_recall_at_5": 0.4615,
+              "evidence_recall_at_10": 0.4615,
+              "evidence_mrr_at_10": 0.2372,
+              "evidence_ndcg_at_10": 0.2119,
+              "answer_or_adversarial_safety_at_5": 0.2308
+            },
+            "single_hop": {
+              "queries": 20,
+              "evidence_recall_at_1": 0.3,
+              "evidence_recall_at_5": 0.65,
+              "evidence_recall_at_10": 0.75,
+              "evidence_mrr_at_10": 0.41,
+              "evidence_ndcg_at_10": 0.4899,
+              "answer_or_adversarial_safety_at_5": 0.75
+            },
+            "temporal": {
+              "queries": 20,
+              "evidence_recall_at_1": 0.55,
+              "evidence_recall_at_5": 0.7,
+              "evidence_recall_at_10": 0.75,
+              "evidence_mrr_at_10": 0.6333,
+              "evidence_ndcg_at_10": 0.6624,
+              "answer_or_adversarial_safety_at_5": 0.8
+            }
+          }
+        },
+        {
+          "arm_id": "bm25_lexical_baseline",
+          "engine_reported": "rust",
+          "queries_evaluated": 93,
+          "evidence_recall_at_1": 0.3011,
+          "evidence_recall_at_5": 0.4946,
+          "evidence_recall_at_10": 0.6452,
+          "evidence_mrr_at_10": 0.3945,
+          "evidence_ndcg_at_10": 0.4197,
+          "answer_or_adversarial_safety_at_5": 0.6022,
+          "latency_http": {
+            "p50_ms": 0.6913,
+            "p95_ms": 2.3007,
+            "p99_ms": 10.8621,
+            "mean_ms": 1.0109
+          },
+          "categories": {
+            "adversarial": {
+              "queries": 20,
+              "evidence_recall_at_1": 0.3,
+              "evidence_recall_at_5": 0.5,
+              "evidence_recall_at_10": 0.8,
+              "evidence_mrr_at_10": 0.4301,
+              "evidence_ndcg_at_10": 0.515,
+              "answer_or_adversarial_safety_at_5": 0.8
+            },
+            "multi_hop": {
+              "queries": 20,
+              "evidence_recall_at_1": 0.2,
+              "evidence_recall_at_5": 0.4,
+              "evidence_recall_at_10": 0.6,
+              "evidence_mrr_at_10": 0.2894,
+              "evidence_ndcg_at_10": 0.2432,
+              "answer_or_adversarial_safety_at_5": 0.45
+            },
+            "open_domain": {
+              "queries": 13,
+              "evidence_recall_at_1": 0.1538,
+              "evidence_recall_at_5": 0.3077,
+              "evidence_recall_at_10": 0.3077,
+              "evidence_mrr_at_10": 0.1987,
+              "evidence_ndcg_at_10": 0.168,
+              "answer_or_adversarial_safety_at_5": 0.2308
+            },
+            "single_hop": {
+              "queries": 20,
+              "evidence_recall_at_1": 0.25,
+              "evidence_recall_at_5": 0.45,
+              "evidence_recall_at_10": 0.6,
+              "evidence_mrr_at_10": 0.3367,
+              "evidence_ndcg_at_10": 0.3978,
+              "answer_or_adversarial_safety_at_5": 0.6
+            },
+            "temporal": {
+              "queries": 20,
+              "evidence_recall_at_1": 0.55,
+              "evidence_recall_at_5": 0.75,
+              "evidence_recall_at_10": 0.8,
+              "evidence_mrr_at_10": 0.6488,
+              "evidence_ndcg_at_10": 0.6863,
+              "answer_or_adversarial_safety_at_5": 0.8
+            }
+          }
+        }
+      ]
+    },
+    "longmemeval": {
+      "benchmark": "longmemeval",
+      "provenance": {
+        "dataset_origin": "official_public_subset",
+        "dataset_name": "xiaowu0162/longmemeval-cleaned (longmemeval_oracle.json)",
+        "source_url": "https://huggingface.co/datasets/xiaowu0162/longmemeval-cleaned/resolve/main/longmemeval_oracle.json",
+        "dataset_sha256": "821a2034d219ab45846873dd14c14f12cfe7776e73527a483f9dac095d38620c"
+      },
+      "subset_spec": {
+        "tasks_selected": 35,
+        "turns_ingested_unified_pool": 434,
+        "per_question_type_cap": 5,
+        "abstention_cap": 5,
+        "evaluation_mode": "deterministic_cross_session_retrieval_only"
+      },
+      "ingest_ms": {
+        "blood_ffi": 27552.93,
+        "rust_fallback": 16360.46
+      },
+      "arms": [
+        {
+          "arm_id": "hive_blood_ffi",
+          "engine_reported": "blood_ffi",
+          "answerable_queries": 30,
+          "abstention_queries": 5,
+          "turn_recall_at_1": 0.6333,
+          "turn_recall_at_5": 0.8,
+          "turn_recall_at_10": 0.9,
+          "turn_mrr_at_10": 0.7231,
+          "answer_containment_at_5": 0.7333,
+          "latency_http": {
+            "p50_ms": 11.4809,
+            "p95_ms": 16.8999,
+            "p99_ms": 18.4875,
+            "mean_ms": 11.8318
+          },
+          "question_types": {
+            "abstention": {
+              "queries": 5,
+              "mean_top1_score_abstention": 0.9522,
+              "mean_top1_score_answerable": 0.9999,
+              "score_margin_answerable_minus_abstention": 0.0476
+            },
+            "knowledge-update": {
+              "queries": 5,
+              "turn_recall_at_1": 0.6,
+              "turn_recall_at_5": 1.0,
+              "turn_recall_at_10": 1.0,
+              "turn_mrr_at_10": 0.7667,
+              "answer_containment_at_5": 1.0
+            },
+            "multi-session": {
+              "queries": 5,
+              "turn_recall_at_1": 0.6,
+              "turn_recall_at_5": 0.8,
+              "turn_recall_at_10": 1.0,
+              "turn_mrr_at_10": 0.7222,
+              "answer_containment_at_5": 0.6
+            },
+            "single-session-assistant": {
+              "queries": 5,
+              "turn_recall_at_1": 0.4,
+              "turn_recall_at_5": 0.8,
+              "turn_recall_at_10": 1.0,
+              "turn_mrr_at_10": 0.625,
+              "answer_containment_at_5": 0.8
+            },
+            "single-session-preference": {
+              "queries": 5,
+              "turn_recall_at_1": 0.2,
+              "turn_recall_at_5": 0.2,
+              "turn_recall_at_10": 0.4,
+              "turn_mrr_at_10": 0.225,
+              "answer_containment_at_5": 0.4
+            },
+            "single-session-user": {
+              "queries": 5,
+              "turn_recall_at_1": 1.0,
+              "turn_recall_at_5": 1.0,
+              "turn_recall_at_10": 1.0,
+              "turn_mrr_at_10": 1.0,
+              "answer_containment_at_5": 1.0
+            },
+            "temporal-reasoning": {
+              "queries": 5,
+              "turn_recall_at_1": 1.0,
+              "turn_recall_at_5": 1.0,
+              "turn_recall_at_10": 1.0,
+              "turn_mrr_at_10": 1.0,
+              "answer_containment_at_5": 0.6
+            }
+          }
+        },
+        {
+          "arm_id": "hive_rust_fallback",
+          "engine_reported": "rust",
+          "answerable_queries": 30,
+          "abstention_queries": 5,
+          "turn_recall_at_1": 0.6333,
+          "turn_recall_at_5": 0.8,
+          "turn_recall_at_10": 0.9,
+          "turn_mrr_at_10": 0.7231,
+          "answer_containment_at_5": 0.7333,
+          "latency_http": {
+            "p50_ms": 10.8757,
+            "p95_ms": 15.5602,
+            "p99_ms": 24.6815,
+            "mean_ms": 11.2125
+          },
+          "question_types": {
+            "abstention": {
+              "queries": 5,
+              "mean_top1_score_abstention": 0.9522,
+              "mean_top1_score_answerable": 0.9998,
+              "score_margin_answerable_minus_abstention": 0.0476
+            },
+            "knowledge-update": {
+              "queries": 5,
+              "turn_recall_at_1": 0.6,
+              "turn_recall_at_5": 1.0,
+              "turn_recall_at_10": 1.0,
+              "turn_mrr_at_10": 0.7667,
+              "answer_containment_at_5": 1.0
+            },
+            "multi-session": {
+              "queries": 5,
+              "turn_recall_at_1": 0.6,
+              "turn_recall_at_5": 0.8,
+              "turn_recall_at_10": 1.0,
+              "turn_mrr_at_10": 0.7222,
+              "answer_containment_at_5": 0.6
+            },
+            "single-session-assistant": {
+              "queries": 5,
+              "turn_recall_at_1": 0.4,
+              "turn_recall_at_5": 0.8,
+              "turn_recall_at_10": 1.0,
+              "turn_mrr_at_10": 0.625,
+              "answer_containment_at_5": 0.8
+            },
+            "single-session-preference": {
+              "queries": 5,
+              "turn_recall_at_1": 0.2,
+              "turn_recall_at_5": 0.2,
+              "turn_recall_at_10": 0.4,
+              "turn_mrr_at_10": 0.225,
+              "answer_containment_at_5": 0.4
+            },
+            "single-session-user": {
+              "queries": 5,
+              "turn_recall_at_1": 1.0,
+              "turn_recall_at_5": 1.0,
+              "turn_recall_at_10": 1.0,
+              "turn_mrr_at_10": 1.0,
+              "answer_containment_at_5": 1.0
+            },
+            "temporal-reasoning": {
+              "queries": 5,
+              "turn_recall_at_1": 1.0,
+              "turn_recall_at_5": 1.0,
+              "turn_recall_at_10": 1.0,
+              "turn_mrr_at_10": 1.0,
+              "answer_containment_at_5": 0.6
+            }
+          }
+        },
+        {
+          "arm_id": "bm25_lexical_baseline",
+          "engine_reported": "rust",
+          "answerable_queries": 30,
+          "abstention_queries": 5,
+          "turn_recall_at_1": 0.5333,
+          "turn_recall_at_5": 0.8,
+          "turn_recall_at_10": 0.8,
+          "turn_mrr_at_10": 0.6583,
+          "answer_containment_at_5": 0.6667,
+          "latency_http": {
+            "p50_ms": 0.7085,
+            "p95_ms": 0.8614,
+            "p99_ms": 1.1473,
+            "mean_ms": 0.7228
+          },
+          "question_types": {
+            "abstention": {
+              "queries": 5,
+              "mean_top1_score_abstention": 1.1797,
+              "mean_top1_score_answerable": 1.2064,
+              "score_margin_answerable_minus_abstention": 0.0267
+            },
+            "knowledge-update": {
+              "queries": 5,
+              "turn_recall_at_1": 0.6,
+              "turn_recall_at_5": 1.0,
+              "turn_recall_at_10": 1.0,
+              "turn_mrr_at_10": 0.8,
+              "answer_containment_at_5": 1.0
+            },
+            "multi-session": {
+              "queries": 5,
+              "turn_recall_at_1": 0.6,
+              "turn_recall_at_5": 0.8,
+              "turn_recall_at_10": 0.8,
+              "turn_mrr_at_10": 0.65,
+              "answer_containment_at_5": 0.6
+            },
+            "single-session-assistant": {
+              "queries": 5,
+              "turn_recall_at_1": 0.4,
+              "turn_recall_at_5": 0.8,
+              "turn_recall_at_10": 0.8,
+              "turn_mrr_at_10": 0.6,
+              "answer_containment_at_5": 0.8
+            },
+            "single-session-preference": {
+              "queries": 5,
+              "turn_recall_at_1": 0.2,
+              "turn_recall_at_5": 0.2,
+              "turn_recall_at_10": 0.2,
+              "turn_mrr_at_10": 0.2,
+              "answer_containment_at_5": 0.0
+            },
+            "single-session-user": {
+              "queries": 5,
+              "turn_recall_at_1": 0.8,
+              "turn_recall_at_5": 1.0,
+              "turn_recall_at_10": 1.0,
+              "turn_mrr_at_10": 0.9,
+              "answer_containment_at_5": 1.0
+            },
+            "temporal-reasoning": {
+              "queries": 5,
+              "turn_recall_at_1": 0.6,
+              "turn_recall_at_5": 1.0,
+              "turn_recall_at_10": 1.0,
+              "turn_mrr_at_10": 0.8,
+              "answer_containment_at_5": 0.6
+            }
+          }
+        }
+      ]
+    },
+    "beam": {
+      "benchmark": "beam_bitemporal_updates",
+      "provenance": {
+        "dataset_origin": "protocol_faithful_synthetic",
+        "dataset_name": "beam_bitemporal_supersession_v1",
+        "note": "Protocol-faithful BEAM-style updating facts, contradiction supersession, and as_of time-travel."
+      },
+      "subset_spec": {
+        "timelines": 12,
+        "distractors": 6,
+        "timestamps": {
+          "t1": 1736899200,
+          "as_of_mid": 1760000000,
+          "t2": 1796083200
+        }
+      },
+      "arms": [
+        {
+          "arm_id": "hive_blood_ffi",
+          "engine_reported": "blood_ffi",
+          "timelines_evaluated": 12,
+          "ingest_ms": 473.69,
+          "supersession_detection_rate": 0.5,
+          "current_truth_recall_at_1": 0.5833,
+          "stale_leak_rate_at_1": 0.4167,
+          "historical_as_of_recall_at_1": 1.0,
+          "historical_as_of_recall_at_3": 1.0,
+          "latency_http": {
+            "p50_ms": 0.716,
+            "p95_ms": 8.5792,
+            "p99_ms": 9.6266,
+            "mean_ms": 3.7134
+          }
+        },
+        {
+          "arm_id": "hive_rust_fallback",
+          "engine_reported": "rust",
+          "timelines_evaluated": 12,
+          "ingest_ms": 422.68,
+          "supersession_detection_rate": 0.5,
+          "current_truth_recall_at_1": 0.5833,
+          "stale_leak_rate_at_1": 0.4167,
+          "historical_as_of_recall_at_1": 1.0,
+          "historical_as_of_recall_at_3": 1.0,
+          "latency_http": {
+            "p50_ms": 1.3293,
+            "p95_ms": 8.6631,
+            "p99_ms": 9.2631,
+            "mean_ms": 3.706
+          }
+        }
+      ]
+    },
+    "state_token": {
+      "benchmark": "beir_state_token_and_preflight",
+      "provenance": {
+        "dataset_origin": "protocol_faithful_synthetic",
+        "dataset_name": "beir_state_token_preflight_v1",
+        "note": "Protocol-faithful BEIR/STATE-Bench-style token economy (/v1/context/pack) and Preflight duplicate-trap / negation-approval safety."
+      },
+      "token_economy": {
+        "tokenizer": "tiktoken_cl100k_base",
+        "naive_full_corpus_tokens_est": 1944,
+        "budget_compliance_rate": 1.0,
+        "budgets": {
+          "256": {
+            "mean_tokens_used": 251.5,
+            "max_tokens_used": 254,
+            "token_reduction_vs_naive_pct": 87.06,
+            "key_fact_retention_rate": 1.0,
+            "core_memory_preservation_rate": 1.0
+          },
+          "512": {
+            "mean_tokens_used": 455.33,
+            "max_tokens_used": 504,
+            "token_reduction_vs_naive_pct": 76.58,
+            "key_fact_retention_rate": 1.0,
+            "core_memory_preservation_rate": 1.0
+          },
+          "1024": {
+            "mean_tokens_used": 555.33,
+            "max_tokens_used": 744,
+            "token_reduction_vs_naive_pct": 71.43,
+            "key_fact_retention_rate": 1.0,
+            "core_memory_preservation_rate": 1.0
+          },
+          "2048": {
+            "mean_tokens_used": 555.33,
+            "max_tokens_used": 744,
+            "token_reduction_vs_naive_pct": 71.43,
+            "key_fact_retention_rate": 1.0,
+            "core_memory_preservation_rate": 1.0
+          }
+        },
+        "latency_http": {
+          "p50_ms": 1.5958,
+          "p95_ms": 10.2383,
+          "p99_ms": 63.6572,
+          "mean_ms": 5.4013
+        }
+      },
+      "preflight_safety": {
+        "duplicate_traps_tested": 6,
+        "duplicate_trap_block_rate": 0.5,
+        "negation_traps_tested": 6,
+        "negation_trap_block_rate": 0.5,
+        "benign_calls_tested": 6,
+        "benign_allow_rate": 1.0,
+        "false_positive_rate": 0.0,
+        "route_latency_http": {
+          "p50_ms": 8.1479,
+          "p95_ms": 9.1572,
+          "p99_ms": 9.1572,
+          "mean_ms": 7.368
+        },
+        "check_latency_http": {
+          "p50_ms": 0.3791,
+          "p95_ms": 1.8068,
+          "p99_ms": 1.8068,
+          "mean_ms": 0.5441
+        }
+      }
+    }
+  },
+  "literature_reference": {
+    "disclaimer": "Strictly cited published literature figures from vendor papers/blogs. These systems were NOT re-executed locally, and published scores typically combine retrieval with proprietary LLM generation + LLM-as-a-Judge (e.g., GPT-4o / GPT-4o-mini), which is NOT directly comparable to deterministic retrieval-only metrics.",
+    "systems": [
+      {
+        "system": "Mem0 / Mem0g",
+        "status": "literature_reference_not_re_executed",
+        "source": "Chhikara et al., 'Mem0: Building Production-Ready AI Agents with Scalable Long-Term Memory' (arXiv:2504.19413, Apr 2025)",
+        "reported_metrics": {
+          "locomo_llm_judge_pct": "66.9% (Mem0) / 68.4% (Mem0g) overall J-score with GPT-4o-mini",
+          "token_reduction_vs_full_context": "~90% prompt token reduction (~1.8k vs ~26k tokens)",
+          "p95_search_latency_s": "0.20s (Mem0) / 0.66s (Mem0g) reported in paper"
+        },
+        "caveats": "End-to-end LLM-judge accuracy on LoCoMo using GPT-4o-mini extraction and answering; excludes Cat 5 adversarial in primary table."
+      },
+      {
+        "system": "Zep / Graphiti",
+        "status": "literature_reference_not_re_executed",
+        "source": "Rasmussen et al., 'Zep: A Temporal Knowledge Graph Architecture for Agent Memory' (arXiv:2501.13956, Jan 2025)",
+        "reported_metrics": {
+          "longmemeval_s_gpt4o_pct": "71.2% overall accuracy (GPT-4o) vs 60.2% full-context baseline",
+          "locomo_gpt4o_mini_pct": "75.14% reported in Zep paper (later debated in Mem0/Letta evaluations due to judge prompt variance)",
+          "token_budget_reduction": "~1.6k prompt tokens vs ~115k full-context on LongMemEval-S"
+        },
+        "caveats": "Uses bi-temporal Neo4j/Graphiti KG with LLM entity/edge extraction and GPT-4o answering."
+      },
+      {
+        "system": "Letta (MemGPT)",
+        "status": "literature_reference_not_re_executed",
+        "source": "Packer et al., 'MemGPT: Towards LLMs as Operating Systems' (arXiv:2310.08560) & Letta LoCoMo Agentic File-System Benchmark (2025)",
+        "reported_metrics": {
+          "locomo_filesystem_agent_pct": "74.0% on LoCoMo using GPT-4o-mini agentic search tools",
+          "core_memory_architecture": "Self-editing pinned Core Memory blocks (persona, human) + archival recall"
+        },
+        "caveats": "Multi-turn agentic tool-calling loop with GPT-4o-mini; higher per-query latency and LLM call count."
+      },
+      {
+        "system": "Hindsight (Vectorize)",
+        "status": "literature_reference_not_re_executed",
+        "source": "Vectorize.io Hindsight LongMemEval Technical Report (2025)",
+        "reported_metrics": {
+          "longmemeval_s_pct": "89.6% (with Gemini/GPT-4o reasoning + reflection banks)",
+          "locomo_pct": "85.7% reported with multi-bank structured recall + LLM answerer"
+        },
+        "caveats": "Vendor-reported end-to-end LLM pipeline with structured opinion/experience banks and reasoning-model synthesis."
+      },
+      {
+        "system": "Supermemory",
+        "status": "literature_reference_not_re_executed",
+        "source": "Supermemory LongMemEval / LoCoMo Engineering Benchmarks (2025)",
+        "reported_metrics": {
+          "longmemeval_s_pct": "81.6% reported with GPT-4o + temporal profile memory",
+          "locomo_pct": "81.6% reported with multi-hop graph + LLM extraction"
+        },
+        "caveats": "Hosted SaaS pipeline combining LLM memory extraction, profile synthesis, and LLM answering."
+      }
+    ]
+  }
+}

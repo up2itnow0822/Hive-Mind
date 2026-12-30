@@ -429,14 +429,44 @@ label.check {
   overflow: hidden;
 }
 
-canvas#cortexCanvas {
+canvas#cortexCanvas, canvas#cortexWebglCanvas {
   width: 100%;
   height: 100%;
   display: block;
   cursor: grab;
 }
-canvas#cortexCanvas.dragging { cursor: grabbing; }
-canvas#cortexCanvas.hover-node { cursor: pointer; }
+canvas#cortexWebglCanvas { display: none; }
+canvas#cortexCanvas.dragging, canvas#cortexWebglCanvas.dragging { cursor: grabbing; }
+canvas#cortexCanvas.hover-node, canvas#cortexWebglCanvas.hover-node { cursor: pointer; }
+
+.psi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.psi-phase-card {
+  background: rgba(9, 15, 28, 0.9);
+  border: 1px solid rgba(34, 211, 238, 0.25);
+  border-radius: 10px;
+  padding: 9px 11px;
+  font-size: 0.74rem;
+}
+.budget-bar {
+  width: 100%;
+  height: 9px;
+  border-radius: 99px;
+  background: rgba(30, 41, 59, 0.85);
+  overflow: hidden;
+  margin: 6px 0;
+}
+.budget-fill {
+  display: block;
+  height: 100%;
+  width: 0%;
+  background: linear-gradient(90deg, var(--teal), var(--cyan), var(--accent));
+  transition: width 180ms ease;
+}
 
 .cortex-hud-tl {
   position: absolute;
