@@ -6,7 +6,9 @@ Owns the async Tokio + Axum HTTP/WebSocket daemon (`hived`), centralized governe
 ## Ownership
 - `crates/hive-node/src/main.rs` — CLI flags, daemon lifecycle, startup validation, offline `backup` subcommands.
 - `crates/hive-node/src/api.rs` — Core/commercial/federation REST + WebSocket (`/v1/events`) Axum router.
-- `crates/hive-node/src/cortex_api.rs` — Cortex & Self-Improve REST handlers (`/v1/graph/snapshot`, `/v1/graph/layout`, `/v1/vault/sync`, `/v1/vault/canvas`, `/v1/vault/bases`, `/v1/inbox`, `/v1/inbox/:id/decide`, `/v1/serendipity`, `/v1/recall/turbo`, `/v1/blood/status`, `/v1/self-improve/status`, `/v1/self-improve/cycle`).
+- `crates/hive-node/src/cortex_api.rs` — Cortex, Self-Improve & Phase 2 SOTA REST handlers (`/v1/graph/snapshot`, `/v1/graph/layout`, `/v1/vault/sync`, `/v1/vault/canvas`, `/v1/vault/bases`, `/v1/inbox`, `/v1/inbox/:id/decide`, `/v1/serendipity`, `/v1/recall/turbo`, `/v1/blood/status`, `/v1/self-improve/{status,cycle,archive,restore/:id}`, `/v1/ingest/conversation`, `/v1/core-memory`, `/v1/core-memory/:block`, `/v1/core-memory/:block/history`, `/v1/context/pack`).
+- `crates/hive-node/src/preflight_api.rs` — Native Hive Preflight REST handlers (`/v1/preflight/{route,check,record,inventory}`).
+- `crates/hive-node/src/embedders/` — Pooled remote embedder clients gated through `ModelEgressGuard` (`OutboundGate::RemoteModel` fail-closed `0 B` in `local_only`).
 - `crates/hive-node/src/enterprise_api.rs` — `enterprise_auth_middleware`, `route_required_permission()`, `/v1/enterprise/*`, and `/metrics`.
 - `crates/hive-node/src/egress.rs` — Centralized `GovernedHttpClient` enforcing granular federation consent, atomic revocation barriers, and pre-send SQLite audit logging.
 - `crates/hive-node/src/consolidator.rs` — Optional local Ollama Nurse-Bee sleep distillation.

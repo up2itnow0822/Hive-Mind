@@ -249,9 +249,9 @@ describe("HiveMcpServer Cortex tools & resources", () => {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   });
 
-  it("exposes all 34 tools (22 legacy + 12 Cortex/Self-Improve) and 5 resources with zero foreign branding", () => {
+  it("exposes all 47 tools (22 legacy + 12 Cortex/Self-Improve + 13 SOTA Phase 2) and 7 resources with zero foreign branding", () => {
     const toolNames = MCP_TOOLS.map((t) => t.name);
-    expect(toolNames).toHaveLength(34);
+    expect(toolNames).toHaveLength(47);
     for (const name of [...LEGACY_22_TOOLS, ...CORTEX_10_TOOLS]) {
       expect(toolNames).toContain(name);
     }
@@ -263,6 +263,8 @@ describe("HiveMcpServer Cortex tools & resources", () => {
       "hive://egress-audit",
       "hive://graph",
       "hive://inbox",
+      "hive://core-memory",
+      "hive://preflight",
     ]);
 
     const blob = JSON.stringify({ MCP_TOOLS, MCP_RESOURCES }).toLowerCase();

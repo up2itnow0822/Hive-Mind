@@ -18,6 +18,12 @@ import {
   readCortexResource,
 } from "./cortex.js";
 import {
+  dispatchSotaTool,
+  readSotaResource,
+  SOTA_MCP_RESOURCES,
+  SOTA_MCP_TOOLS,
+} from "./sota.js";
+import {
   buildSearchProviderFromEnv,
   ForagerCoordinator,
   LiveHttpFetcher,
@@ -364,6 +370,7 @@ export const MCP_TOOLS = [
     },
   },
   ...CORTEX_MCP_TOOLS,
+  ...SOTA_MCP_TOOLS,
 ] as const;
 
 export const MCP_RESOURCES = [
@@ -387,6 +394,7 @@ export const MCP_RESOURCES = [
     mimeType: "application/json",
   },
   ...CORTEX_MCP_RESOURCES,
+  ...SOTA_MCP_RESOURCES,
 ] as const;
 
 export class HiveMcpServer {
@@ -479,6 +487,8 @@ export class HiveMcpServer {
           }
           const cortexRes = await readCortexResource(this.client, uri);
           if (cortexRes) return { jsonrpc: "2.0", id, result: cortexRes };
+          const sotaRes = await readSotaResource(this.client, uri);
+          if (sotaRes) return { jsonrpc: "2.0", id, result: sotaRes };
           return {
             jsonrpc: "2.0",
             id,
@@ -806,6 +816,8 @@ export class HiveMcpServer {
       default: {
         const cortex = await dispatchCortexTool(this.client, name, args);
         if (cortex.handled) return cortex.data;
+        const sota = await dispatchSotaTool(this.client, name, args);
+        if (sota.handled) return sota.data;
         throw new Error(`Unknown MCP tool: ${name}`);
       }
     }

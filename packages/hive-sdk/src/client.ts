@@ -43,6 +43,27 @@ import {
   TurboRecallRequest,
   TurboRecallResponse,
 } from "./cortex.js";
+import { SotaApi } from "./sota.js";
+import {
+  ContextPackRequest,
+  ContextPackResponse,
+  CoreMemoryBlock,
+  CoreMemoryHistoryResponse,
+  CoreMemoryListResponse,
+  CoreMemoryPutRequest,
+  IngestConversationRequest,
+  IngestConversationResponse,
+  PreflightCheckRequest,
+  PreflightCheckResponse,
+  PreflightInventoryPutRequest,
+  PreflightInventoryResponse,
+  PreflightRecordRequest,
+  PreflightRecordResponse,
+  PreflightRouteRequest,
+  PreflightRouteResponse,
+  SelfImproveArchiveResponse,
+  SelfImproveRestoreResponse,
+} from "./sota-types.js";
 import {
   GraphLayoutRequest,
   GraphLayoutResponse,
@@ -95,6 +116,7 @@ export class HiveClient {
   private readonly tenantId?: string;
   private readonly timeoutMs: number;
   private readonly cortex: CortexApi;
+  private readonly sota: SotaApi;
 
   constructor(
     baseUrl = "http://127.0.0.1:7701",
@@ -105,6 +127,10 @@ export class HiveClient {
     this.tenantId = opts?.tenantId ?? process.env.HIVE_TENANT_ID;
     this.timeoutMs = opts?.timeoutMs ?? 15_000;
     this.cortex = new CortexApi({
+      requestJson: (p, i) => this.requestJson(p, i),
+      requestText: (p) => this.requestText(p),
+    });
+    this.sota = new SotaApi({
       requestJson: (p, i) => this.requestJson(p, i),
       requestText: (p) => this.requestText(p),
     });
@@ -804,4 +830,17 @@ export class HiveClient {
   bloodStatus(): Promise<BloodStatusResponse> { return this.cortex.bloodStatus(); }
   selfImproveStatus(): Promise<SelfImproveStatusResponse> { return this.cortex.selfImproveStatus(); }
   selfImproveCycle(req?: SelfImproveCycleRequest): Promise<SelfImproveCycleResponse> { return this.cortex.selfImproveCycle(req); }
+  ingestConversation(req: IngestConversationRequest): Promise<IngestConversationResponse> { return this.sota.ingestConversation(req); }
+  coreMemoryList(): Promise<CoreMemoryListResponse> { return this.sota.coreMemoryList(); }
+  coreMemoryGet(block: string): Promise<CoreMemoryBlock> { return this.sota.coreMemoryGet(block); }
+  coreMemoryPut(block: string, req: CoreMemoryPutRequest): Promise<CoreMemoryBlock> { return this.sota.coreMemoryPut(block, req); }
+  coreMemoryHistory(block: string): Promise<CoreMemoryHistoryResponse> { return this.sota.coreMemoryHistory(block); }
+  contextPack(req: ContextPackRequest): Promise<ContextPackResponse> { return this.sota.contextPack(req); }
+  preflightRoute(req: PreflightRouteRequest): Promise<PreflightRouteResponse> { return this.sota.preflightRoute(req); }
+  preflightCheck(req: PreflightCheckRequest): Promise<PreflightCheckResponse> { return this.sota.preflightCheck(req); }
+  preflightRecord(req: PreflightRecordRequest): Promise<PreflightRecordResponse> { return this.sota.preflightRecord(req); }
+  preflightInventoryGet(): Promise<PreflightInventoryResponse> { return this.sota.preflightInventoryGet(); }
+  preflightInventoryPut(req: PreflightInventoryPutRequest): Promise<PreflightInventoryResponse> { return this.sota.preflightInventoryPut(req); }
+  selfImproveArchive(): Promise<SelfImproveArchiveResponse> { return this.sota.selfImproveArchive(); }
+  selfImproveRestore(id: string): Promise<SelfImproveRestoreResponse> { return this.sota.selfImproveRestore(id); }
 }

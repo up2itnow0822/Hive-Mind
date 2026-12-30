@@ -131,6 +131,7 @@ export type TurboRecallResponse = z.infer<typeof TurboRecallResponseSchema>;
 
 export const BloodStatsSchema = z.object({
   requests: z.number().int().nonnegative(),
+  ffi_calls: z.number().int().nonnegative().optional(),
   reranks: z.number().int().nonnegative(),
   batch_cosine_i8: z.number().int().nonnegative(),
   batch_hamming: z.number().int().nonnegative(),
@@ -146,6 +147,8 @@ export type BloodStats = z.infer<typeof BloodStatsSchema>;
 export const BloodStatusResponseSchema = z.object({
   enabled: z.boolean(),
   active_backend: z.string(),
+  ffi_version: z.number().int().nonnegative().nullable().optional(),
+  ffi_calls: z.number().int().nonnegative().optional(),
   engine: z.string(),
   engine_version: z.string(),
   protocol: z.string(),

@@ -45,6 +45,8 @@ fn make_ingest(
             is_inferred: false,
         }),
         tenant_id: Some(tenant.to_string()),
+        valid_from: None,
+        valid_to: None,
     }
 }
 
@@ -975,6 +977,10 @@ fn v201_security_hardening_regression_suite() {
             edge_type: EdgeType::Associates,
             weight: 0.9,
             updated_at: now,
+            valid_from: None,
+            valid_to: None,
+            recorded_at: now,
+            invalidated_at: None,
         });
         edge_bundle.bundle_sha256 = hive_core::compute_portable_bundle_sha256(
             &edge_bundle.engrams,

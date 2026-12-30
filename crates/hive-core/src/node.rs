@@ -136,6 +136,10 @@ pub struct IngestRequest {
     pub provenance: Option<ProvenanceInput>,
     #[serde(default)]
     pub tenant_id: Option<String>,
+    #[serde(default)]
+    pub valid_from: Option<i64>,
+    #[serde(default)]
+    pub valid_to: Option<i64>,
 }
 
 impl Default for IngestRequest {
@@ -151,6 +155,8 @@ impl Default for IngestRequest {
             source_peer: None,
             provenance: None,
             tenant_id: None,
+            valid_from: None,
+            valid_to: None,
         }
     }
 }
@@ -209,6 +215,10 @@ pub struct HiveNode {
     pub cortex_inbox: HashMap<String, crate::inbox::InboxItem>,
     /// PSI-first + Governed L1-L2 RSI self-improvement state & 3x reuse escalation tracker.
     pub self_improve: crate::self_improve::SelfImproveState,
+    /// Always-in-context versioned Core Memory Blocks (`(tenant_id, block) -> CoreMemoryBlock`).
+    pub core_memory: HashMap<(String, String), crate::context_compiler::CoreMemoryBlock>,
+    /// Append-only history for Core Memory Blocks (`(tenant_id, block) -> Vec<CoreMemoryHistoryEntry>`).
+    pub core_memory_history: HashMap<(String, String), Vec<crate::context_compiler::CoreMemoryHistoryEntry>>,
 
     pub tier_policy: TierEvolutionPolicy,
     pub stigmergy: StigmergyField,
@@ -286,6 +296,8 @@ impl HiveNode {
             turbo_index: crate::turbo_index::TurboIndex::new(embed_dim),
             cortex_inbox: HashMap::new(),
             self_improve: crate::self_improve::SelfImproveState::default(),
+            core_memory: HashMap::new(),
+            core_memory_history: HashMap::new(),
             tier_policy: TierEvolutionPolicy::default(),
             stigmergy: StigmergyField::default(),
             controller: HomeostaticController::default(),
@@ -662,7 +674,10 @@ impl HiveNode {
         }
         node.self_improve.cycles = store.load_self_improve_cycles()?;
         node.self_improve.reuse_counts = store.load_reuse_tracker()?;
-        node.self_improve.undo_archive = store.load_self_improve_undo()?;
+        node.self_improve.undo_archive = crate::self_improve::load_undo_archives_from_store(&store)?;
+        let (cm_blocks, cm_hist) = crate::context_compiler::load_core_memory_from_store(&store)?;
+        node.core_memory = cm_blocks;
+        node.core_memory_history = cm_hist;
         node.store = Some(store);
         node.hydrate_enterprise_state()?;
         // Crash-recovery convergence: ensure any previously recorded revoked source has its
@@ -950,6 +965,9 @@ impl HiveNode {
         actor.provenance = provenance;
         actor.tenant_id = tenant_id.clone();
         actor.ingested_by = ingested_by.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        actor.valid_from = req.valid_from;
+        actor.valid_to = req.valid_to;
+        actor.recorded_at = actor.created_at;
 
         let max_deg = self.controller.profile.max_out_degree;
         for parent_id in actor.provenance.derived_from_ids.clone() {
@@ -1060,8 +1078,18 @@ impl HiveNode {
                         && !existing.tier_locked
                         && existing.superseded_by.is_none()
                     {
+                        let cutoff = actor.valid_from.unwrap_or(actor.created_at);
+                        let inv_ts = now_unix_secs().max(cutoff);
                         existing.superseded_by = Some(id.clone());
+                        existing.valid_to = Some(cutoff);
+                        existing.invalidated_at = Some(inv_ts);
                         existing.q_value = existing.q_value.min(0.25);
+                        for ed in &mut existing.edges {
+                            if ed.edge_type != EdgeType::Contradicts && ed.invalidated_at.is_none() {
+                                ed.valid_to = Some(cutoff);
+                                ed.invalidated_at = Some(inv_ts);
+                            }
+                        }
                     }
                     if let Some(store) = &self.store {
                         store.upsert_engram(existing)?;
@@ -2185,6 +2213,8 @@ impl HiveNode {
                         is_inferred: false,
                     }),
                     tenant_id: Some(target_tid.clone()),
+                    valid_from: None,
+                    valid_to: None,
                 },
                 ingested_by.clone(),
             )?;
@@ -2472,6 +2502,8 @@ impl HiveNode {
                     is_inferred: true,
                 }),
                 tenant_id: Some(candidates[i].5.clone()),
+                valid_from: None,
+                valid_to: None,
             })?;
             for &idx in &cluster_idx {
                 let src_id = &candidates[idx].0;
@@ -3216,6 +3248,8 @@ impl HiveNode {
                     is_inferred: false,
                 }),
                 tenant_id: tenant_id.map(str::to_string),
+                valid_from: None,
+                valid_to: None,
             })?;
             let mut needs_persist = false;
             if let Some(subj) = ingested_by {
@@ -3288,6 +3322,8 @@ impl HiveNode {
                     is_inferred: false,
                 }),
                 tenant_id: tenant_id.map(str::to_string),
+                valid_from: None,
+                valid_to: None,
             })?;
             if let Some(subj) = ingested_by {
                 if let Some(stored) = self.engrams.get_mut(&actor.id) {

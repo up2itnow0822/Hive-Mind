@@ -2,27 +2,17 @@ use std::collections::HashMap;
 
 use crate::engram::EngramActor;
 use crate::node::HiveNode;
-use crate::types::{EdgeType, MemoryTier};
+use crate::types::{now_unix_secs, EdgeType, MemoryTier};
 
 pub(crate) fn is_engram_eligible(
     actor: &EngramActor,
     tenant_scope: Option<&str>,
     as_of: Option<i64>,
 ) -> bool {
-    if tenant_scope.is_some_and(|tid| actor.tenant_id != tid) || actor.provenance.revoked {
+    if tenant_scope.is_some_and(|tid| actor.tenant_id != tid) {
         return false;
     }
-    if let Some(t) = as_of {
-        actor.created_at <= t
-            && !actor.deleted_at.is_some_and(|d| d <= t)
-            && !actor.quarantined
-    } else {
-        actor.is_active
-            && actor.deleted_at.is_none()
-            && !actor.quarantined
-            && actor.superseded_by.is_none()
-            && actor.tier != MemoryTier::Archived
-    }
+    actor.is_valid_at(as_of, now_unix_secs())
 }
 
 fn edge_transition_weight(node: &HiveNode, u: &str, target: &str, et: EdgeType, weight: f32) -> f64 {
@@ -74,6 +64,7 @@ pub fn run_personalized_pagerank(
         return (HashMap::new(), HashMap::new());
     }
 
+    let now = now_unix_secs();
     let mut adj: Vec<Vec<(usize, f64)>> = vec![Vec::new(); idx_to_id.len()];
     for hop in 1..=2 {
         let mut next_frontier = Vec::new();
@@ -82,7 +73,7 @@ pub fn run_personalized_pagerank(
             let Some(actor) = node.engrams.get(&u_id) else { continue };
             let mut edges_out = Vec::new();
             for ed in &actor.edges {
-                if ed.edge_type == EdgeType::Contradicts {
+                if ed.edge_type == EdgeType::Contradicts || !ed.is_valid_at(as_of, now) {
                     continue;
                 }
                 if !node
@@ -122,7 +113,7 @@ pub fn run_personalized_pagerank(
         let u_id = &idx_to_id[u_idx];
         let Some(actor) = node.engrams.get(u_id) else { continue };
         for ed in &actor.edges {
-            if ed.edge_type == EdgeType::Contradicts {
+            if ed.edge_type == EdgeType::Contradicts || !ed.is_valid_at(as_of, now) {
                 continue;
             }
             if let Some(&v_idx) = id_to_idx.get(&ed.target_id) {
@@ -223,6 +214,7 @@ pub(crate) fn compute_bridge_bonuses(
     seeds: &[(String, f64)],
     ppr_map: &HashMap<String, f64>,
     _ppr_hops: &HashMap<String, i64>,
+    as_of: Option<i64>,
 ) -> HashMap<String, f64> {
     let mut bonuses = HashMap::new();
     let Some((seed_id, seed_score)) = seeds.first() else {
@@ -231,16 +223,21 @@ pub(crate) fn compute_bridge_bonuses(
     if *seed_score < 0.62 {
         return bonuses;
     }
-    let seed_decay = 1.0_f64;
     let Some(seed_actor) = node.engrams.get(seed_id) else {
         return bonuses;
     };
+    let now = now_unix_secs();
+    // If the seed itself is already an authoritative Perm node, damp outgoing 2-hop boosts
+    // so direct single-hop queries against authoritative targets are not crowded out.
+    let seed_decay = if seed_actor.tier == MemoryTier::Perm { 0.35 } else { 1.0 };
     let mut hop1_strength: HashMap<String, f64> = HashMap::new();
     for ed in &seed_actor.edges {
-        if !matches!(
-            ed.edge_type,
-            EdgeType::Causes | EdgeType::Refines | EdgeType::DerivedFrom | EdgeType::Shortcut
-        ) {
+        if !ed.is_valid_at(as_of, now)
+            || !matches!(
+                ed.edge_type,
+                EdgeType::Causes | EdgeType::Refines | EdgeType::DerivedFrom | EdgeType::Shortcut
+            )
+        {
             continue;
         }
         let pher = node.stigmergy.edge_strength(seed_id, &ed.target_id) as f64;
@@ -254,6 +251,9 @@ pub(crate) fn compute_bridge_bonuses(
         let Some(h1_actor) = node.engrams.get(h1_id) else {
             continue;
         };
+        if !h1_actor.is_valid_at(as_of, now) {
+            continue;
+        }
         let ppr1 = ppr_map.get(h1_id).copied().unwrap_or(0.0);
         if ppr1 > 0.05 && matches!(h1_actor.tier, MemoryTier::Perm | MemoryTier::Long) {
             let tier_m = if h1_actor.tier == MemoryTier::Perm { 1.0 } else { 0.85 };
@@ -264,10 +264,12 @@ pub(crate) fn compute_bridge_bonuses(
                 .or_insert(b1);
         }
         for ed2 in &h1_actor.edges {
-            if !matches!(
-                ed2.edge_type,
-                EdgeType::Causes | EdgeType::Refines | EdgeType::DerivedFrom | EdgeType::Shortcut
-            ) {
+            if !ed2.is_valid_at(as_of, now)
+                || !matches!(
+                    ed2.edge_type,
+                    EdgeType::Causes | EdgeType::Refines | EdgeType::DerivedFrom | EdgeType::Shortcut
+                )
+            {
                 continue;
             }
             let h2_id = &ed2.target_id;
@@ -277,16 +279,19 @@ pub(crate) fn compute_bridge_bonuses(
             let Some(h2_actor) = node.engrams.get(h2_id) else {
                 continue;
             };
+            if !h2_actor.is_valid_at(as_of, now) {
+                continue;
+            }
             let pher2 = node.stigmergy.edge_strength(h1_id, h2_id) as f64;
             let s2 = (ed2.weight as f64).clamp(0.2, 1.0) * (1.0 + pher2.min(2.5) * 0.45);
             let ppr2 = ppr_map.get(h2_id).copied().unwrap_or(0.0).max(0.55);
-            let tier_m = match h2_actor.tier {
-                MemoryTier::Perm => 1.35,
-                MemoryTier::Long => 1.05,
-                _ => 0.65,
+            let (tier_m, cap) = match h2_actor.tier {
+                MemoryTier::Perm => (1.35, 1.35),
+                MemoryTier::Long => (1.05, 0.90),
+                _ => (0.65, 0.55),
             };
             let q_m = 0.65 + 0.35 * (h2_actor.q_value as f64).clamp(0.0, 1.0);
-            let bonus = ((s1 * s2).sqrt() * ppr2 * tier_m * q_m * 1.15 * seed_decay).min(1.45);
+            let bonus = ((s1 * s2).sqrt() * ppr2 * tier_m * q_m * 1.15 * seed_decay).min(cap);
             bonuses
                 .entry(h2_id.clone())
                 .and_modify(|v: &mut f64| *v = v.max(bonus))
@@ -294,4 +299,52 @@ pub(crate) fn compute_bridge_bonuses(
         }
     }
     bonuses
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::blood_bridge::BloodBridge;
+    use crate::node::{HiveNode, IngestRequest};
+    use crate::turbo_index::{execute_turbo_recall, TurboRecallRequest};
+    use crate::types::{EdgeType, MemoryKind, MemoryTier};
+
+    #[test]
+    fn single_hop_perm_causal_anchor_is_not_crowded_out_by_two_hop_descendant() {
+        let mut node = HiveNode::new_in_memory("ppr-single-hop-guard");
+        let a = node.ingest(IngestRequest {
+            content: "Authoritative PostgreSQL autovacuum freeze threshold tuning guide".into(),
+            kind: MemoryKind::Procedural,
+            tier: MemoryTier::Perm,
+            importance: 10,
+            ..Default::default()
+        }).unwrap();
+        let b = node.ingest(IngestRequest {
+            content: "Reduced dead tuple table bloat across analytics partitions".into(),
+            kind: MemoryKind::Fact,
+            tier: MemoryTier::Long,
+            ..Default::default()
+        }).unwrap();
+        let c = node.ingest(IngestRequest {
+            content: "Quarterly cloud storage billing savings summary report".into(),
+            kind: MemoryKind::Insight,
+            tier: MemoryTier::Perm,
+            importance: 10,
+            ..Default::default()
+        }).unwrap();
+        node.link_engrams(&a.id, &b.id, EdgeType::Causes, 0.95).unwrap();
+        node.link_engrams(&b.id, &c.id, EdgeType::Refines, 0.95).unwrap();
+
+        let bridge = BloodBridge::discover(None).with_ffi_enabled(false);
+        let resp = execute_turbo_recall(
+            &node,
+            &bridge,
+            Some("default"),
+            &TurboRecallRequest {
+                query_text: "PostgreSQL autovacuum freeze threshold tuning guide".into(),
+                top_k: 3,
+                ..Default::default()
+            },
+        );
+        assert_eq!(resp.hits[0].engram_id, a.id);
+    }
 }

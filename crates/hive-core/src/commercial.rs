@@ -1030,6 +1030,8 @@ impl HiveNode {
                         is_inferred: true,
                     }),
                     tenant_id: Some(existing.tenant_id.clone()),
+                    valid_from: None,
+                    valid_to: None,
                 })?;
                 if let Some(subj) = ingested_by {
                     merged_actor.ingested_by = Some(subj.to_string());
@@ -4010,12 +4012,20 @@ mod tests {
                     edge_type: EdgeType::Associates,
                     weight: 0.03, // Below normal 0.08 pruning threshold!
                     updated_at: historical_ts,
+                    valid_from: None,
+                    valid_to: None,
+                    recorded_at: historical_ts,
+                    invalidated_at: None,
                 },
                 EngramEdge {
                     target_id: e2.id.clone(),
                     edge_type: EdgeType::Causes,
                     weight: 0.77,
                     updated_at: historical_ts + 55,
+                    valid_from: None,
+                    valid_to: None,
+                    recorded_at: historical_ts + 55,
+                    invalidated_at: None,
                 },
             ];
             a1.clone()
@@ -4336,6 +4346,10 @@ mod tests {
                 edge_type: EdgeType::Causes,
                 weight: 0.03125_f32,
                 updated_at: ts,
+                valid_from: None,
+                valid_to: None,
+                recorded_at: ts,
+                invalidated_at: None,
             });
             let snap = a1.clone();
             src.store_ref().unwrap().upsert_engram(&snap).unwrap();
@@ -4348,6 +4362,10 @@ mod tests {
                 edge_type: EdgeType::Shortcut,
                 weight: 0.625_f32,
                 updated_at: ts + 9,
+                valid_from: None,
+                valid_to: None,
+                recorded_at: ts + 9,
+                invalidated_at: None,
             });
             let snap = a3.clone();
             src.store_ref().unwrap().upsert_engram(&snap).unwrap();
@@ -4937,6 +4955,10 @@ mod tests {
                     edge_type: et,
                     weight: wt,
                     updated_at: ts,
+                    valid_from: None,
+                    valid_to: None,
+                    recorded_at: ts,
+                    invalidated_at: None,
                 });
             }
             let snap = act.clone();

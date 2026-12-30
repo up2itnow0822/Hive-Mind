@@ -8,6 +8,7 @@ Owns the REA-backed reverse-engineering dossiers, compact evidence summary, Anvi
 - `docs/reverse-engineering/mapme-dossier.md` — REA evidence dossier covering hybrid scoring, vault conventions, review inbox, serendipity bridges, and credential scanning.
 - `docs/reverse-engineering/obsidian-force-graph-dossier.md` — REA evidence dossier covering JSON Canvas 1.0, Obsidian Bases (`.base`), `d3-force` Barnes-Hut math, and `force-graph` Canvas rendering architecture.
 - `docs/reverse-engineering/rea-evidence-summary.json` — Compact digest/count/ID manifest referencing raw REA dumps kept outside Git.
+- `docs/reverse-engineering/sota-phase-contracts.md` — Frozen Phase 1–3 contracts (Blood C-ABI staticlib FFI, bi-temporal KG, conversation extraction, Core Memory/Context Compiler, Preflight, PSI/RSI archive/restore, SQLite `v2.2.0_sota`).
 - `docs/reverse-engineering/preflight-evaluation.md` — Evidence-backed evaluation and Rust + Blood integration blueprint comparing Preflight against Hive Mind Cortex.
 - `docs/reverse-engineering/anvil-audit-guide.md` — Runnable Anvil quality, security, and UAT audit commands.
 

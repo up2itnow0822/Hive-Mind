@@ -9,8 +9,9 @@ Owns the core Rust library for HIVE MIND: virtual micro-actor memories (`EngramA
 - Security, immune & federation: `security.rs`, `vaccine.rs`, `taxii.rs`, `federation.rs`.
 - Commercial P1 governance: `commercial.rs`, `contradiction.rs`, `migrate.rs`.
 - Enterprise v2.0.x: `enterprise_types.rs`, `enterprise_store.rs`, `enterprise.rs`, `enterprise_p2.rs`.
-- Cortex & Self-Improve extensions: `turbo_index/`, `blood_bridge/`, `graph_layout/`, `vault/`, `inbox/`, `serendipity/`, `self_improve/`, `credential_guard.rs`.
-- **PSI-first + L1–L2 RSI:** `self_improve/` runs PSI 4 phases before RSI L1–L2 sandbox review, persists `self_improve_cycles` / `reuse_tracker`, and fails closed (`403`) on `rsi_level >= 3`, `weight_rewrite`, `aide_squared`, `live_production`, `wallet`, or `credentials` without `explicit_go == true` and finite `cost_cap_usd > 0`.
+- Cortex, Self-Improve & Phase 2 SOTA extensions: `turbo_index/`, `blood_bridge/` (zero-copy `libhive_blood_engine.a` FFI + `ndjson-v1`/Rust fallback), `graph_layout/`, `vault/` (sync `[[wikilinks]]`, lossless `vault_rel_path` round-trip, `notify` watcher), `inbox/`, `serendipity/`, `self_improve/` (archive + restore), `extractor/`, `context_compiler/`, `preflight/` (`PF-1..PF-10`), `credential_guard.rs`, `neural_embed.rs`, `neural_cache.rs`.
+- **PSI-first + L1–L2 RSI:** `self_improve/` runs PSI 4 phases before RSI L1–L2 sandbox review, persists `self_improve_cycles` / `reuse_tracker` / `self_improve_undo_archives`, and fails closed (`403`) on `rsi_level >= 3`, `weight_rewrite`, `aide_squared`, `live_production`, `wallet`, or `credentials` without `explicit_go == true` and finite `cost_cap_usd > 0`.
+- **Bi-temporal & Preflight invariants:** Preserve `valid_from`/`valid_to`/`recorded_at`/`invalidated_at` across `as_of` queries; keep Preflight fail-closed on critical rules, `credential_guard`-validated (`key_ref` vault pointers only), and scoped to `(session_id, turn_sha256, action_kind, target_service, max_cost_usd)`.
 
 ## Local Contracts
 - **Privacy & federation defaults:** `PrivacyTier::LocalOnly`, `QueryPacket.include_peers = false`, `FederationMode::LocalOnly`, `strip_query_metadata = true`. Raw per-memory embeddings never leave the node.

@@ -202,8 +202,18 @@ pub fn route_required_permission(method: &Method, path: &str) -> Option<Enterpri
         | (Method::GET, "/v1/vault/bases")
         | (Method::GET, "/v1/inbox")
         | (Method::GET, "/v1/serendipity")
-        | (Method::GET, "/v1/self-improve/status") => Some(EngramRead),
+        | (Method::GET, "/v1/self-improve/status")
+        | (Method::GET, "/v1/self-improve/archive")
+        | (Method::GET, "/v1/core-memory")
+        | (Method::POST, "/v1/context/pack")
+        | (Method::POST, "/v1/preflight/route")
+        | (Method::POST, "/v1/preflight/check")
+        | (Method::GET, "/v1/preflight/inventory") => Some(EngramRead),
         (Method::POST, "/v1/ingest")
+        | (Method::POST, "/v1/ingest/conversation")
+        | (Method::PUT, "/v1/core-memory")
+        | (Method::POST, "/v1/preflight/record")
+        | (Method::PUT, "/v1/preflight/inventory")
         | (Method::POST, "/v1/link")
         | (Method::POST, "/v1/feedback")
         | (Method::POST, "/v1/forage/admit")
@@ -260,6 +270,27 @@ pub fn route_required_permission(method: &Method, path: &str) -> Option<Enterpri
                         || sub.ends_with("/hard-switch"))
                 {
                     return Some(EngramWrite);
+                }
+            }
+            if let Some(sub) = path.strip_prefix("/v1/core-memory/") {
+                if !sub.is_empty() && !sub.contains('/') {
+                    return match *method {
+                        Method::GET => Some(EngramRead),
+                        Method::PUT => Some(EngramWrite),
+                        _ => None,
+                    };
+                }
+                if let Some(blk) = sub.strip_suffix("/history") {
+                    if !blk.is_empty() && !blk.contains('/') && *method == Method::GET {
+                        return Some(EngramRead);
+                    }
+                }
+            }
+            if *method == Method::POST {
+                if let Some(id) = path.strip_prefix("/v1/self-improve/restore/") {
+                    if !id.is_empty() && !id.contains('/') {
+                        return Some(EngramWrite);
+                    }
                 }
             }
             if *method == Method::POST

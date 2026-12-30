@@ -1144,6 +1144,8 @@ fn bench_learning_analytics_k5(dir: &Path) -> EnterpriseLearningAnalyticsAuditRe
                     is_inferred: false,
                 }),
                 tenant_id: Some("org-learn".into()),
+                valid_from: None,
+                valid_to: None,
             })
             .unwrap();
         }
@@ -1172,6 +1174,8 @@ fn bench_learning_analytics_k5(dir: &Path) -> EnterpriseLearningAnalyticsAuditRe
                     is_inferred: false,
                 }),
                 tenant_id: Some("org-learn".into()),
+                valid_from: None,
+                valid_to: None,
             })
             .unwrap();
         }
@@ -1199,6 +1203,8 @@ fn bench_learning_analytics_k5(dir: &Path) -> EnterpriseLearningAnalyticsAuditRe
                 is_inferred: false,
             }),
             tenant_id: Some("org-learn".into()),
+            valid_from: None,
+            valid_to: None,
         })
         .unwrap();
         node.ingest(IngestRequest {
@@ -1221,6 +1227,8 @@ fn bench_learning_analytics_k5(dir: &Path) -> EnterpriseLearningAnalyticsAuditRe
                 is_inferred: false,
             }),
             tenant_id: Some("org-other".into()),
+            valid_from: None,
+            valid_to: None,
         })
         .unwrap();
     }

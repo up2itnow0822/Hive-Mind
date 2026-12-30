@@ -722,7 +722,21 @@ impl HiveStore {
         drop(conn);
         self.init_enterprise_schema()?;
         self.init_cortex_schema()?;
+        self.init_sota_schema()?;
         Ok(())
+    }
+
+    pub fn with_conn<F, T>(&self, f: F) -> HiveResult<T>
+    where
+        F: FnOnce(&mut Connection) -> HiveResult<T>,
+    {
+        let mut conn = self.lock_conn()?;
+        f(&mut conn)
+    }
+
+    fn init_sota_schema(&self) -> HiveResult<()> {
+        let mut conn = self.lock_conn()?;
+        crate::store_sota::init_sota_schema(&mut conn)
     }
 
     fn init_cortex_schema(&self) -> HiveResult<()> {
@@ -913,9 +927,10 @@ impl HiveStore {
                      id, payload_json, tier, is_active, updated_at,
                      kind, privacy_tier, quarantined, pinned, deleted_at,
                      revoked, superseded_by, source_id, source_type, author_agent, confidence, created_at,
-                     owner_migration_job_id, tenant_id
+                     owner_migration_job_id, tenant_id,
+                     valid_from, valid_to, recorded_at, invalidated_at, vault_rel_path
                  )
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)
                  ON CONFLICT(id) DO UPDATE SET
                    payload_json = excluded.payload_json,
                    tier = excluded.tier,
@@ -934,7 +949,12 @@ impl HiveStore {
                    confidence = excluded.confidence,
                    created_at = excluded.created_at,
                    owner_migration_job_id = excluded.owner_migration_job_id,
-                   tenant_id = excluded.tenant_id
+                   tenant_id = excluded.tenant_id,
+                   valid_from = excluded.valid_from,
+                   valid_to = excluded.valid_to,
+                   recorded_at = excluded.recorded_at,
+                   invalidated_at = excluded.invalidated_at,
+                   vault_rel_path = excluded.vault_rel_path
                  RETURNING rowid",
                 params![
                     actor.id,
@@ -955,7 +975,12 @@ impl HiveStore {
                     actor.q_value as f64,
                     actor.created_at,
                     actor.owner_migration_job_id,
-                    actor.tenant_id
+                    actor.tenant_id,
+                    actor.valid_from,
+                    actor.valid_to,
+                    actor.effective_recorded_at(),
+                    actor.invalidated_at,
+                    actor.vault_rel_path
                 ],
                 |r| r.get(0),
             )
@@ -998,9 +1023,10 @@ impl HiveStore {
                          id, payload_json, tier, is_active, updated_at,
                          kind, privacy_tier, quarantined, pinned, deleted_at,
                          revoked, superseded_by, source_id, source_type, author_agent, confidence, created_at,
-                         owner_migration_job_id, tenant_id
+                         owner_migration_job_id, tenant_id,
+                         valid_from, valid_to, recorded_at, invalidated_at, vault_rel_path
                      )
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)
                      ON CONFLICT(id) DO UPDATE SET
                        payload_json = excluded.payload_json,
                        tier = excluded.tier,
@@ -1019,7 +1045,12 @@ impl HiveStore {
                        confidence = excluded.confidence,
                        created_at = excluded.created_at,
                        owner_migration_job_id = excluded.owner_migration_job_id,
-                       tenant_id = excluded.tenant_id
+                       tenant_id = excluded.tenant_id,
+                       valid_from = excluded.valid_from,
+                       valid_to = excluded.valid_to,
+                       recorded_at = excluded.recorded_at,
+                       invalidated_at = excluded.invalidated_at,
+                       vault_rel_path = excluded.vault_rel_path
                      RETURNING rowid",
                 )
                 .map_err(|e| HiveError::Storage(e.to_string()))?;
@@ -1055,7 +1086,12 @@ impl HiveStore {
                             actor.q_value as f64,
                             actor.created_at,
                             actor.owner_migration_job_id,
-                            actor.tenant_id
+                            actor.tenant_id,
+                            actor.valid_from,
+                            actor.valid_to,
+                            actor.effective_recorded_at(),
+                            actor.invalidated_at,
+                            actor.vault_rel_path
                         ],
                         |r| r.get(0),
                     )
@@ -2100,9 +2136,10 @@ impl HiveStore {
                      id, payload_json, tier, is_active, updated_at,
                      kind, privacy_tier, quarantined, pinned, deleted_at,
                      revoked, superseded_by, source_id, source_type, author_agent, confidence, created_at,
-                     owner_migration_job_id, tenant_id
+                     owner_migration_job_id, tenant_id,
+                     valid_from, valid_to, recorded_at, invalidated_at, vault_rel_path
                  )
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)
                  ON CONFLICT(id) DO UPDATE SET
                    payload_json = excluded.payload_json,
                    tier = excluded.tier,
@@ -2121,7 +2158,12 @@ impl HiveStore {
                    confidence = excluded.confidence,
                    created_at = excluded.created_at,
                    owner_migration_job_id = excluded.owner_migration_job_id,
-                   tenant_id = excluded.tenant_id
+                   tenant_id = excluded.tenant_id,
+                   valid_from = excluded.valid_from,
+                   valid_to = excluded.valid_to,
+                   recorded_at = excluded.recorded_at,
+                   invalidated_at = excluded.invalidated_at,
+                   vault_rel_path = excluded.vault_rel_path
                  RETURNING rowid",
                 params![
                     actor.id,
@@ -2142,7 +2184,12 @@ impl HiveStore {
                     actor.q_value as f64,
                     actor.created_at,
                     actor.owner_migration_job_id,
-                    actor.tenant_id
+                    actor.tenant_id,
+                    actor.valid_from,
+                    actor.valid_to,
+                    actor.effective_recorded_at(),
+                    actor.invalidated_at,
+                    actor.vault_rel_path
                 ],
                 |r| r.get(0),
             )

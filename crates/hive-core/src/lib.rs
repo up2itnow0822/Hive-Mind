@@ -1,6 +1,7 @@
 pub mod backup;
 pub mod blood_bridge;
 pub mod commercial;
+pub mod context_compiler;
 pub mod contradiction;
 pub mod credential_guard;
 pub mod embeddings;
@@ -9,6 +10,7 @@ pub mod enterprise;
 pub mod enterprise_p2;
 pub mod enterprise_store;
 pub mod enterprise_types;
+pub mod extractor;
 pub mod federation;
 pub mod graph_layout;
 pub mod hnsw;
@@ -17,12 +19,14 @@ pub mod migrate;
 pub mod neural_cache;
 pub mod neural_embed;
 pub mod node;
+pub mod preflight;
 pub mod reconfig;
 pub mod security;
 pub mod self_improve;
 pub mod serendipity;
 pub mod stigmergy;
 pub mod store;
+pub mod store_sota;
 pub mod taxii;
 pub mod tiers;
 pub mod turbo_index;
@@ -122,12 +126,27 @@ pub use inbox::{
     decide_inbox_item, enqueue_inbox_item, list_inbox_items, InboxCounts, InboxDecideRequest,
     InboxDecideResponse, InboxError, InboxItem, InboxListQuery, InboxListResponse,
 };
+pub use context_compiler::{
+    count_tokens, get_core_memory_block, get_core_memory_history, list_core_memory_blocks,
+    pack_context, put_core_memory_block, truncate_to_token_budget, ContextPackRequest,
+    ContextPackResponse, ContextPackSections, CoreMemoryBlock, CoreMemoryError,
+    CoreMemoryHistoryEntry, CoreMemoryHistoryResponse, CoreMemoryListResponse,
+    CoreMemoryPutRequest, CANONICAL_CORE_BLOCKS, TOKENIZER_NAME,
+};
+pub use extractor::{
+    extract_deterministic_candidates, ingest_conversation_with_candidates, parse_iso_date_to_unix,
+    parse_slm_json_candidates, ConversationIngestRequest, ConversationIngestResponse,
+    ConversationTurn, ExtractedFactCandidate, ExtractionAction, ExtractionCounts,
+};
 pub use self_improve::{
-    build_reuse_candidates, evaluate_governance_gate, get_self_improve_status, normalize_task_key,
+    build_reuse_candidates, emit_reuse_skill_drafts, evaluate_governance_gate,
+    get_self_improve_status, list_self_improve_archive, load_undo_archives_from_store,
+    normalize_task_key, persist_undo_archive, restore_self_improve_archive,
     run_self_improve_cycle, PsiPhaseReport, ReuseCandidate, RsiReviewReport,
-    SelfImproveCycleRecord, SelfImproveCycleRequest, SelfImproveCycleResponse, SelfImproveState,
-    SelfImproveStatusResponse, UndoArchiveEntry, GO_REQUIRED_GATES, RSI_MAX_AUTONOMOUS_LEVEL,
-    SELF_IMPROVE_MODE,
+    SelfImproveArchiveResponse, SelfImproveCycleRecord, SelfImproveCycleRequest,
+    SelfImproveCycleResponse, SelfImproveRestoreResponse, SelfImproveState,
+    SelfImproveStatusResponse, UndoArchiveEntry, UndoArchiveItem, GO_REQUIRED_GATES,
+    RSI_MAX_AUTONOMOUS_LEVEL, SELF_IMPROVE_MODE,
 };
 pub use serendipity::{
     discover_serendipity_bridges, SerendipityBridge, SerendipityDiscoverRequest,

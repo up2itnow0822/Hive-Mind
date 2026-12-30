@@ -56,14 +56,54 @@ pub struct SelfImproveCycleRecord {
     pub note: Option<String>,
 }
 
+fn default_target_kind() -> String {
+    "inbox_item".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UndoArchiveEntry {
     pub id: String,
     pub tenant_id: String,
+    #[serde(default)]
+    pub cycle_id: String,
+    #[serde(default = "default_target_kind")]
+    pub target_kind: String,
     pub created_at: i64,
     pub target_key: String,
     pub prior_snapshot: String,
+    #[serde(default)]
+    pub content_sha256: String,
     pub reason: String,
+    #[serde(default)]
+    pub restored_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UndoArchiveItem {
+    pub id: String,
+    pub cycle_id: String,
+    pub target_kind: String,
+    pub target_key: String,
+    pub content_sha256: String,
+    pub reason: String,
+    pub created_at: i64,
+    pub restored_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SelfImproveArchiveResponse {
+    pub tenant_id: String,
+    pub count: usize,
+    pub archives: Vec<UndoArchiveItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SelfImproveRestoreResponse {
+    pub ok: bool,
+    pub id: String,
+    pub target_kind: String,
+    pub target_key: String,
+    pub restored_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

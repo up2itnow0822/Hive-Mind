@@ -5,6 +5,8 @@ mod egress;
 mod embedders;
 mod enterprise_api;
 mod gossip;
+mod preflight_api;
+mod sota_api;
 mod ui;
 mod vault_watcher;
 
@@ -196,8 +198,8 @@ struct Args {
     #[arg(long)]
     blood_bin: Option<String>,
 
-    /// Disable in-process Blood staticlib FFI and fall back to NDJSON daemon or Rust
-    #[arg(long, default_value_t = false)]
+    /// Disable in-process Blood staticlib FFI (`--no-blood-ffi`) and fall back to NDJSON daemon or Rust
+    #[arg(long = "no-blood-ffi", default_value_t = false)]
     no_blood_ffi: bool,
 
     /// Optional Markdown vault directory to watch live for `.md` changes (`--watch-vault <dir>`)

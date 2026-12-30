@@ -7,7 +7,7 @@ use crate::blood_bridge::{BloodBridge, BloodForceConfig, BloodForceLink, BloodFo
 use crate::credential_guard::redact_for_serving;
 use crate::engram::EngramActor;
 use crate::node::HiveNode;
-use crate::types::{EdgeType, MemoryTier};
+use crate::types::{now_unix_secs, EdgeType, MemoryTier};
 
 use super::types::*;
 
@@ -120,13 +120,18 @@ pub fn build_graph_snapshot(
     let tier_filter = query.tier.as_deref().map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
     let tag_filter = query.tag.as_deref().map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
 
+    let now = now_unix_secs();
     let mut filtered: Vec<&EngramActor> = node
         .engrams
         .values()
         .filter(|e| tenant_scope.is_none_or(|tid| e.tenant_id == tid))
-        .filter(|e| e.deleted_at.is_none() && !e.provenance.revoked)
-        .filter(|e| include_quarantined || !e.quarantined)
-        .filter(|e| query.as_of.map_or(e.superseded_by.is_none(), |t| e.created_at <= t))
+        .filter(|e| {
+            if include_quarantined && e.quarantined {
+                e.deleted_at.is_none() && !e.provenance.revoked
+            } else {
+                e.is_valid_at(query.as_of, now)
+            }
+        })
         .filter(|e| tier_filter.as_deref().is_none_or(|tf| e.tier.as_str() == tf))
         .filter(|e| tag_filter.as_deref().is_none_or(|tf| e.tags.iter().any(|t| t.trim().eq_ignore_ascii_case(tf))))
         .collect();
@@ -154,6 +159,9 @@ pub fn build_graph_snapshot(
     let mut seen_edges = HashSet::new();
     for (src_idx, actor) in page.iter().enumerate() {
         for ed in &actor.edges {
+            if !ed.is_valid_at(query.as_of, now) {
+                continue;
+            }
             let Some(&dst_idx) = id_to_idx.get(ed.target_id.as_str()) else { continue };
             let et_snake = edge_type_snake(ed.edge_type);
             if !seen_edges.insert((actor.id.clone(), ed.target_id.clone(), et_snake)) {
@@ -167,7 +175,7 @@ pub fn build_graph_snapshot(
                 edge_type: et_snake.to_string(),
                 weight: (ed.weight as f64).clamp(0.0, 1.0),
                 confirmed: true,
-                invalidated: false,
+                invalidated: ed.invalidated_at.is_some(),
                 pheromone: pher.max(0.0),
             });
             force_links.push(BloodForceLink { source: src_idx as u64, target: dst_idx as u64, distance: 60.0, strength: 0.4 });
@@ -210,11 +218,14 @@ pub fn build_graph_snapshot(
             cluster_id: cid,
             pinned: a.tier_locked,
             quarantined: a.quarantined,
-            invalidated: a.superseded_by.is_some() || a.provenance.revoked,
+            invalidated: a.superseded_by.is_some() || a.invalidated_at.is_some() || a.provenance.revoked,
             created_at: a.created_at,
             updated_at: a.last_activated_at,
-            valid_from: Some(a.created_at),
-            valid_until: a.deleted_at,
+            recorded_at: a.effective_recorded_at(),
+            valid_from: a.valid_from.or(Some(a.created_at)),
+            valid_to: a.valid_to.or(a.deleted_at),
+            valid_until: a.valid_to.or(a.deleted_at),
+            invalidated_at: a.invalidated_at,
             superseded_by: a.superseded_by.clone(),
             vault_path: vault_paths.get(&a.id).cloned(),
             x,

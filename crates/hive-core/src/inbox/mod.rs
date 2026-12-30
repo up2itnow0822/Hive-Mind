@@ -264,6 +264,8 @@ fn apply_approve_action(
                         ..Default::default()
                     }),
                     tenant_id: Some(existing.tenant_id.clone()),
+                    valid_from: None,
+                    valid_to: None,
                 })
                 .map_err(|e| InboxError::Internal(format!("failed to create discovery insight: {e}")))?;
             for src_id in &existing.engram_ids {

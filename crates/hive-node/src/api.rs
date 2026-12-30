@@ -36,6 +36,7 @@ use hive_core::{
 };
 
 use crate::cortex_api::cortex_routes;
+use crate::sota_api::sota_routes;
 
 use crate::egress::{EgressError, GovernedHttpClient, OutboundGate};
 use crate::enterprise_api::{enterprise_auth_middleware, enterprise_routes, AuthContext};
@@ -399,6 +400,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/admin/backup/verify", post(verify_admin_backup))
         .route("/v1/events", get(ws_events))
         .merge(cortex_routes())
+        .merge(sota_routes())
+        .merge(crate::preflight_api::preflight_router())
         .merge(enterprise_routes())
         .layer(middleware::from_fn_with_state(
             state.clone(),

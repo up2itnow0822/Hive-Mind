@@ -1858,6 +1858,10 @@ pub fn bench_p1_5_migration_audit(quiet: bool) -> MigrationAuditReport {
             edge_type: etype,
             weight: wt,
             updated_at: historical_ts + (i as i64) * 17,
+            valid_from: None,
+            valid_to: None,
+            recorded_at: historical_ts + (i as i64) * 17,
+            invalidated_at: None,
         });
     }
 

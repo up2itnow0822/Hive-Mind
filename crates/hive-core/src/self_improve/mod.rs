@@ -1,3 +1,4 @@
+pub mod archive;
 pub mod types;
 
 use std::collections::HashMap;
@@ -11,6 +12,10 @@ use crate::node::HiveNode;
 use crate::serendipity::{discover_serendipity_bridges, SerendipityDiscoverRequest};
 use crate::types::{now_unix_secs, HiveResult};
 
+pub use archive::{
+    emit_reuse_skill_drafts, list_self_improve_archive, load_undo_archives_from_store,
+    persist_undo_archive, restore_self_improve_archive,
+};
 pub use types::*;
 
 /// Normalizes a task fingerprint for deterministic 3x reuse escalation tracking.
@@ -162,16 +167,21 @@ fn archive_existing_pending_inbox(
     let Some((prev_id, prev_summary)) = prev else {
         return 0;
     };
+    let redacted = redact_for_serving(&prev_summary);
     let undo = UndoArchiveEntry {
         id: format!("undo_{}", &sha256_hex(&format!("{cycle_id}:{prev_id}"))[..12]),
         tenant_id: tenant_id.to_string(),
+        cycle_id: cycle_id.to_string(),
+        target_kind: "inbox_item".to_string(),
         created_at: now,
         target_key: prev_id,
-        prior_snapshot: redact_for_serving(&prev_summary),
+        content_sha256: sha256_hex(&redacted),
+        prior_snapshot: redacted,
         reason: "non-destructive undo snapshot before PSI proposal refresh".into(),
+        restored_at: None,
     };
     if let Some(store) = &node.store {
-        let _ = store.insert_self_improve_undo(&undo);
+        let _ = persist_undo_archive(store, &undo);
     }
     node.self_improve.undo_archive.push(undo);
     1
@@ -343,9 +353,11 @@ pub fn run_self_improve_cycle(
             .into_iter()
             .filter(|r| r.count >= 3)
             .collect();
+    let skill_drafts = emit_reuse_skill_drafts(node, tenant_id, &cycle_id, &reuse_escalations);
+    let total_queued = queued + skill_drafts;
 
-    let rsi_review = build_rsi_review(req, psi_quality, queued, reuse_escalations);
-    let rec = build_cycle_record(cycle_id, tenant_id, now, req, None, psi_quality, queued, archived);
+    let rsi_review = build_rsi_review(req, psi_quality, total_queued, reuse_escalations);
+    let rec = build_cycle_record(cycle_id, tenant_id, now, req, None, psi_quality, total_queued, archived);
     persist_cycle(node, &rec);
 
     Ok((

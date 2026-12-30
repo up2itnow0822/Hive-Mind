@@ -72,8 +72,8 @@ export const CORTEX_HELP_LINES = [
   "  serendipity [list|discover] [--mode M] [--anchors a,b] [--enqueue]",
   "                                                 Cross-cluster Serendipity Bridge discovery",
   "  blood [status] [--url URL]                     Inspect Blood accelerator status, capabilities & telemetry",
-  "  self-improve <status|cycle> [--no-psi] [--no-rsi] [--level 1|2] [--action-kind K] [--explicit-go] [--cost-cap-usd N]",
-  "                                                 PSI-first + governed L1-L2 RSI status and sandbox cycle",
+  "  self-improve <status|cycle|archive|restore <id>> [--no-psi] [--no-rsi] [--level 1|2] [--action-kind K] [--explicit-go] [--cost-cap-usd N]",
+  "                                                 PSI-first + governed L1-L2 RSI status, cycle, archive & restore",
 ];
 
 function numFlag(flags: Map<string, string>, name: string): number | undefined {
@@ -174,7 +174,17 @@ async function handleSelfImprove(client: HiveClient, parsed: CliParsedLike): Pro
     console.log(JSON.stringify(res, null, 2));
     return;
   }
-  throw new Error(`Unknown self-improve subcommand '${sub}'. Expected: status or cycle.`);
+  if (sub === "archive") {
+    console.log(JSON.stringify(await client.selfImproveArchive(), null, 2));
+    return;
+  }
+  if (sub === "restore") {
+    const id = parsed.positional[1] ?? parsed.flags.get("--id");
+    if (!id) throw new Error("Usage: hive self-improve restore <archive_id>");
+    console.log(JSON.stringify(await client.selfImproveRestore(id), null, 2));
+    return;
+  }
+  throw new Error(`Unknown self-improve subcommand '${sub}'. Expected: status, cycle, archive, or restore.`);
 }
 
 export async function dispatchCortexCommand(

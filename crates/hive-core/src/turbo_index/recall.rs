@@ -254,7 +254,7 @@ pub fn execute_turbo_recall(
     let (ppr_map, ppr_hops) = run_personalized_pagerank(
         node, &seeds, tenant_scope, req.as_of, req.ppr_damping, req.ppr_iterations,
     );
-    let bridge_bonuses = compute_bridge_bonuses(node, &seeds, &ppr_map, &ppr_hops);
+    let bridge_bonuses = compute_bridge_bonuses(node, &seeds, &ppr_map, &ppr_hops, req.as_of);
     let mut ppr_ranked: Vec<(&str, f64)> = ppr_map.iter().filter(|(_, &v)| v > 1e-6).map(|(k, &v)| (k.as_str(), v)).collect();
     ppr_ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
     let ppr_rank_map: HashMap<&str, usize> = ppr_ranked.iter().enumerate().map(|(i, (id, _))| (*id, i + 1)).collect();
