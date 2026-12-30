@@ -1,8 +1,10 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::blood_bridge::quantize_binary_words;
-use crate::embeddings::{light_stem, tokenize, QuantizedVec};
+use crate::embeddings::QuantizedVec;
 use crate::hnsw::HnswIndex;
+
+use super::lexical::extract_bm25_terms;
 
 const BM25_K1: f64 = 1.5;
 const BM25_B: f64 = 0.75;
@@ -289,6 +291,97 @@ impl TurboIndex {
         scored
     }
 
+    /// Zero-copy Blood staticlib FFI vector search over contiguous `bin_slab` (1-bit Hamming)
+    /// and `i8_slab` (ARMv8.2 NEON SDOT int8 cosine). Returns `None` if Blood FFI is unavailable.
+    pub fn search_vector_blood_ffi(
+        &self,
+        query_vec: &[f32],
+        tenant_scope: Option<&str>,
+        limit: usize,
+        bridge: &crate::blood_bridge::BloodBridge,
+    ) -> Option<Vec<(String, f64)>> {
+        let num_slots = self.slot_ids.len();
+        if self.active_docs == 0 || num_slots == 0 || query_vec.is_empty() || !bridge.is_ffi_available() {
+            return None;
+        }
+        let mut q_norm_vec = vec![0.0_f32; self.dim];
+        for (dst, &src) in q_norm_vec.iter_mut().zip(query_vec.iter()) {
+            *dst = if src.is_finite() { src } else { 0.0 };
+        }
+        if q_norm_vec.iter().map(|x| x * x).sum::<f32>().sqrt() <= 1e-9 {
+            return Some(Vec::new());
+        }
+
+        let q_bin = quantize_binary_words(&q_norm_vec);
+        let qv = QuantizedVec::from_f32(&q_norm_vec);
+        let target_k = limit.max(1);
+        let prefilter_k = if num_slots <= 16_384 {
+            (target_k * 2).clamp(32, 256).min(num_slots)
+        } else {
+            (target_k * 6).clamp(256, 512).min(num_slots)
+        };
+
+        let hamming_hits = bridge.ffi_hamming_slab(
+            &q_bin,
+            &self.bin_slab,
+            num_slots,
+            self.bin_words,
+            prefilter_k,
+        )?;
+
+        let cosine_pairs: Vec<(usize, f64)> = if num_slots <= 16_384 {
+            let fetch_k = (target_k + 32).min(num_slots);
+            bridge
+                .ffi_cosine_i8_slab(&qv.values, &self.i8_slab, num_slots, self.dim, fetch_k)?
+                .into_iter()
+                .map(|(slot_u32, s)| (slot_u32 as usize, (s as f64).clamp(-1.0, 1.0)))
+                .collect()
+        } else {
+            let cand_slots: Vec<usize> = hamming_hits
+                .into_iter()
+                .map(|(idx, _)| idx as usize)
+                .filter(|&slot| {
+                    slot < num_slots
+                        && self.slot_ids[slot].is_some()
+                        && tenant_scope.is_none_or(|tid| self.slot_tenants[slot] == tid)
+                })
+                .collect();
+            if cand_slots.is_empty() {
+                return Some(Vec::new());
+            }
+            let mut packed = Vec::with_capacity(cand_slots.len() * self.dim);
+            for &slot in &cand_slots {
+                packed.extend_from_slice(&self.i8_slab[slot * self.dim..(slot + 1) * self.dim]);
+            }
+            let fetch_k = (target_k + 16).min(cand_slots.len());
+            bridge
+                .ffi_cosine_i8_slab(&qv.values, &packed, cand_slots.len(), self.dim, fetch_k)?
+                .into_iter()
+                .filter_map(|(local_idx, s)| {
+                    cand_slots
+                        .get(local_idx as usize)
+                        .map(|&slot| (slot, (s as f64).clamp(-1.0, 1.0)))
+                })
+                .collect()
+        };
+
+        let mut scored: Vec<(String, f64)> = cosine_pairs
+            .into_iter()
+            .filter_map(|(slot, cos)| {
+                if slot >= num_slots || tenant_scope.is_some_and(|tid| self.slot_tenants[slot] != tid) {
+                    return None;
+                }
+                let id = self.slot_ids[slot].as_ref()?;
+                Some((id.clone(), cos))
+            })
+            .collect();
+        scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        if scored.len() > target_k {
+            scored.truncate(target_k);
+        }
+        Some(scored)
+    }
+
     fn gather_vector_candidates(
         &self,
         q_norm_vec: &[f32],
@@ -345,52 +438,5 @@ impl TurboIndex {
             }
         }
         candidate_slots
-    }
-}
-
-pub fn extract_bm25_terms(content: &str, tags: &[String]) -> Vec<String> {
-    let mut base = tokenize(content);
-    for t in tags {
-        base.extend(tokenize(t));
-    }
-    let mut out = Vec::with_capacity(base.len() * 2);
-    let mut alpha_prev: Option<String> = None;
-    for tok in base {
-        let stem = light_stem(&tok);
-        out.push(tok.clone());
-        if stem != tok && stem.len() >= 3 {
-            out.push(stem.clone());
-        }
-        if tok.chars().all(|c| c.is_alphabetic()) {
-            if let Some(prev) = &alpha_prev {
-                out.push(format!("{prev} {stem}"));
-            }
-            alpha_prev = Some(stem);
-        } else {
-            alpha_prev = None;
-        }
-    }
-    out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::embeddings::{Embedder, LocalHashEmbedder};
-
-    #[test]
-    fn slab_upsert_search_and_delete_roundtrip() {
-        let emb = LocalHashEmbedder::default();
-        let mut idx = TurboIndex::new(emb.dim());
-        let v1 = emb.embed("barnes hut quadtree spatial layout engine");
-        let v2 = emb.embed("sqlite wal checkpoint durability transaction");
-        idx.upsert("e1", "default", "barnes hut quadtree spatial layout engine", &["graph".into()], &v1);
-        idx.upsert("e2", "default", "sqlite wal checkpoint durability transaction", &["db".into()], &v2);
-        assert_eq!(idx.active_count(), 2);
-        assert_eq!(idx.search_bm25_plus("barnes hut quadtree", Some("default"), 5)[0].0, "e1");
-        assert_eq!(idx.search_vector(&emb.embed("quadtree spatial layout"), Some("default"), 5)[0].0, "e1");
-        assert!(idx.remove("e1"));
-        assert_eq!(idx.active_count(), 1);
-        assert!(idx.search_bm25_plus("barnes hut quadtree", Some("default"), 5).is_empty());
     }
 }

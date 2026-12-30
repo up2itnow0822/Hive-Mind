@@ -7,11 +7,11 @@ fn default_rrf_k() -> usize { 60 }
 fn default_ppr_damping() -> f64 { 0.85 }
 fn default_ppr_iterations() -> usize { 20 }
 fn default_true() -> bool { true }
-fn default_w_vector() -> f64 { 0.40 }
-fn default_w_bm25() -> f64 { 0.25 }
-fn default_w_graph_ppr() -> f64 { 0.20 }
-fn default_w_recency() -> f64 { 0.05 }
-fn default_w_q_utility() -> f64 { 0.10 }
+fn default_w_vector() -> f64 { 0.38 }
+fn default_w_bm25() -> f64 { 0.28 }
+fn default_w_graph_ppr() -> f64 { 0.14 }
+fn default_w_recency() -> f64 { 0.12 }
+fn default_w_q_utility() -> f64 { 0.08 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TurboSignalWeights {
@@ -29,7 +29,7 @@ pub struct TurboSignalWeights {
 
 impl Default for TurboSignalWeights {
     fn default() -> Self {
-        Self { vector: 0.40, bm25: 0.25, graph_ppr: 0.20, recency: 0.05, q_utility: 0.10 }
+        Self { vector: 0.38, bm25: 0.28, graph_ppr: 0.14, recency: 0.12, q_utility: 0.08 }
     }
 }
 

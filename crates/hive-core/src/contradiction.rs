@@ -72,16 +72,18 @@ const HEDGING_PHRASES: &[&str] = &[
 ];
 
 const TEMPORAL_TRANSITION_PHRASES: &[&str] = &[
-    "migrated from", "migrated to", "upgraded from", "upgraded to", "replaced by", "replaced ",
-    "replaces ", "supersedes", "superseded", "deprecated", "no longer ", "previously ",
-    "formerly ", "switched from", "switched to", "moved from", "moved to", "transitioned from",
-    "transitioned to", "rolled over from", "changed from", "changed to", "updated from",
-    "updated to", "cut over from", "as of 20", "effective 20", "starting 20", "starting in 20",
-    "starting q1", "starting q2", "starting q3", "starting q4", "since 20", "as of q1", "as of q2",
-    "as of q3", "as of q4", "effective q1", "effective q2", "effective q3", "effective q4",
-    "since v", "starting v", "starting in v", "as of v", "in v2", "in v3", "in v4", "in v1.",
-    "now uses", "now runs", "now run ", "now requires", "now defaults", "has moved to",
-    "shifted from", "retired ", "sunset ", "phased out",
+    "migrated from", "migrated to", "migrated ", "upgraded from", "upgraded to", "replaced by",
+    "replaced with", "replaced ", "replaces ", "supersedes", "superseded", "deprecated",
+    "decommissioned", "no longer ", "previously ", "formerly ", "switched from", "switched to",
+    "switched over", "moved from", "moved to", "transitioned from", "transitioned to",
+    "rolled over from", "changed from", "changed to", "updated from", "updated to",
+    "cut over from", "cut over to", "cutover", "as of 20", "effective 20", "starting 20",
+    "starting in 20", "starting q1", "starting q2", "starting q3", "starting q4", "since 20",
+    "as of q1", "as of q2", "as of q3", "as of q4", "effective q1", "effective q2",
+    "effective q3", "effective q4", "since v", "starting v", "starting in v", "as of v",
+    "in v2", "in v3", "in v4", "in v1.", "now uses", "now runs", "now run ", "now on ",
+    "now requires", "now defaults", "has moved to", "shifted from", "retired ", "sunset ",
+    "phased out",
 ];
 
 const POSITIVE_POLARITY: &[&str] = &[
@@ -367,7 +369,14 @@ pub fn classify_conflict_pair(
     let slots_b = extract_exclusive_slots(&lb);
     let shared_slot_groups: Vec<&&str> = slots_a.keys().filter(|k| slots_b.contains_key(*k)).collect();
 
-    if shared.len() < 2 && shared_kv_keys.is_empty() && !(shared.len() >= 1 && !shared_slot_groups.is_empty()) {
+    let temporal_cue = contains_any_phrase(&la, TEMPORAL_TRANSITION_PHRASES)
+        .or_else(|| contains_any_phrase(&lb, TEMPORAL_TRANSITION_PHRASES));
+
+    if shared.len() < 2
+        && shared_kv_keys.is_empty()
+        && !(shared.len() >= 1 && !shared_slot_groups.is_empty())
+        && !(temporal_cue.is_some() && !shared_slot_groups.is_empty())
+    {
         return ConflictAssessment {
             kind: ConflictKind::NoConflict,
             reason: "insufficient shared subject/entity overlap".to_string(),
@@ -386,6 +395,28 @@ pub fn classify_conflict_pair(
             reason: format!("hedged/tentative claim ('{}') rather than settled contradiction", cue.trim()),
             confidence: 0.88,
         };
+    }
+
+    // Evaluate explicit temporal transition phrases BEFORE direct-contradiction numeric/slot heuristics
+    // when both statements share an exclusive technology/architecture slot with distinct selections.
+    if let Some(cue) = temporal_cue {
+        for grp in &shared_slot_groups {
+            let set_a: HashSet<&str> = slots_a[*grp].iter().copied().collect();
+            let set_b: HashSet<&str> = slots_b[*grp].iter().copied().collect();
+            if set_a != set_b {
+                return ConflictAssessment {
+                    kind: ConflictKind::TemporalSupersession,
+                    reason: format!(
+                        "temporal progression ('{}') supersedes prior {} selection ({:?} -> {:?})",
+                        cue.trim(),
+                        grp,
+                        slots_a[*grp],
+                        slots_b[*grp]
+                    ),
+                    confidence: 0.94,
+                };
+            }
+        }
     }
 
     if overlap_coeff < 0.18 && shared_kv_keys.is_empty() && shared_slot_groups.is_empty() {

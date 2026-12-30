@@ -193,6 +193,7 @@ pub struct NodeStatus {
 pub struct HiveNode {
     pub node_id: String,
     pub(crate) embedder: Arc<dyn Embedder>,
+    pub reranker: Option<Arc<dyn crate::embeddings::CrossEncoderReranker>>,
     consolidator: Arc<dyn SleepConsolidator>,
     pub(crate) store: Option<HiveStore>,
     pub db_path: Option<PathBuf>,
@@ -274,6 +275,7 @@ impl HiveNode {
         Self {
             node_id,
             embedder,
+            reranker: None,
             consolidator,
             store: None,
             db_path: None,
@@ -996,13 +998,27 @@ impl HiveNode {
                 .collect()
         };
         if !candidate_ids.is_empty() {
+            let is_hash_embedder = self.embedder.model_id() == "local-hash";
+            let conflict_sim_gate = if is_hash_embedder { 0.18 } else { 0.40 };
+            let assoc_sim_gate = if is_hash_embedder { 0.35 } else { 0.80 };
+            let contra_heur_gate = if is_hash_embedder { 0.42 } else { 0.72 };
+            let mut top_sim_cands: Vec<(f32, String)> = candidate_ids
+                .iter()
+                .filter_map(|cid| {
+                    let e = self.engrams.get(cid)?;
+                    let s = cosine_f32(&actor.embedding, &e.embedding);
+                    (s >= conflict_sim_gate || s >= assoc_sim_gate).then(|| (s, e.id.clone()))
+                })
+                .collect();
+            top_sim_cands.sort_by(|a, b| b.0.total_cmp(&a.0));
+            top_sim_cands.truncate(12);
+
             let mut sims: Vec<(f32, String, bool, Option<crate::contradiction::ConflictAssessment>)> =
-                candidate_ids
-                    .iter()
-                    .filter_map(|cid| self.engrams.get(cid))
-                    .map(|e| {
-                        let s = cosine_f32(&actor.embedding, &e.embedding);
-                        let assess = if s >= 0.25 {
+                top_sim_cands
+                    .into_iter()
+                    .filter_map(|(s, cid)| {
+                        let e = self.engrams.get(&cid)?;
+                        let assess = if s >= conflict_sim_gate {
                             let a = classify_conflict_pair(
                                 &e.content,
                                 &actor.content,
@@ -1018,13 +1034,19 @@ impl HiveNode {
                             None
                         };
                         let contra = assess.is_some()
-                            || (s >= 0.42 && looks_contradictory(&actor.content, &e.content));
-                        (s, e.id.clone(), contra, assess)
+                            || (s >= contra_heur_gate && looks_contradictory(&actor.content, &e.content));
+                        if s >= assoc_sim_gate || contra {
+                            Some((s, cid, contra, assess))
+                        } else {
+                            None
+                        }
                     })
-                    .filter(|(s, _, contra, _)| *s >= 0.35 || *contra)
                     .collect();
             sims.sort_by(|a, b| b.0.total_cmp(&a.0));
             for (s, peer_engram_id, contra, assess) in sims.into_iter().take(4) {
+                let is_temporal_sup = assess
+                    .as_ref()
+                    .is_some_and(|a| a.kind == crate::types::ConflictKind::TemporalSupersession);
                 let etype = if contra {
                     EdgeType::Contradicts
                 } else {
@@ -1033,6 +1055,14 @@ impl HiveNode {
                 actor.upsert_edge(peer_engram_id.clone(), etype, s.max(0.4) * 0.7, max_deg);
                 if let Some(existing) = self.engrams.get_mut(&peer_engram_id) {
                     existing.upsert_edge(id.clone(), etype, s.max(0.4) * 0.7, max_deg);
+                    if is_temporal_sup
+                        && existing.created_at <= actor.created_at
+                        && !existing.tier_locked
+                        && existing.superseded_by.is_none()
+                    {
+                        existing.superseded_by = Some(id.clone());
+                        existing.q_value = existing.q_value.min(0.25);
+                    }
                     if let Some(store) = &self.store {
                         store.upsert_engram(existing)?;
                     }
@@ -1053,11 +1083,12 @@ impl HiveNode {
         });
         self.sync_secondary_indexes_for(&actor, true);
         self.engrams.insert(actor.id.clone(), actor.clone());
+        let _ = crate::vault::link_wikilinks_on_ingest(self, &actor.id);
         for (peer_id, assess) in new_conflicts {
             self.register_detected_conflict(&peer_id, &actor.id, &assess)?;
         }
         self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
-        Ok(actor)
+        Ok(self.engrams.get(&id).cloned().unwrap_or(actor))
     }
 
     /// Fast bulk ingest helper (skips O(N) pairwise auto-link) for scale benchmarking.

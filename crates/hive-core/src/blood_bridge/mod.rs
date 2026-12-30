@@ -1,99 +1,22 @@
+mod daemon;
 pub mod fallback;
+pub mod ffi;
+mod ffi_bridge;
 pub mod types;
 
-use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
-use serde::Deserialize;
-
 use crate::types::{HiveError, HiveResult};
 
+use daemon::{run_health_check, DaemonProcess};
 pub use fallback::{
     discover_blood_binary, quantize_binary_words, rust_batch_cosine_i8, rust_batch_hamming,
     rust_rerank,
 };
 pub use types::*;
-
-#[derive(Debug, Deserialize)]
-struct HealthOutput {
-    ok: bool,
-    #[serde(default)]
-    engine: String,
-    #[serde(default)]
-    version: String,
-    #[serde(default)]
-    blood_version: String,
-    #[serde(default)]
-    protocol: String,
-    #[serde(default)]
-    self_test_passed: bool,
-}
-
-struct DaemonProcess {
-    child: Child,
-    stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
-}
-
-impl DaemonProcess {
-    fn spawn(bin: &Path) -> HiveResult<Self> {
-        let mut child = Command::new(bin)
-            .arg("--daemon")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| HiveError::Storage(format!("failed to spawn blood daemon: {e}")))?;
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| HiveError::Storage("blood daemon stdin unavailable".into()))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| HiveError::Storage("blood daemon stdout unavailable".into()))?;
-        Ok(Self { child, stdin, stdout: BufReader::new(stdout) })
-    }
-
-    fn send_line(&mut self, payload: &str) -> HiveResult<String> {
-        self.stdin
-            .write_all(payload.as_bytes())
-            .and_then(|_| self.stdin.write_all(b"\n"))
-            .and_then(|_| self.stdin.flush())
-            .map_err(|e| HiveError::Storage(format!("blood daemon write failed: {e}")))?;
-        let mut line = String::new();
-        let n = self
-            .stdout
-            .read_line(&mut line)
-            .map_err(|e| HiveError::Storage(format!("blood daemon read failed: {e}")))?;
-        if n == 0 {
-            return Err(HiveError::Storage("blood daemon closed stdout (EOF)".into()));
-        }
-        if line.len() > BLOOD_MAX_RESPONSE_BYTES {
-            return Err(HiveError::Security(format!(
-                "blood daemon response exceeded {BLOOD_MAX_RESPONSE_BYTES} bytes"
-            )));
-        }
-        Ok(line)
-    }
-
-    fn shutdown(&mut self) {
-        let _ = self.stdin.write_all(b"{\"cmd\":\"quit\",\"id\":0}\n");
-        let _ = self.stdin.flush();
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-impl Drop for DaemonProcess {
-    fn drop(&mut self) {
-        self.shutdown();
-    }
-}
 
 struct BridgeInner {
     daemon: Option<DaemonProcess>,
@@ -129,30 +52,31 @@ impl BridgeInner {
     }
 }
 
+#[derive(Default)]
+struct AtomicFfiCounters {
+    ffi_calls: AtomicU64,
+    requests: AtomicU64,
+    reranks: AtomicU64,
+    batch_cosine_i8: AtomicU64,
+    batch_hamming: AtomicU64,
+    layouts: AtomicU64,
+    errors: AtomicU64,
+    total_latency_ns: AtomicU64,
+}
+
 pub struct BloodBridge {
     binary_path: Option<PathBuf>,
     binary_sha256: Option<String>,
+    ffi_enabled: bool,
+    ffi_version: Option<u32>,
     engine_name: String,
     engine_version: String,
     blood_compiler_version: String,
     protocol: String,
     self_test_passed: bool,
     next_id: AtomicU64,
+    ffi_stats: AtomicFfiCounters,
     inner: Mutex<BridgeInner>,
-}
-
-fn run_health_check(bin: &Path) -> HiveResult<HealthOutput> {
-    let out = Command::new(bin)
-        .arg("--health")
-        .stdin(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|e| HiveError::Storage(format!("spawn --health failed: {e}")))?;
-    if !out.status.success() {
-        return Err(HiveError::Storage(format!("--health exited with status {}", out.status)));
-    }
-    serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim())
-        .map_err(|e| HiveError::Storage(format!("invalid --health json: {e}")))
 }
 
 impl BloodBridge {
@@ -184,15 +108,27 @@ impl BloodBridge {
             fallback_reason = Some("hive-blood-engine binary not found; using deterministic Rust fallback".into());
         }
 
+        let ffi_version = ffi::ffi_version();
+        let ffi_enabled = ffi_version.is_some();
+        if ffi_enabled {
+            self_test_passed = true;
+            if fallback_reason.is_some() && verified_path.is_none() {
+                fallback_reason = None;
+            }
+        }
+
         Self {
             binary_path: verified_path,
             binary_sha256,
+            ffi_enabled,
+            ffi_version,
             engine_name,
             engine_version,
             blood_compiler_version,
             protocol,
             self_test_passed,
             next_id: AtomicU64::new(1),
+            ffi_stats: AtomicFfiCounters::default(),
             inner: Mutex::new(BridgeInner::new(fallback_reason)),
         }
     }
@@ -201,18 +137,30 @@ impl BloodBridge {
         Self {
             binary_path: None,
             binary_sha256: None,
+            ffi_enabled: false,
+            ffi_version: None,
             engine_name: "hive-blood-engine".into(),
             engine_version: "0.1.0".into(),
             blood_compiler_version: "blood 0.0.26".into(),
             protocol: BLOOD_PROTOCOL.into(),
             self_test_passed: false,
             next_id: AtomicU64::new(1),
+            ffi_stats: AtomicFfiCounters::default(),
             inner: Mutex::new(BridgeInner::new(Some(reason.into()))),
         }
     }
 
+    pub fn with_ffi_enabled(mut self, enabled: bool) -> Self {
+        self.ffi_enabled = enabled && self.ffi_version.is_some();
+        self
+    }
+
+    pub fn is_ffi_available(&self) -> bool {
+        self.ffi_enabled && self.ffi_version.is_some() && !ffi::is_ffi_disabled_by_env()
+    }
+
     pub fn is_blood_available(&self) -> bool {
-        self.binary_path.is_some() && self.self_test_passed
+        self.is_ffi_available() || (self.binary_path.is_some() && self.self_test_passed)
     }
 
     pub fn binary_path(&self) -> Option<&Path> {
@@ -381,7 +329,12 @@ impl BloodBridge {
         config: &BloodForceConfig,
         prefer_blood: bool,
     ) -> (BloodLayoutResult, &'static str) {
-        if prefer_blood && self.is_blood_available() && !nodes.is_empty() {
+        if prefer_blood && self.is_ffi_available() && !nodes.is_empty() {
+            if let Some(res) = self.layout_via_ffi(nodes, links, config) {
+                return (res, "blood_ffi");
+            }
+        }
+        if prefer_blood && self.binary_path.is_some() && self.self_test_passed && !nodes.is_empty() {
             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
             let req = serde_json::json!({ "cmd": "layout", "id": id, "nodes": nodes, "links": links, "config": config });
             if let Ok((resp, _)) = self.rpc(req) {
@@ -393,7 +346,7 @@ impl BloodBridge {
                     resp.get("nodes").and_then(|v| serde_json::from_value(v.clone()).ok()),
                 ) {
                     if let Ok(mut g) = self.inner.lock() { g.layouts += 1; }
-                    return (BloodLayoutResult { alpha, iterations_run: iters, converged: conv, kinetic_energy: ke, nodes: out_nodes }, "blood");
+                    return (BloodLayoutResult { alpha, iterations_run: iters, converged: conv, kinetic_energy: ke, nodes: out_nodes }, "blood_ndjson");
                 }
             }
         }
@@ -403,13 +356,30 @@ impl BloodBridge {
 
     pub fn status(&self) -> BloodStatusReport {
         let g = self.inner.lock().unwrap();
-        let avg_latency_ms = if g.requests > 0 { g.total_latency_ms / (g.requests as f64) } else { 0.0 };
+        let ffi_calls = self.ffi_stats.ffi_calls.load(Ordering::Relaxed);
+        let ffi_reqs = self.ffi_stats.requests.load(Ordering::Relaxed);
+        let total_reqs = g.requests + ffi_reqs;
+        let ffi_ms = (self.ffi_stats.total_latency_ns.load(Ordering::Relaxed) as f64) / 1_000_000.0;
+        let avg_latency_ms = if total_reqs > 0 {
+            (g.total_latency_ms + ffi_ms) / (total_reqs as f64)
+        } else {
+            0.0
+        };
+        let active_backend = if self.is_ffi_available() {
+            "blood_ffi"
+        } else if self.binary_path.is_some() && self.self_test_passed {
+            "blood_ndjson"
+        } else {
+            "rust_fallback"
+        };
         BloodStatusReport {
             enabled: true,
-            active_backend: if self.is_blood_available() { "blood".into() } else { "rust_fallback".into() },
+            active_backend: active_backend.into(),
+            ffi_version: if self.is_ffi_available() { self.ffi_version } else { None },
+            ffi_calls,
             engine: self.engine_name.clone(),
             engine_version: self.engine_version.clone(),
-            protocol: self.protocol.clone(),
+            protocol: if self.is_ffi_available() { "c-abi-staticlib-v1".into() } else { self.protocol.clone() },
             blood_compiler_version: self.blood_compiler_version.clone(),
             accelerator_binary: self.binary_path.as_ref().map(|p| p.to_string_lossy().to_string()),
             accelerator_sha256: self.binary_sha256.clone(),
@@ -417,13 +387,13 @@ impl BloodBridge {
             fallback_reason: g.fallback_reason.clone(),
             capabilities: vec!["batch_hamming".into(), "batch_cosine_i8".into(), "rerank".into(), "layout".into(), "stats".into()],
             stats: BloodStats {
-                requests: g.requests,
-                reranks: g.reranks,
-                batch_cosine_i8: g.batch_cosine_i8,
-                batch_hamming: g.batch_hamming,
-                layouts: g.layouts,
+                requests: total_reqs,
+                reranks: g.reranks + self.ffi_stats.reranks.load(Ordering::Relaxed),
+                batch_cosine_i8: g.batch_cosine_i8 + self.ffi_stats.batch_cosine_i8.load(Ordering::Relaxed),
+                batch_hamming: g.batch_hamming + self.ffi_stats.batch_hamming.load(Ordering::Relaxed),
+                layouts: g.layouts + self.ffi_stats.layouts.load(Ordering::Relaxed),
                 fallback_calls: g.fallback_calls,
-                errors: g.errors,
+                errors: g.errors + self.ffi_stats.errors.load(Ordering::Relaxed),
                 avg_latency_ms,
                 uptime_ms: g.started_at.elapsed().as_millis() as u64,
                 last_error: g.last_error.clone(),

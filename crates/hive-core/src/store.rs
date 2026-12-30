@@ -811,6 +811,15 @@ impl HiveStore {
                  created_at INTEGER NOT NULL,
                  payload_json TEXT NOT NULL,
                  PRIMARY KEY (tenant_id, id)
+             );
+
+             CREATE TABLE IF NOT EXISTS embedding_cache (
+                 model_id TEXT NOT NULL,
+                 text_sha256 TEXT NOT NULL,
+                 dim INTEGER NOT NULL,
+                 vec_blob BLOB NOT NULL,
+                 updated_at INTEGER NOT NULL,
+                 PRIMARY KEY (model_id, text_sha256)
              );",
         )
         .map_err(|e| HiveError::Storage(format!("v2.1.0_cortex schema creation failed: {e}")))?;
@@ -825,6 +834,67 @@ impl HiveStore {
         }
         tx.commit()
             .map_err(|e| HiveError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn get_cached_embedding(
+        &self,
+        model_id: &str,
+        text_sha256: &str,
+    ) -> HiveResult<Option<Vec<f32>>> {
+        let conn = self.lock_conn()?;
+        let row: Option<(i64, Vec<u8>)> = conn
+            .query_row(
+                "SELECT dim, vec_blob FROM embedding_cache WHERE model_id = ?1 AND text_sha256 = ?2",
+                params![model_id, text_sha256],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        let Some((dim, blob)) = row else {
+            return Ok(None);
+        };
+        let dim_u = usize::try_from(dim).unwrap_or(0);
+        if dim_u == 0 || blob.len() != dim_u * 4 {
+            return Ok(None);
+        }
+        let vec = blob
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        Ok(Some(vec))
+    }
+
+    pub fn put_cached_embedding(
+        &self,
+        model_id: &str,
+        text_sha256: &str,
+        vec: &[f32],
+    ) -> HiveResult<()> {
+        if vec.is_empty() {
+            return Ok(());
+        }
+        let mut blob = Vec::with_capacity(vec.len() * 4);
+        for &v in vec {
+            blob.extend_from_slice(&v.to_le_bytes());
+        }
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO embedding_cache (model_id, text_sha256, dim, vec_blob, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(model_id, text_sha256) DO UPDATE SET
+               dim = excluded.dim,
+               vec_blob = excluded.vec_blob,
+               updated_at = excluded.updated_at",
+            params![
+                model_id,
+                text_sha256,
+                vec.len() as i64,
+                blob,
+                crate::types::now_unix_secs()
+            ],
+        )
+        .map_err(|e| HiveError::Storage(e.to_string()))?;
         Ok(())
     }
 

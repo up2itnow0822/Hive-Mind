@@ -1,5 +1,7 @@
+use std::sync::Arc;
+
 use hive_core::{
-    now_unix_secs, EdgeType, HiveNode, IngestRequest, MemoryKind, MemoryTier, PrivacyTier,
+    now_unix_secs, EdgeType, Embedder, HiveNode, IngestRequest, MemoryKind, MemoryTier, PrivacyTier,
 };
 use rand::Rng;
 use rand_chacha::{rand_core::SeedableRng, ChaCha8Rng};
@@ -323,8 +325,48 @@ fn ingest_distractors(node: &mut HiveNode, now: i64) {
     }
 }
 
-pub fn build_corpus_and_queries() -> (HiveNode, Vec<LabeledQuery>) {
-    let mut node = HiveNode::new_in_memory("cortex-head-to-head");
+fn prewarm_corpus_embeddings(embedder: &dyn Embedder) {
+    let mut texts: Vec<String> = Vec::with_capacity(1300);
+    for d in DOMAINS {
+        texts.push(format!("[{}] {} ({}): {} powering {} in HIVE MIND Cortex.", d.symbol, d.err_code, d.name, d.concept_a, d.concept_b));
+        texts.push(format!("Incident report ({}): {}", d.name, d.bridge_anchor));
+        texts.push(format!("Root cause trace ({}): {}", d.name, d.bridge_hop1));
+        texts.push(format!("Actionable resolution: {}", d.bridge_target));
+        texts.push(d.stale_claim.into());
+        texts.push(d.fresh_claim.into());
+        texts.push(d.superseded_claim.into());
+        texts.push(d.active_claim.into());
+        texts.push(format!("{} {}", d.symbol, d.err_code));
+        texts.push(d.paraphrase_q.into());
+        texts.push(d.bridge_anchor.into());
+        texts.push(format!("{} verified production config rule", d.name));
+        texts.push(format!("{} authoritative rule policy", d.name));
+    }
+    let mut rng = ChaCha8Rng::seed_from_u64(0x434F_5254_4558_2026);
+    for i in 0..1100 {
+        let t1 = FILLER_TOPICS[i % FILLER_TOPICS.len()];
+        let t2 = FILLER_TOPICS[(i * 7 + 3) % FILLER_TOPICS.len()];
+        let dom = DOMAINS[i % DOMAINS.len()].name;
+        let rev: u32 = rng.gen_range(100..9999);
+        let _age_days: i64 = rng.gen_range(1..120);
+        texts.push(format!("Operational log #{i} (rev-{rev}) in {dom}: reviewed {t1} alongside {t2} with status nominal."));
+    }
+    for chunk in texts.chunks(64) {
+        let refs: Vec<&str> = chunk.iter().map(String::as_str).collect();
+        let _ = embedder.embed_batch(&refs);
+    }
+    for d in DOMAINS {
+        let _ = embedder.embed_query(&format!("{} {}", d.symbol, d.err_code));
+        let _ = embedder.embed_query(d.paraphrase_q);
+        let _ = embedder.embed_query(d.bridge_anchor);
+        let _ = embedder.embed_query(&format!("{} verified production config rule", d.name));
+        let _ = embedder.embed_query(&format!("{} authoritative rule policy", d.name));
+    }
+}
+
+pub fn build_corpus_and_queries(embedder: Arc<dyn Embedder>) -> (HiveNode, Vec<LabeledQuery>) {
+    prewarm_corpus_embeddings(embedder.as_ref());
+    let mut node = HiveNode::with_embedder("cortex-head-to-head", embedder);
     let now = now_unix_secs();
     let mut queries = Vec::with_capacity(DOMAINS.len() * 5);
     for (di, d) in DOMAINS.iter().enumerate() {

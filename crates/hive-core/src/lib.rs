@@ -14,6 +14,8 @@ pub mod graph_layout;
 pub mod hnsw;
 pub mod inbox;
 pub mod migrate;
+pub mod neural_cache;
+pub mod neural_embed;
 pub mod node;
 pub mod reconfig;
 pub mod security;
@@ -51,7 +53,13 @@ pub use backup::{
     BackupVerificationReport,
 };
 pub use contradiction::{classify_conflict_pair, ConflictAssessment};
-pub use embeddings::{cosine_f32, Embedder, LocalHashEmbedder, QuantizedVec};
+pub use embeddings::{
+    cosine_f32, CrossEncoderReranker, Embedder, LocalHashEmbedder, QuantizedVec,
+};
+pub use neural_cache::CachedEmbedder;
+pub use neural_embed::{
+    default_model_cache_dir, parse_onnx_embedding_spec, OnnxCrossEncoder, OnnxNeuralEmbedder,
+};
 pub use engram::{default_federated_policy, sha256_hex_str, EngramActor, FEATURE_NAMES};
 pub use federation::{
     AggregationStrategy, FederatedLearningAggregator, FederatedSkillProposal, FlRoundResult,

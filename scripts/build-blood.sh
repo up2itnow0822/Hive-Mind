@@ -4,6 +4,8 @@ set -eu
 REPO_ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 BLOOD_PKG="$REPO_ROOT/blood/hive-blood-engine"
 OUT_BIN="$BLOOD_PKG/target/hive-blood-engine"
+OUT_LIB="$BLOOD_PKG/target/libhive_blood_engine.a"
+OUT_HDR="$BLOOD_PKG/include/hive_blood.h"
 
 MODE="release"
 for arg in "$@"; do
@@ -52,7 +54,9 @@ case "$MODE" in
     "$BLOOD_BIN" test --release
     ;;
   release)
-    mkdir -p "$BLOOD_PKG/target"
+    mkdir -p "$BLOOD_PKG/target" "$BLOOD_PKG/include"
+    "$BLOOD_BIN" build hive_blood_engine --release --emit staticlib --lto full --opt 3 \
+      --rt-prefix hive_blood --emit-header "$OUT_HDR" -o "$OUT_LIB"
     "$BLOOD_BIN" build --release --opt 3 -o "$OUT_BIN"
     "$OUT_BIN" --version
     "$OUT_BIN" --health

@@ -2257,7 +2257,10 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert_eq!(bstat["protocol"], "ndjson-v1");
+        assert!(
+            bstat["protocol"] == "c-abi-staticlib-v1" || bstat["protocol"] == "ndjson-v1",
+            "unexpected blood protocol: {bstat}"
+        );
 
         // Graph snapshot & Barnes-Hut layout
         let gsnap: serde_json::Value = client

@@ -13,14 +13,15 @@ use crate::types::{
 use super::bases::generate_obsidian_bases;
 use super::canvas::export_json_canvas;
 use super::markdown::{
-    engram_vault_rel_path, hive_cortex_schema_markdown, parse_markdown_note, parse_wikilinks,
-    render_engram_markdown, render_vault_index_markdown, ParsedMarkdownNote,
+    canonical_engram_vault_rel_path, hive_cortex_schema_markdown, parse_markdown_note,
+    parse_wikilinks, render_engram_markdown, render_vault_index_markdown, ParsedMarkdownNote,
 };
 use super::security::{
     assert_safe_dir_or_create, assert_safe_regular_or_missing, collect_markdown_files,
     resolve_safe_vault_root,
 };
 use super::types::*;
+use super::wikilink_resolver::resolve_wikilink_target;
 
 #[derive(Default)]
 struct SyncCounters {
@@ -76,9 +77,23 @@ fn import_vault_notes(
         let mut tags = parsed.owned_tags.clone();
         extract_inline_hashtags(body, &mut tags);
 
-        let existing = parsed.owned_id.as_deref().filter(|id| node.engram_belongs_to_tenant(id, tenant_id)).map(str::to_string);
+        let existing = parsed
+            .owned_id
+            .as_deref()
+            .filter(|id| node.engram_belongs_to_tenant(id, tenant_id))
+            .map(str::to_string)
+            .or_else(|| {
+                node.engrams
+                    .values()
+                    .find(|a| {
+                        a.tenant_id == tenant_id
+                            && a.deleted_at.is_none()
+                            && a.vault_rel_path.as_deref() == Some(rel.as_str())
+                    })
+                    .map(|a| a.id.clone())
+            });
         let eid = if let Some(id) = existing {
-            update_existing_note(node, &id, body, tags, dry_run, c);
+            update_existing_note(node, &id, &rel, body, tags, parsed.owned_aliases.clone(), dry_run, c);
             id
         } else {
             c.imported_notes += 1;
@@ -116,7 +131,8 @@ fn import_vault_notes(
                     (!raw_t.contains('/') && basename_counts.get(extless_lower).copied() == Some(1))
                         .then(|| basename_to_id.get(extless_lower).cloned())
                         .flatten()
-                });
+                })
+                .or_else(|| resolve_wikilink_target(node, tenant_id, &raw_t, Some(&src_id)));
             if let Some(dst_id) = resolved {
                 c.wikilinks_resolved += 1;
                 if !dry_run && src_id != dst_id {
@@ -131,15 +147,22 @@ fn import_vault_notes(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn update_existing_note(
     node: &mut HiveNode,
     eid: &str,
+    rel: &str,
     body: &str,
     tags: Vec<String>,
+    aliases: Vec<String>,
     dry_run: bool,
     c: &mut SyncCounters,
 ) {
-    let changed = node.engrams.get(eid).is_some_and(|a| a.content.trim() != body);
+    let changed = node.engrams.get(eid).is_some_and(|a| {
+        a.content.trim() != body
+            || a.vault_rel_path.as_deref() != Some(rel)
+            || a.aliases != aliases
+    });
     if !changed {
         c.skipped_unchanged += 1;
         return;
@@ -151,6 +174,8 @@ fn update_existing_note(
     if let Some(a) = node.engrams.get_mut(eid) {
         a.content = body.to_string();
         a.tags = tags;
+        a.aliases = aliases;
+        a.vault_rel_path = Some(rel.to_string());
         a.last_activated_at = now_unix_secs();
         a.embedding = node.embedder.embed(&a.content);
         a.quantized = crate::embeddings::QuantizedVec::from_f32(&a.embedding);
@@ -184,26 +209,33 @@ fn ingest_imported_note(
     };
     let privacy = parsed.owned_privacy.as_deref().map(PrivacyTier::from_str_lossy).unwrap_or(default_privacy);
     let imp = parsed.owned_importance.unwrap_or(5).clamp(1, 9);
-    Ok(node
-        .ingest(IngestRequest {
-            content: body.to_string(),
-            kind,
-            tier,
-            privacy_tier: privacy,
-            tags,
-            importance: imp,
-            provenance: Some(ProvenanceInput {
-                source_id: Some(format!("vault:{rel}")),
-                source_type: Some(SourceType::File),
-                source_uri: Some(rel.to_string()),
-                location: Some(rel.to_string()),
-                author_agent: Some("hive-cortex-vault".into()),
-                ..Default::default()
-            }),
-            tenant_id: Some(tenant_id.to_string()),
+    let created = node.ingest(IngestRequest {
+        content: body.to_string(),
+        kind,
+        tier,
+        privacy_tier: privacy,
+        tags,
+        importance: imp,
+        provenance: Some(ProvenanceInput {
+            source_id: Some(format!("vault:{rel}")),
+            source_type: Some(SourceType::File),
+            source_uri: Some(rel.to_string()),
+            location: Some(rel.to_string()),
+            author_agent: Some("hive-cortex-vault".into()),
             ..Default::default()
-        })?
-        .id)
+        }),
+        tenant_id: Some(tenant_id.to_string()),
+        ..Default::default()
+    })?;
+    if let Some(a) = node.engrams.get_mut(&created.id) {
+        a.vault_rel_path = Some(rel.to_string());
+        a.aliases = parsed.owned_aliases.clone();
+        let cloned = a.clone();
+        if let Some(store) = &node.store {
+            let _ = store.upsert_engram(&cloned);
+        }
+    }
+    Ok(created.id)
 }
 
 fn export_vault_notes(
@@ -221,7 +253,10 @@ fn export_vault_notes(
         .collect();
     actors.sort_by(|a, b| a.id.cmp(&b.id));
 
-    let id_to_rel: HashMap<String, String> = actors.iter().map(|a| (a.id.clone(), engram_vault_rel_path(a))).collect();
+    let id_to_rel: HashMap<String, String> = actors
+        .iter()
+        .map(|a| (a.id.clone(), canonical_engram_vault_rel_path(a)))
+        .collect();
     let mut index_entries = Vec::with_capacity(actors.len());
 
     for actor in &actors {
@@ -362,6 +397,7 @@ pub fn sync_vault(
 mod tests {
     use super::*;
     use crate::vault::bases::parse_and_evaluate_base;
+    use crate::vault::engram_vault_rel_path;
 
     #[test]
     fn vault_sync_redacts_secrets_mirrors_wikilinks_and_preserves_foreign_frontmatter() {

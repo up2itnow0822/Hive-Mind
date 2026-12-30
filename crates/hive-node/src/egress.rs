@@ -22,6 +22,8 @@ pub enum OutboundGate {
     /// Operator-invoked threat-intel export (STIX/TAXII/MISP) already gated on
     /// `dry_run_passed && human_approved_for_public_export`, still requiring SSRF + durable SQLite audit.
     PublicThreatIntel,
+    /// Non-loopback remote embedding or sleep-consolidation model endpoint (blocked in `local_only`).
+    RemoteModel,
 }
 
 impl OutboundGate {
@@ -80,6 +82,16 @@ impl OutboundGate {
                 }
             }
             Self::PublicThreatIntel => Ok(()),
+            Self::RemoteModel => {
+                if policy.mode == hive_core::FederationMode::LocalOnly {
+                    Err(
+                        "Outbound remote model call blocked: federation mode is 'local_only' (0 bytes sent). Switch to 'explicit_opt_in' or use a local ONNX/loopback embedder."
+                            .to_string(),
+                    )
+                } else {
+                    Ok(())
+                }
+            }
         }
     }
 }

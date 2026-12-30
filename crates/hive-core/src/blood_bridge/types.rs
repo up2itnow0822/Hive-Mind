@@ -163,6 +163,10 @@ pub struct BloodStats {
 pub struct BloodStatusReport {
     pub enabled: bool,
     pub active_backend: String,
+    #[serde(default)]
+    pub ffi_version: Option<u32>,
+    #[serde(default)]
+    pub ffi_calls: u64,
     pub engine: String,
     pub engine_version: String,
     pub protocol: String,

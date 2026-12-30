@@ -1,14 +1,19 @@
 use std::sync::Arc;
-use std::time::Duration;
 
 use hive_core::{HeuristicConsolidator, SleepConsolidator};
 use serde::Deserialize;
 
-/// Real local SLM Nurse-Bee consolidator backed by Ollama (`/api/generate`),
-/// gracefully falling back to deterministic `HeuristicConsolidator` if Ollama is offline.
+use crate::embedders::{
+    build_pooled_http_client, is_loopback_endpoint, run_pooled_async, ModelEgressGuard,
+};
+
+/// Real local SLM Nurse-Bee consolidator backed by pooled Ollama HTTP (`/api/generate`),
+/// routed through governed egress for non-loopback endpoints with deterministic fallback.
 pub struct OllamaConsolidator {
     base_url: String,
     model: String,
+    client: reqwest::Client,
+    egress: ModelEgressGuard,
     fallback: HeuristicConsolidator,
 }
 
@@ -18,17 +23,22 @@ struct OllamaGenerateResp {
 }
 
 impl OllamaConsolidator {
-    pub fn new(base_url: impl Into<String>, model: impl Into<String>) -> Self {
+    pub fn with_egress(
+        base_url: impl Into<String>,
+        model: impl Into<String>,
+        egress: ModelEgressGuard,
+    ) -> Self {
         Self {
             base_url: base_url.into().trim_end_matches('/').to_string(),
             model: model.into(),
+            client: build_pooled_http_client(20),
+            egress,
             fallback: HeuristicConsolidator,
         }
     }
 
     fn call_ollama(&self, episodes: &[String]) -> Option<(String, String)> {
         let url = format!("{}/api/generate", self.base_url);
-        let model = self.model.clone();
         let delimited: Vec<String> = episodes
             .iter()
             .enumerate()
@@ -50,44 +60,40 @@ impl OllamaConsolidator {
             delimited.join("\n")
         );
 
-        let handle = std::thread::spawn(move || -> Option<(String, String)> {
-            let client = reqwest::blocking::Client::builder()
-                .timeout(Duration::from_secs(20))
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .ok()?;
-            let resp = client
-                .post(&url)
-                .json(&serde_json::json!({
-                    "model": model,
-                    "prompt": prompt,
-                    "stream": false,
-                    "options": { "temperature": 0.2, "num_predict": 140 }
-                }))
-                .send()
-                .ok()?;
-            if !resp.status().is_success() {
-                return None;
-            }
-            let parsed: OllamaGenerateResp = resp.json().ok()?;
-            let mut proc_line = None;
-            let mut abs_line = None;
-            for line in parsed.response.lines() {
-                let t = line.trim();
-                if let Some(rest) = t.strip_prefix("PROCEDURE:") {
-                    proc_line = Some(rest.trim().to_string());
-                } else if let Some(rest) = t.strip_prefix("ABSTRACT:") {
-                    abs_line = Some(rest.trim().to_string());
-                }
-            }
-            let summary = proc_line.filter(|s| !s.is_empty())?;
-            let abstract_form = abs_line
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| summary.clone());
-            Some((summary, abstract_form))
+        let body = serde_json::json!({
+            "model": self.model,
+            "prompt": prompt,
+            "stream": false,
+            "options": { "temperature": 0.2, "num_predict": 140 }
         });
 
-        handle.join().ok().flatten()
+        let resp = run_pooled_async(self.egress.post_json(
+            &self.client,
+            &url,
+            "remote_consolidate_ollama",
+            &self.model,
+            None,
+            &body,
+        ))?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let parsed: OllamaGenerateResp = run_pooled_async(resp.json()).ok()?;
+        let mut proc_line = None;
+        let mut abs_line = None;
+        for line in parsed.response.lines() {
+            let t = line.trim();
+            if let Some(rest) = t.strip_prefix("PROCEDURE:") {
+                proc_line = Some(rest.trim().to_string());
+            } else if let Some(rest) = t.strip_prefix("ABSTRACT:") {
+                abs_line = Some(rest.trim().to_string());
+            }
+        }
+        let summary = proc_line.filter(|s| !s.is_empty())?;
+        let abstract_form = abs_line
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| summary.clone());
+        Some((summary, abstract_form))
     }
 }
 
@@ -101,22 +107,23 @@ impl SleepConsolidator for OllamaConsolidator {
     }
 
     fn is_remote(&self) -> bool {
-        let lower = self.base_url.to_ascii_lowercase();
-        !(lower.starts_with("http://127.0.0.1")
-            || lower.starts_with("http://localhost")
-            || lower.starts_with("http://[::1]"))
+        !is_loopback_endpoint(&self.base_url)
     }
 }
 
-pub fn build_consolidator(spec: &str, ollama_url: &str) -> Arc<dyn SleepConsolidator> {
+pub fn build_consolidator(
+    spec: &str,
+    ollama_url: &str,
+    egress: ModelEgressGuard,
+) -> Arc<dyn SleepConsolidator> {
     let trimmed = spec.trim();
     if trimmed.eq_ignore_ascii_case("ollama") || trimmed.starts_with("ollama:") {
         let model = trimmed
             .strip_prefix("ollama:")
             .filter(|m| !m.is_empty())
             .unwrap_or("llama3.2:3b");
-        tracing::info!(model = %model, url = %ollama_url, "using OllamaConsolidator");
-        return Arc::new(OllamaConsolidator::new(ollama_url, model));
+        tracing::info!(model = %model, url = %ollama_url, "using pooled OllamaConsolidator");
+        return Arc::new(OllamaConsolidator::with_egress(ollama_url, model, egress));
     }
     Arc::new(HeuristicConsolidator)
 }

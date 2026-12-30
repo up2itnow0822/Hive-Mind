@@ -6,6 +6,7 @@ mod embedders;
 mod enterprise_api;
 mod gossip;
 mod ui;
+mod vault_watcher;
 
 use clap::{Parser, Subcommand};
 use hive_core::{
@@ -17,8 +18,9 @@ use tracing_subscriber::EnvFilter;
 use crate::api::{build_router, AppState};
 use crate::consolidator::build_consolidator;
 use crate::egress::OutboundGate;
-use crate::embedders::build_embedder;
+use crate::embedders::{build_embedder, build_reranker, ModelEgressGuard};
 use crate::gossip::spawn_gossip_loop;
+use crate::vault_watcher::spawn_vault_watcher;
 
 #[derive(Subcommand, Debug)]
 enum Command {
@@ -112,9 +114,13 @@ struct Args {
     #[arg(long, default_value = "")]
     peers: String,
 
-    /// Embedding backend: `local`, `openai`, `openai:<model>`, or `ollama:<model>`
+    /// Embedding backend: `onnx:bge-small-en-v1.5`, `onnx:nomic-embed-text-v1.5`, `onnx:all-minilm-l6-v2`, `onnx:bge-m3`, `ollama:<model>`, `openai:<model>`, `local`, or `hash`
     #[arg(long, default_value = "local")]
     embedder: String,
+
+    /// Optional local cross-encoder reranker: `none`, `onnx:bge-reranker-base`, or `onnx:jina-reranker-v1-turbo-en`
+    #[arg(long, default_value = "none")]
+    reranker: String,
 
     /// Nurse-Bee sleep consolidator: `heuristic` or `ollama:<model>` (e.g. `ollama:llama3.2:3b`)
     #[arg(long, default_value = "heuristic")]
@@ -189,6 +195,14 @@ struct Args {
     /// Optional explicit path to native Blood accelerator binary `hive-blood-engine` (env: HIVE_BLOOD_BIN)
     #[arg(long)]
     blood_bin: Option<String>,
+
+    /// Disable in-process Blood staticlib FFI and fall back to NDJSON daemon or Rust
+    #[arg(long, default_value_t = false)]
+    no_blood_ffi: bool,
+
+    /// Optional Markdown vault directory to watch live for `.md` changes (`--watch-vault <dir>`)
+    #[arg(long)]
+    watch_vault: Option<String>,
 }
 
 #[tokio::main]
@@ -250,8 +264,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_env_filter(EnvFilter::from_default_env().add_directive("info".parse()?))
         .init();
 
-    let embedder = build_embedder(&args.embedder, &args.openai_base_url, &args.ollama_url);
-    let consolidator = build_consolidator(&args.consolidator, &args.ollama_url);
+    let initial_enterprise = args.enterprise_auth
+        || std::env::var("HIVE_ENTERPRISE_AUTH")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    let initial_allow_private = args.allow_private_net.unwrap_or(!initial_enterprise);
+    let model_cache_store = args
+        .db
+        .as_deref()
+        .and_then(|p| hive_core::HiveStore::open(p).ok())
+        .map(std::sync::Arc::new);
+    let model_egress = ModelEgressGuard::new(
+        FederationPolicy::local_only(),
+        model_cache_store,
+        initial_allow_private,
+    );
+
+    let embedder = build_embedder(
+        &args.embedder,
+        &args.openai_base_url,
+        &args.ollama_url,
+        args.db.as_deref().map(std::path::Path::new),
+        model_egress.clone(),
+    );
+    let consolidator = build_consolidator(&args.consolidator, &args.ollama_url, model_egress.clone());
+    let reranker = build_reranker(&args.reranker);
 
     let mut node = match (&args.db, &args.key_file) {
         (Some(db_path), kf) => {
@@ -267,6 +304,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             n
         }
     };
+    node.reranker = reranker;
 
     // Apply explicit CLI federation consent policy if specified; otherwise preserve persisted policy or safe local_only default
     if let Some(raw_mode) = &args.federation_mode {
@@ -285,6 +323,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         node.set_federation_policy(pol)?;
     }
     let active_fed_mode = node.federation_policy.mode.as_str().to_string();
+    model_egress.set_policy(node.federation_policy.clone());
 
     let oidc_pk = args
         .oidc_issuer_pubkey
@@ -363,10 +402,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     state.backup_dir = backup_dir;
     state.enterprise_auth = enterprise_auth;
+    state.model_egress = Some(model_egress);
+    if args.no_blood_ffi {
+        std::env::set_var("HIVE_NO_BLOOD_FFI", "1");
+    }
     if let Some(bin_str) = args.blood_bin.as_deref() {
         state.blood = std::sync::Arc::new(hive_core::BloodBridge::discover(Some(
             std::path::Path::new(bin_str),
         )));
+    }
+    if let Some(watch_dir) = args.watch_vault.as_deref() {
+        spawn_vault_watcher(state.clone(), std::path::PathBuf::from(watch_dir));
     }
 
     // Best-effort initial peer discovery + key pinning if --peers provided.

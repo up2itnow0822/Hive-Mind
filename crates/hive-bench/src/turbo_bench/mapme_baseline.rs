@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use hive_core::{cosine_f32, EdgeType, Embedder, HiveNode, LocalHashEmbedder, MemoryTier};
+use hive_core::{cosine_f32, EdgeType, Embedder, HiveNode, MemoryTier};
 
 fn is_valid_engram(node: &HiveNode, id: &str) -> bool {
     node.engrams.get(id).is_some_and(|a| {
@@ -101,7 +101,7 @@ fn run_unweighted_ppr(node: &HiveNode, seeds: &[(String, f64)]) -> HashMap<Strin
 /// linear blend documented in `docs/reverse-engineering/mapme-dossier.md` §§2.1–2.5.
 pub fn run_mapme_5signal_baseline(
     node: &HiveNode,
-    embedder: &LocalHashEmbedder,
+    embedder: &dyn Embedder,
     query: &str,
     now_ref: i64,
 ) -> Vec<String> {

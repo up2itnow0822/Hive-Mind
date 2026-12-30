@@ -127,6 +127,12 @@ pub struct EngramActor {
     /// Server-authenticated principal subject recorded at ingest (immutable; prevents `author_agent` spoofing in k>=5 analytics).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ingested_by: Option<String>,
+    /// Canonical relative path inside a synced Obsidian Markdown vault (preserves original filename on round-trip).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_rel_path: Option<String>,
+    /// Optional human aliases (parsed from YAML frontmatter `aliases:`) used for `[[wikilink]]` resolution.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
 }
 
 impl EngramActor {
@@ -216,6 +222,8 @@ impl EngramActor {
             owner_migration_job_id: None,
             tenant_id: crate::enterprise_types::default_tenant_id(),
             ingested_by: None,
+            vault_rel_path: None,
+            aliases: Vec::new(),
         }
     }
 

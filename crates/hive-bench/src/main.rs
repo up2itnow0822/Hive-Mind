@@ -1,6 +1,7 @@
 mod blind_corpus;
 mod commercial_bench;
 mod enterprise_bench;
+mod p0_gate;
 mod turbo_bench;
 
 use std::net::TcpListener;
@@ -108,6 +109,10 @@ struct BenchArgs {
     /// Output path for the Cortex head-to-head JSON report (defaults to benchmarks/cortex-head-to-head.json)
     #[arg(long)]
     turbo_output: Option<PathBuf>,
+
+    /// Run Phase 1 P0.1–P0.5 mandatory acceptance gates (neural paraphrase, temporal, wikilink/vault, Blood FFI)
+    #[arg(long, default_value_t = false)]
+    p0_gate: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -464,6 +469,22 @@ fn find_hived_binary(explicit: Option<&Path>) -> Option<PathBuf> {
 
 fn main() {
     let args = BenchArgs::parse();
+    if args.p0_gate {
+        let out_path = args
+            .turbo_output
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("benchmarks/cortex-head-to-head.json"));
+        let (p0_rep, _) = p0_gate::run_p0_acceptance_gates(Some(&out_path), args.json);
+        if args.json {
+            println!("{}", serde_json::to_string_pretty(&p0_rep).unwrap());
+        }
+        if !p0_rep.all_passed {
+            eprintln!("ERROR: one or more P0.1–P0.5 acceptance gates failed.");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     if args.turbo_bench || args.suite.eq_ignore_ascii_case("turbo") {
         let out_path = args
             .turbo_output
@@ -739,6 +760,18 @@ fn main() {
     if (args.check_thresholds || args.release_gate) && !all_thresholds_passed {
         eprintln!("ERROR: one or more mandatory benchmark threshold gates failed.");
         std::process::exit(1);
+    }
+
+    if args.release_gate {
+        let out_path = args
+            .turbo_output
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("benchmarks/cortex-head-to-head.json"));
+        let (p0_rep, _) = p0_gate::run_p0_acceptance_gates(Some(&out_path), args.json);
+        if !p0_rep.all_passed {
+            eprintln!("ERROR: one or more Phase 1 P0.1–P0.5 mandatory acceptance gates failed.");
+            std::process::exit(1);
+        }
     }
 }
 

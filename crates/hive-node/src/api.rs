@@ -69,6 +69,8 @@ pub struct AppState {
     pub backup_dir: Option<PathBuf>,
     /// Supervised native Blood accelerator bridge (with deterministic Rust fallback).
     pub blood: Arc<BloodBridge>,
+    /// Shared governed-egress policy mirror for non-loopback embedders & consolidators.
+    pub model_egress: Option<crate::embedders::ModelEgressGuard>,
     /// Per-peer fixed-window rate limiter: `peer_id -> (window_start, request_count)`
     pub rate_limits: Arc<RwLock<HashMap<String, (Instant, u32)>>>,
     /// Bounded replay-protection nonce cache: `"{peer_id}:{nonce}" -> seen_unix_secs`
@@ -111,6 +113,7 @@ impl AppState {
             import_dir,
             backup_dir: None,
             blood: Arc::new(BloodBridge::discover(None)),
+            model_egress: None,
             rate_limits: Arc::new(RwLock::new(HashMap::new())),
             seen_nonces: Arc::new(RwLock::new(HashMap::new())),
         }
@@ -1471,6 +1474,9 @@ async fn update_federation_consent(
                 .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
         })
         .await?;
+    if let Some(ref guard) = state.model_egress {
+        guard.set_policy(updated.clone());
+    }
     if state.enterprise_auth {
         let mut node = state.node.write().await;
         record_compliance_audit_strict(

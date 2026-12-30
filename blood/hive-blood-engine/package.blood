@@ -4,4 +4,7 @@ Package {
     entry: "hive_blood_engine.main"
     src: "src"
     toolchain: "0.0.26"
+    ffi: Ffi {
+        symbols: ["blood_*"]
+    }
 }

@@ -16,6 +16,7 @@ pub(crate) struct ParsedMarkdownNote {
     pub owned_tier: Option<String>,
     pub owned_privacy: Option<String>,
     pub owned_tags: Vec<String>,
+    pub owned_aliases: Vec<String>,
     pub owned_importance: Option<u8>,
     pub foreign_cssclasses: Vec<String>,
     pub foreign_lines: Vec<String>,
@@ -141,6 +142,7 @@ fn apply_owned_fm_kv(note: &mut ParsedMarkdownNote, key: &str, val: &str) {
         "privacy_tier" => note.owned_privacy = Some(unquote_yaml(val)),
         "importance" => note.owned_importance = unquote_yaml(val).parse::<u8>().ok(),
         "tags" => note.owned_tags.extend(parse_inline_yaml_list(val)),
+        "aliases" => note.owned_aliases.extend(parse_inline_yaml_list(val)),
         "cssclasses" => {
             for cls in parse_inline_yaml_list(val) {
                 if !OWNED_CSS_CLASSES.contains(&cls.as_str()) {
@@ -156,16 +158,19 @@ fn apply_fm_list_item(note: &mut ParsedMarkdownNote, list_key: Option<&str>, lin
     let clean = unquote_yaml(item.trim());
     match list_key {
         Some("tags") if !clean.is_empty() => note.owned_tags.push(clean),
+        Some("aliases") if !clean.is_empty() => note.owned_aliases.push(clean),
         Some("cssclasses") if !clean.is_empty() && !OWNED_CSS_CLASSES.contains(&clean.as_str()) => {
             note.foreign_cssclasses.push(clean);
         }
-        Some(k) if k != "tags" && k != "cssclasses" => note.foreign_lines.push(line.to_string()),
+        Some(k) if k != "tags" && k != "aliases" && k != "cssclasses" => {
+            note.foreign_lines.push(line.to_string())
+        }
         _ => {}
     }
 }
 
 const OWNED_FM_KEYS: &[&str] = &[
-    "id", "type", "tier", "status", "privacy_tier", "tags", "q_value", "importance",
+    "id", "type", "tier", "status", "privacy_tier", "tags", "aliases", "q_value", "importance",
     "created", "updated", "provenance_source", "provenance_reason", "provenance_at", "cssclasses",
 ];
 
@@ -235,6 +240,16 @@ pub fn engram_vault_rel_path(actor: &EngramActor) -> String {
     format!("{folder}/{}", slugify_filename(&derive_title(&actor.content), &actor.id))
 }
 
+pub fn canonical_engram_vault_rel_path(actor: &EngramActor) -> String {
+    actor
+        .vault_rel_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with('/') && !s.contains(".."))
+        .map(str::to_string)
+        .unwrap_or_else(|| engram_vault_rel_path(actor))
+}
+
 fn format_unix_rfc3339(ts: i64) -> String {
     DateTime::<Utc>::from_timestamp(ts, 0).unwrap_or_else(Utc::now).to_rfc3339()
 }
@@ -286,6 +301,15 @@ pub(crate) fn render_engram_markdown(
         out.push_str("tags:\n");
         for tag in &actor.tags {
             let clean = tag.trim().trim_start_matches('#');
+            if !clean.is_empty() {
+                out.push_str(&format!("  - {}\n", yaml_quote(clean)));
+            }
+        }
+    }
+    if !actor.aliases.is_empty() {
+        out.push_str("aliases:\n");
+        for alias in &actor.aliases {
+            let clean = alias.trim();
             if !clean.is_empty() {
                 out.push_str(&format!("  - {}\n", yaml_quote(clean)));
             }

@@ -435,3 +435,39 @@ test "property: quadtree root_mass equals exact sum of body strengths" (seed: u6
     let qt = hive_blood_engine.quadtree.build(xs, ys, ss)
     assert std.f64.abs(hive_blood_engine.quadtree.root_mass(qt) - expected) < 1e-6
 }
+
+// ---------- C-ABI FFI Validation Tests ----------
+
+test "ffi exports enforce version, null/param validation, and zero-doc fast paths" {
+    assert hive_blood_engine.ffi.blood_ffi_version() == 1u32
+    assert hive_blood_engine.ffi.blood_hamming_topk(
+        .None, .None, std.ffi.CSize.from_u64(4u64), std.ffi.CSize.from_u64(2u64),
+        std.ffi.CSize.from_u64(2u64), .None, .None,
+    ) == -1i32
+    assert hive_blood_engine.ffi.blood_hamming_topk(
+        .None, .None, std.ffi.CSize.from_u64(4u64), std.ffi.CSize.from_u64(0u64),
+        std.ffi.CSize.from_u64(2u64), .None, .None,
+    ) == -2i32
+    assert hive_blood_engine.ffi.blood_hamming_topk(
+        .None, .None, std.ffi.CSize.from_u64(0u64), std.ffi.CSize.from_u64(2u64),
+        std.ffi.CSize.from_u64(2u64), .None, .None,
+    ) == 0i32
+    assert hive_blood_engine.ffi.blood_cosine_i8_topk(
+        .None, .None, std.ffi.CSize.from_u64(4u64), std.ffi.CSize.from_u64(8u64),
+        std.ffi.CSize.from_u64(0u64), .None, .None,
+    ) == -2i32
+    assert hive_blood_engine.ffi.blood_hybrid_rerank(
+        .None, .None, .None, .None, .None, .None, .None,
+        std.ffi.CSize.from_u64(4u64), .None, std.ffi.CSize.from_u64(2u64), .None, .None,
+    ) == -1i32
+    assert hive_blood_engine.ffi.blood_barnes_hut_step(
+        .None, .None, .None, .None, .None, .None, .None, .None, .None,
+        std.ffi.CSize.from_u64(2u64), .None, .None, .None, .None,
+        std.ffi.CSize.from_u64(0u64), .None, 0u32,
+    ) == -2i32
+    assert hive_blood_engine.ffi.blood_barnes_hut_step(
+        .None, .None, .None, .None, .None, .None, .None, .None, .None,
+        std.ffi.CSize.from_u64(2u64), .None, .None, .None, .None,
+        std.ffi.CSize.from_u64(0u64), .None, 5u32,
+    ) == -1i32
+}
