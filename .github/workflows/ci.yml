@@ -66,29 +66,9 @@ jobs:
       - name: Install Blood v0.0.26 & build/test hive-blood-engine staticlib
         run: |
           set -euo pipefail
-          BLOOD_VER="0.0.26"
-          BLOOD_URL="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VER}/blood-${BLOOD_VER}-linux-x86_64.tar.gz"
-          BLOOD_SHA="48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6"
-          TMP_DIR="$(mktemp -d)"
-          trap 'rm -rf "$TMP_DIR"' EXIT
-          curl --proto '=https' --tlsv1.2 -fsSL "$BLOOD_URL" -o "$TMP_DIR/blood.tar.gz"
-          echo "${BLOOD_SHA}  $TMP_DIR/blood.tar.gz" | sha256sum -c -
-          DEST="$HOME/.blood/toolchains/v${BLOOD_VER}"
-          mkdir -p "$DEST" "$HOME/.blood/bin"
-          tar -xzf "$TMP_DIR/blood.tar.gz" -C "$DEST"
-          BLOOD_EXE="$(find "$DEST" -maxdepth 3 -type f -name blood | head -n 1)"
-          if [ -z "$BLOOD_EXE" ]; then
-            echo "ERROR: blood executable not found inside extracted archive:" >&2
-            find "$DEST" -maxdepth 3 >&2
-            exit 1
-          fi
-          chmod +x "$BLOOD_EXE"
-          BLOOD_DIR="$(dirname "$BLOOD_EXE")"
-          ln -sf "$BLOOD_EXE" "$HOME/.blood/bin/blood"
-          echo "$BLOOD_DIR" >> "$GITHUB_PATH"
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-          export PATH="$HOME/.blood/bin:$BLOOD_DIR:$PATH"
-          blood --version
+          bash scripts/test-install-blood.sh
+          bash scripts/install-blood.sh
+          export PATH="$HOME/.blood/bin:$PATH"
           sh scripts/build-blood.sh --test
           sh scripts/build-blood.sh --release
 

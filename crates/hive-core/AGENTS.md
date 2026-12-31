@@ -19,7 +19,7 @@ Owns the core Rust library for HIVE MIND: virtual micro-actor memories (`EngramA
 - **Multi-tenant boundaries:** Enforce tenant scoping across storage, secondary indexes, provenance chains (reject dangling/cross-tenant `derived_from_ids`), composite-PK `migration_jobs`, and Cortex tables (`cortex_inbox_items`, `cortex_vault_links`, `cortex_serendipity_bridges`).
 - **Append-only audit:** `enterprise_audit_chain` and `enterprise_audit_checkpoints` remain protected by SQLite `BEFORE UPDATE`/`BEFORE DELETE` triggers + SHA-256 chain + Ed25519 signatures.
 - **Analytics privacy:** Clamp `k_min >= 5` fail-closed and exclude revoked/deleted memories.
-- **Blood fallback:** Accelerator calls (`ndjson-v1`) must fail back seamlessly to deterministic Rust implementations when the Blood binary is absent, fails `--health`, or hits timeout/size ceilings.
+- **Blood fallback:** Accelerator calls (`ndjson-v1`) must fail back seamlessly to deterministic Rust implementations when the Blood binary is absent, fails `--health`, or hits timeout/size ceilings. Cross-crate callers must query `hive_core::is_blood_ffi_linked()` rather than `cfg!(hive_blood_ffi)` (which is emitted only inside `hive-core/build.rs`).
 - **Branding:** Export zero `MapMe`/`mapme` strings in generated vault notes, schemas, or API payloads.
 
 ## Work Guidance

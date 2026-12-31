@@ -18,6 +18,10 @@ pub use fallback::{
 };
 pub use types::*;
 
+pub fn is_blood_ffi_linked() -> bool {
+    ffi::ffi_version().is_some()
+}
+
 struct BridgeInner {
     daemon: Option<DaemonProcess>,
     started_at: Instant,

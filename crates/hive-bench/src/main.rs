@@ -770,7 +770,7 @@ fn main() {
         let (p0_rep, _) = p0_gate::run_p0_acceptance_gates(
             Some(&out_path),
             args.json,
-            hive_core::blood_bridge::ffi::ffi_version().is_some(),
+            hive_core::is_blood_ffi_linked(),
         );
         if !p0_rep.all_passed {
             eprintln!("ERROR: one or more Phase 1 P0.1–P0.5 mandatory acceptance gates failed.");

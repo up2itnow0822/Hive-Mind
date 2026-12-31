@@ -109,10 +109,10 @@ pub use vaccine::{
     VaccineRule,
 };
 pub use blood_bridge::{
-    discover_blood_binary, quantize_binary_words, rust_batch_cosine_i8, rust_batch_hamming,
-    rust_rerank, BloodBridge, BloodForceConfig, BloodForceLink, BloodForceNode, BloodHammingMatch,
-    BloodLayoutResult, BloodRankedHit, BloodRerankCandidate, BloodRerankWeights, BloodStats,
-    BloodStatusReport,
+    discover_blood_binary, is_blood_ffi_linked, quantize_binary_words, rust_batch_cosine_i8,
+    rust_batch_hamming, rust_rerank, BloodBridge, BloodForceConfig, BloodForceLink, BloodForceNode,
+    BloodHammingMatch, BloodLayoutResult, BloodRankedHit, BloodRerankCandidate, BloodRerankWeights,
+    BloodStats, BloodStatusReport,
 };
 pub use credential_guard::{
     contains_secret, redact_credentials, redact_for_serving, redact_json_value, REDACTED_TOKEN,
