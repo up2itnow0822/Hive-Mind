@@ -23,3 +23,5 @@ url.workspace = true
 rusqlite.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+fastembed.workspace = true
+tiktoken-rs.workspace = true

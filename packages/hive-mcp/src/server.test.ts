@@ -214,14 +214,41 @@ describe("HiveMcpServer live JSON-RPC integration against hived", () => {
     expect(exp.payload).not.toContain("adr:otel-2025");
     expect(exp.payload).toContain(b.id);
 
-    // v2.0.0 Enterprise MCP tools (22 tools total)
+    // v2.0.2 + Cortex + Self-Improve + SOTA Phase 2 MCP tools (47 tools total, 7 resources total)
     const toolsList = await mcp.handleRequest({ jsonrpc: "2.0", id: 31, method: "tools/list" });
     const allToolNames = (toolsList?.result as { tools: Array<{ name: string }> }).tools.map((t) => t.name);
-    expect(allToolNames.length).toBe(22);
+    expect(allToolNames.length).toBe(47);
     expect(allToolNames).toContain("hive_enterprise_audit");
     expect(allToolNames).toContain("hive_fleet_status");
     expect(allToolNames).toContain("hive_learning_analytics");
     expect(allToolNames).toContain("hive_marketplace");
+    expect(allToolNames).toContain("hive_turbo_recall");
+    expect(allToolNames).toContain("hive_graph_snapshot");
+    expect(allToolNames).toContain("hive_graph_layout");
+    expect(allToolNames).toContain("hive_vault_sync");
+    expect(allToolNames).toContain("hive_vault_canvas");
+    expect(allToolNames).toContain("hive_vault_bases");
+    expect(allToolNames).toContain("hive_inbox_list");
+    expect(allToolNames).toContain("hive_inbox_decide");
+    expect(allToolNames).toContain("hive_serendipity");
+    expect(allToolNames).toContain("hive_blood_status");
+    expect(allToolNames).toContain("hive_self_improve_status");
+    expect(allToolNames).toContain("hive_self_improve_cycle");
+    expect(allToolNames).toContain("hive_ingest_conversation");
+    expect(allToolNames).toContain("hive_core_memory_list");
+    expect(allToolNames).toContain("hive_context_pack");
+    expect(allToolNames).toContain("hive_preflight_route");
+    expect(allToolNames).toContain("hive_preflight_check");
+    expect(allToolNames).toContain("hive_self_improve_archive");
+    expect(allToolNames).toContain("hive_self_improve_restore");
+
+    const resList = await mcp.handleRequest({ jsonrpc: "2.0", id: 311, method: "resources/list" });
+    const allResUris = (resList?.result as { resources: Array<{ uri: string }> }).resources.map((r) => r.uri);
+    expect(allResUris.length).toBe(7);
+    expect(allResUris).toContain("hive://graph");
+    expect(allResUris).toContain("hive://inbox");
+    expect(allResUris).toContain("hive://core-memory");
+    expect(allResUris).toContain("hive://preflight");
 
     const auditVer = await callTool(32, "hive_enterprise_audit", { action: "verify" });
     expect(auditVer.verified).toBe(true);

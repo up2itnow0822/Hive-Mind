@@ -634,6 +634,7 @@ impl HiveNode {
         self.engrams.remove(id);
         self.hnsw.remove(id);
         self.token_index.remove(id);
+        self.turbo_index.remove(id);
         for neighbor in updated_neighbors {
             let nid = neighbor.id.clone();
             self.engrams.insert(nid, neighbor);
@@ -1029,6 +1030,8 @@ impl HiveNode {
                         is_inferred: true,
                     }),
                     tenant_id: Some(existing.tenant_id.clone()),
+                    valid_from: None,
+                    valid_to: None,
                 })?;
                 if let Some(subj) = ingested_by {
                     merged_actor.ingested_by = Some(subj.to_string());
@@ -1541,6 +1544,7 @@ impl HiveNode {
         for eid in &all_affected {
             self.hnsw.remove(eid);
             self.token_index.remove(eid);
+            self.turbo_index.remove(eid);
         }
         Ok(healed.len())
     }
@@ -1743,6 +1747,7 @@ impl HiveNode {
             self.engrams.insert(eid.clone(), actor);
             self.hnsw.remove(&eid);
             self.token_index.remove(&eid);
+            self.turbo_index.remove(&eid);
         }
         for audit in audits {
             self.mutation_audit.insert(0, audit);
@@ -2928,6 +2933,7 @@ impl HiveNode {
             self.engrams.remove(eid);
             self.hnsw.remove(eid);
             self.token_index.remove(eid);
+            self.turbo_index.remove(eid);
         }
         for survivor in updated_survivors {
             let sid = survivor.id.clone();
@@ -4006,12 +4012,20 @@ mod tests {
                     edge_type: EdgeType::Associates,
                     weight: 0.03, // Below normal 0.08 pruning threshold!
                     updated_at: historical_ts,
+                    valid_from: None,
+                    valid_to: None,
+                    recorded_at: historical_ts,
+                    invalidated_at: None,
                 },
                 EngramEdge {
                     target_id: e2.id.clone(),
                     edge_type: EdgeType::Causes,
                     weight: 0.77,
                     updated_at: historical_ts + 55,
+                    valid_from: None,
+                    valid_to: None,
+                    recorded_at: historical_ts + 55,
+                    invalidated_at: None,
                 },
             ];
             a1.clone()
@@ -4332,6 +4346,10 @@ mod tests {
                 edge_type: EdgeType::Causes,
                 weight: 0.03125_f32,
                 updated_at: ts,
+                valid_from: None,
+                valid_to: None,
+                recorded_at: ts,
+                invalidated_at: None,
             });
             let snap = a1.clone();
             src.store_ref().unwrap().upsert_engram(&snap).unwrap();
@@ -4344,6 +4362,10 @@ mod tests {
                 edge_type: EdgeType::Shortcut,
                 weight: 0.625_f32,
                 updated_at: ts + 9,
+                valid_from: None,
+                valid_to: None,
+                recorded_at: ts + 9,
+                invalidated_at: None,
             });
             let snap = a3.clone();
             src.store_ref().unwrap().upsert_engram(&snap).unwrap();
@@ -4933,6 +4955,10 @@ mod tests {
                     edge_type: et,
                     weight: wt,
                     updated_at: ts,
+                    valid_from: None,
+                    valid_to: None,
+                    recorded_at: ts,
+                    invalidated_at: None,
                 });
             }
             let snap = act.clone();

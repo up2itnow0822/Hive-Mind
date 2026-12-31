@@ -15,6 +15,18 @@ import {
   PrivacyTier,
   SourceType,
 } from "@hive-mind/sdk";
+import {
+  CORTEX_BOOL_FLAGS,
+  CORTEX_HELP_LINES,
+  CORTEX_VALUE_FLAGS,
+  dispatchCortexCommand,
+} from "./cortex.js";
+import {
+  dispatchSotaCommand,
+  SOTA_BOOL_FLAGS,
+  SOTA_HELP_LINES,
+  SOTA_VALUE_FLAGS,
+} from "./sota.js";
 import { ForagerCoordinator, LiveHttpFetcher, MockWebNetwork } from "@hive-mind/forager";
 import {
   assertConsentDiscoveryBlock,
@@ -101,6 +113,8 @@ const VALUE_FLAGS = new Set([
   "--ttl",
   "--key-id",
   "--k-min",
+  ...CORTEX_VALUE_FLAGS,
+  ...SOTA_VALUE_FLAGS,
 ]);
 const BOOL_FLAGS = new Set([
   "--quarantine",
@@ -124,6 +138,8 @@ const BOOL_FLAGS = new Set([
   "--hard",
   "--include-deleted",
   "--csv",
+  ...CORTEX_BOOL_FLAGS,
+  ...SOTA_BOOL_FLAGS,
 ]);
 const VALID_TIERS = new Set(["archived", "temp", "short", "medium", "long", "perm"]);
 
@@ -1212,14 +1228,18 @@ async function main(): Promise<void> {
       break;
     }
     default: {
+      if (await dispatchCortexCommand(cmd, client, parsed)) break;
+      if (await dispatchSotaCommand(cmd, client, parsed)) break;
       console.log(
         [
-          "HIVE MIND CLI (v2.0.2)",
+          "HIVE MIND CLI (v2.0.2 + Cortex)",
           "Commands:",
           "  init [--port 7701] [--no-mcp]                  Start local-only hived & auto-wire AI clients (Claude/Grok/Cursor)",
           "  tour [--auto]                                  Run 60-second interactive first-run walkthrough",
           "  demo [--interactive]                           Run live 2-node federation + forager + verified backup + immune demo",
           "  status [--url URL]                             Inspect node status, tiers, telemetry, consent & antibodies",
+          ...CORTEX_HELP_LINES,
+          ...SOTA_HELP_LINES,
           "  inspect [id] [--q QUERY] [--tier T] [--limit]  Server-side 100k+ memory search/filter or single-engram inspection",
           "  contradictions [list|scan|resolve <id>]        Inspect or resolve competing assertions side-by-side",
           "  provenance [engram_id]                         Trace memory derivation chain or list revoked sources",

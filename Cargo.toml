@@ -36,6 +36,9 @@ axum = { version = "0.7", features = ["ws"] }
 tower-http = { version = "0.6", features = ["cors", "trace"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "blocking"] }
 clap = { version = "4", features = ["derive"] }
+fastembed = { version = "8.1", default-features = false, features = ["onnx", "ort-download-binaries-rustls-tls", "hf-hub-rustls-tls", "fancy-regex"] }
+notify = "9.0"
+tiktoken-rs = "0.6"
 hive-core = { path = "crates/hive-core" }
 
 [profile.dev.package.curve25519-dalek]

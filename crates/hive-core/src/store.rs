@@ -721,6 +721,194 @@ impl HiveStore {
             .map_err(|e| HiveError::Storage(e.to_string()))?;
         drop(conn);
         self.init_enterprise_schema()?;
+        self.init_cortex_schema()?;
+        self.init_sota_schema()?;
+        Ok(())
+    }
+
+    pub fn with_conn<F, T>(&self, f: F) -> HiveResult<T>
+    where
+        F: FnOnce(&mut Connection) -> HiveResult<T>,
+    {
+        let mut conn = self.lock_conn()?;
+        f(&mut conn)
+    }
+
+    fn init_sota_schema(&self) -> HiveResult<()> {
+        let mut conn = self.lock_conn()?;
+        crate::store_sota::init_sota_schema(&mut conn)
+    }
+
+    fn init_cortex_schema(&self) -> HiveResult<()> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        let cortex_ver: i64 = tx
+            .query_row(
+                "SELECT version FROM schema_migrations WHERE name = 'v2.1.0_cortex'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| HiveError::Storage(e.to_string()))?
+            .unwrap_or(0);
+
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS cortex_inbox_items (
+                 tenant_id TEXT NOT NULL DEFAULT 'default',
+                 id TEXT NOT NULL,
+                 category TEXT NOT NULL,
+                 status TEXT NOT NULL,
+                 title TEXT NOT NULL,
+                 summary TEXT NOT NULL,
+                 confidence REAL NOT NULL,
+                 engram_ids_json TEXT NOT NULL,
+                 evidence_sha256 TEXT NOT NULL,
+                 payload_json TEXT NOT NULL,
+                 created_at INTEGER NOT NULL,
+                 updated_at INTEGER NOT NULL,
+                 snoozed_until INTEGER,
+                 decided_by TEXT,
+                 decided_at INTEGER,
+                 PRIMARY KEY (tenant_id, id)
+             );
+             CREATE INDEX IF NOT EXISTS idx_cortex_inbox_tenant_status
+                 ON cortex_inbox_items(tenant_id, status, created_at DESC);
+
+             CREATE TABLE IF NOT EXISTS cortex_vault_links (
+                 tenant_id TEXT NOT NULL DEFAULT 'default',
+                 engram_id TEXT NOT NULL,
+                 vault_path TEXT NOT NULL,
+                 content_sha256 TEXT NOT NULL,
+                 last_synced_at INTEGER NOT NULL,
+                 PRIMARY KEY (tenant_id, engram_id)
+             );
+
+             CREATE TABLE IF NOT EXISTS cortex_serendipity_bridges (
+                 tenant_id TEXT NOT NULL DEFAULT 'default',
+                 id TEXT NOT NULL,
+                 mode TEXT NOT NULL,
+                 score REAL NOT NULL,
+                 graph_distance INTEGER NOT NULL,
+                 payload_json TEXT NOT NULL,
+                 created_at INTEGER NOT NULL,
+                 PRIMARY KEY (tenant_id, id)
+             );
+             CREATE INDEX IF NOT EXISTS idx_cortex_serendipity_tenant_score
+                 ON cortex_serendipity_bridges(tenant_id, score DESC);
+
+             CREATE TABLE IF NOT EXISTS self_improve_cycles (
+                 tenant_id TEXT NOT NULL DEFAULT 'default',
+                 id TEXT NOT NULL,
+                 timestamp INTEGER NOT NULL,
+                 payload_json TEXT NOT NULL,
+                 PRIMARY KEY (tenant_id, id)
+             );
+             CREATE INDEX IF NOT EXISTS idx_self_improve_cycles_ts
+                 ON self_improve_cycles(tenant_id, timestamp DESC);
+
+             CREATE TABLE IF NOT EXISTS reuse_tracker (
+                 tenant_id TEXT NOT NULL DEFAULT 'default',
+                 task_key TEXT NOT NULL,
+                 count INTEGER NOT NULL,
+                 updated_at INTEGER NOT NULL,
+                 PRIMARY KEY (tenant_id, task_key)
+             );
+
+             CREATE TABLE IF NOT EXISTS self_improve_undo_archive (
+                 tenant_id TEXT NOT NULL DEFAULT 'default',
+                 id TEXT NOT NULL,
+                 created_at INTEGER NOT NULL,
+                 payload_json TEXT NOT NULL,
+                 PRIMARY KEY (tenant_id, id)
+             );
+
+             CREATE TABLE IF NOT EXISTS embedding_cache (
+                 model_id TEXT NOT NULL,
+                 text_sha256 TEXT NOT NULL,
+                 dim INTEGER NOT NULL,
+                 vec_blob BLOB NOT NULL,
+                 updated_at INTEGER NOT NULL,
+                 PRIMARY KEY (model_id, text_sha256)
+             );",
+        )
+        .map_err(|e| HiveError::Storage(format!("v2.1.0_cortex schema creation failed: {e}")))?;
+
+        if cortex_ver < 1 {
+            tx.execute(
+                "INSERT INTO schema_migrations (name, version) VALUES ('v2.1.0_cortex', 1)
+                 ON CONFLICT(name) DO UPDATE SET version = excluded.version",
+                [],
+            )
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        }
+        tx.commit()
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn get_cached_embedding(
+        &self,
+        model_id: &str,
+        text_sha256: &str,
+    ) -> HiveResult<Option<Vec<f32>>> {
+        let conn = self.lock_conn()?;
+        let row: Option<(i64, Vec<u8>)> = conn
+            .query_row(
+                "SELECT dim, vec_blob FROM embedding_cache WHERE model_id = ?1 AND text_sha256 = ?2",
+                params![model_id, text_sha256],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| HiveError::Storage(e.to_string()))?;
+        let Some((dim, blob)) = row else {
+            return Ok(None);
+        };
+        let dim_u = usize::try_from(dim).unwrap_or(0);
+        if dim_u == 0 || blob.len() != dim_u * 4 {
+            return Ok(None);
+        }
+        let vec = blob
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        Ok(Some(vec))
+    }
+
+    pub fn put_cached_embedding(
+        &self,
+        model_id: &str,
+        text_sha256: &str,
+        vec: &[f32],
+    ) -> HiveResult<()> {
+        if vec.is_empty() {
+            return Ok(());
+        }
+        let mut blob = Vec::with_capacity(vec.len() * 4);
+        for &v in vec {
+            blob.extend_from_slice(&v.to_le_bytes());
+        }
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO embedding_cache (model_id, text_sha256, dim, vec_blob, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(model_id, text_sha256) DO UPDATE SET
+               dim = excluded.dim,
+               vec_blob = excluded.vec_blob,
+               updated_at = excluded.updated_at",
+            params![
+                model_id,
+                text_sha256,
+                vec.len() as i64,
+                blob,
+                crate::types::now_unix_secs()
+            ],
+        )
+        .map_err(|e| HiveError::Storage(e.to_string()))?;
         Ok(())
     }
 
@@ -739,9 +927,10 @@ impl HiveStore {
                      id, payload_json, tier, is_active, updated_at,
                      kind, privacy_tier, quarantined, pinned, deleted_at,
                      revoked, superseded_by, source_id, source_type, author_agent, confidence, created_at,
-                     owner_migration_job_id, tenant_id
+                     owner_migration_job_id, tenant_id,
+                     valid_from, valid_to, recorded_at, invalidated_at, vault_rel_path
                  )
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)
                  ON CONFLICT(id) DO UPDATE SET
                    payload_json = excluded.payload_json,
                    tier = excluded.tier,
@@ -760,7 +949,12 @@ impl HiveStore {
                    confidence = excluded.confidence,
                    created_at = excluded.created_at,
                    owner_migration_job_id = excluded.owner_migration_job_id,
-                   tenant_id = excluded.tenant_id
+                   tenant_id = excluded.tenant_id,
+                   valid_from = excluded.valid_from,
+                   valid_to = excluded.valid_to,
+                   recorded_at = excluded.recorded_at,
+                   invalidated_at = excluded.invalidated_at,
+                   vault_rel_path = excluded.vault_rel_path
                  RETURNING rowid",
                 params![
                     actor.id,
@@ -781,7 +975,12 @@ impl HiveStore {
                     actor.q_value as f64,
                     actor.created_at,
                     actor.owner_migration_job_id,
-                    actor.tenant_id
+                    actor.tenant_id,
+                    actor.valid_from,
+                    actor.valid_to,
+                    actor.effective_recorded_at(),
+                    actor.invalidated_at,
+                    actor.vault_rel_path
                 ],
                 |r| r.get(0),
             )
@@ -824,9 +1023,10 @@ impl HiveStore {
                          id, payload_json, tier, is_active, updated_at,
                          kind, privacy_tier, quarantined, pinned, deleted_at,
                          revoked, superseded_by, source_id, source_type, author_agent, confidence, created_at,
-                         owner_migration_job_id, tenant_id
+                         owner_migration_job_id, tenant_id,
+                         valid_from, valid_to, recorded_at, invalidated_at, vault_rel_path
                      )
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)
                      ON CONFLICT(id) DO UPDATE SET
                        payload_json = excluded.payload_json,
                        tier = excluded.tier,
@@ -845,7 +1045,12 @@ impl HiveStore {
                        confidence = excluded.confidence,
                        created_at = excluded.created_at,
                        owner_migration_job_id = excluded.owner_migration_job_id,
-                       tenant_id = excluded.tenant_id
+                       tenant_id = excluded.tenant_id,
+                       valid_from = excluded.valid_from,
+                       valid_to = excluded.valid_to,
+                       recorded_at = excluded.recorded_at,
+                       invalidated_at = excluded.invalidated_at,
+                       vault_rel_path = excluded.vault_rel_path
                      RETURNING rowid",
                 )
                 .map_err(|e| HiveError::Storage(e.to_string()))?;
@@ -881,7 +1086,12 @@ impl HiveStore {
                             actor.q_value as f64,
                             actor.created_at,
                             actor.owner_migration_job_id,
-                            actor.tenant_id
+                            actor.tenant_id,
+                            actor.valid_from,
+                            actor.valid_to,
+                            actor.effective_recorded_at(),
+                            actor.invalidated_at,
+                            actor.vault_rel_path
                         ],
                         |r| r.get(0),
                     )
@@ -1926,9 +2136,10 @@ impl HiveStore {
                      id, payload_json, tier, is_active, updated_at,
                      kind, privacy_tier, quarantined, pinned, deleted_at,
                      revoked, superseded_by, source_id, source_type, author_agent, confidence, created_at,
-                     owner_migration_job_id, tenant_id
+                     owner_migration_job_id, tenant_id,
+                     valid_from, valid_to, recorded_at, invalidated_at, vault_rel_path
                  )
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)
                  ON CONFLICT(id) DO UPDATE SET
                    payload_json = excluded.payload_json,
                    tier = excluded.tier,
@@ -1947,7 +2158,12 @@ impl HiveStore {
                    confidence = excluded.confidence,
                    created_at = excluded.created_at,
                    owner_migration_job_id = excluded.owner_migration_job_id,
-                   tenant_id = excluded.tenant_id
+                   tenant_id = excluded.tenant_id,
+                   valid_from = excluded.valid_from,
+                   valid_to = excluded.valid_to,
+                   recorded_at = excluded.recorded_at,
+                   invalidated_at = excluded.invalidated_at,
+                   vault_rel_path = excluded.vault_rel_path
                  RETURNING rowid",
                 params![
                     actor.id,
@@ -1968,7 +2184,12 @@ impl HiveStore {
                     actor.q_value as f64,
                     actor.created_at,
                     actor.owner_migration_job_id,
-                    actor.tenant_id
+                    actor.tenant_id,
+                    actor.valid_from,
+                    actor.valid_to,
+                    actor.effective_recorded_at(),
+                    actor.invalidated_at,
+                    actor.vault_rel_path
                 ],
                 |r| r.get(0),
             )
@@ -2636,6 +2857,282 @@ pub fn render_memory_md(engrams: &[&EngramActor]) -> String {
         fmt_list(&learned),
         fmt_list(&tasks),
     )
+}
+
+impl HiveStore {
+    pub fn upsert_cortex_inbox_item(&self, item: &crate::inbox::InboxItem) -> HiveResult<()> {
+        let conn = self.lock_conn()?;
+        let engram_ids_json = serde_json::to_string(&item.engram_ids)?;
+        let payload_json = serde_json::to_string(&item.payload)?;
+        conn.execute(
+            "INSERT INTO cortex_inbox_items (
+                 tenant_id, id, category, status, title, summary, confidence,
+                 engram_ids_json, evidence_sha256, payload_json,
+                 created_at, updated_at, snoozed_until, decided_by, decided_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+             ON CONFLICT(tenant_id, id) DO UPDATE SET
+                 category = excluded.category,
+                 status = excluded.status,
+                 title = excluded.title,
+                 summary = excluded.summary,
+                 confidence = excluded.confidence,
+                 engram_ids_json = excluded.engram_ids_json,
+                 evidence_sha256 = excluded.evidence_sha256,
+                 payload_json = excluded.payload_json,
+                 updated_at = excluded.updated_at,
+                 snoozed_until = excluded.snoozed_until,
+                 decided_by = excluded.decided_by,
+                 decided_at = excluded.decided_at",
+            params![
+                item.tenant_id,
+                item.id,
+                item.category,
+                item.status,
+                item.title,
+                item.summary,
+                item.confidence,
+                engram_ids_json,
+                item.evidence_sha256,
+                payload_json,
+                item.created_at,
+                item.updated_at,
+                item.snoozed_until,
+                item.decided_by,
+                item.decided_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_cortex_inbox_items(&self) -> HiveResult<Vec<crate::inbox::InboxItem>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT tenant_id, id, category, status, title, summary, confidence,
+                    engram_ids_json, evidence_sha256, payload_json,
+                    created_at, updated_at, snoozed_until, decided_by, decided_at
+             FROM cortex_inbox_items",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let tenant_id: String = r.get(0)?;
+            let id: String = r.get(1)?;
+            let category: String = r.get(2)?;
+            let status: String = r.get(3)?;
+            let title: String = r.get(4)?;
+            let summary: String = r.get(5)?;
+            let confidence: f64 = r.get(6)?;
+            let engram_ids_json: String = r.get(7)?;
+            let evidence_sha256: String = r.get(8)?;
+            let payload_json: String = r.get(9)?;
+            let created_at: i64 = r.get(10)?;
+            let updated_at: i64 = r.get(11)?;
+            let snoozed_until: Option<i64> = r.get(12)?;
+            let decided_by: Option<String> = r.get(13)?;
+            let decided_at: Option<i64> = r.get(14)?;
+            let engram_ids: Vec<String> =
+                serde_json::from_str(&engram_ids_json).unwrap_or_default();
+            let payload: serde_json::Value =
+                serde_json::from_str(&payload_json).unwrap_or(serde_json::json!({}));
+            Ok(crate::inbox::InboxItem {
+                id,
+                tenant_id,
+                allowed_actions: crate::inbox::allowed_actions_for_category(&category),
+                category,
+                status,
+                title,
+                summary,
+                confidence,
+                created_at,
+                updated_at,
+                snoozed_until,
+                engram_ids,
+                evidence_sha256,
+                payload,
+                decided_by,
+                decided_at,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_cortex_vault_link(
+        &self,
+        tenant_id: &str,
+        engram_id: &str,
+        vault_path: &str,
+        content_sha256: &str,
+        last_synced_at: i64,
+    ) -> HiveResult<()> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO cortex_vault_links (tenant_id, engram_id, vault_path, content_sha256, last_synced_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(tenant_id, engram_id) DO UPDATE SET
+                 vault_path = excluded.vault_path,
+                 content_sha256 = excluded.content_sha256,
+                 last_synced_at = excluded.last_synced_at",
+            params![tenant_id, engram_id, vault_path, content_sha256, last_synced_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_cortex_vault_links(
+        &self,
+        tenant_scope: Option<&str>,
+    ) -> HiveResult<std::collections::HashMap<String, String>> {
+        let conn = self.lock_conn()?;
+        let mut map = std::collections::HashMap::new();
+        if let Some(tid) = tenant_scope {
+            let mut stmt = conn.prepare(
+                "SELECT engram_id, vault_path FROM cortex_vault_links WHERE tenant_id = ?1",
+            )?;
+            let rows = stmt.query_map(params![tid], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for r in rows {
+                let (k, v) = r?;
+                map.insert(k, v);
+            }
+        } else {
+            let mut stmt = conn.prepare("SELECT engram_id, vault_path FROM cortex_vault_links")?;
+            let rows = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for r in rows {
+                let (k, v) = r?;
+                map.insert(k, v);
+            }
+        }
+        Ok(map)
+    }
+
+    pub fn upsert_cortex_serendipity_bridge(
+        &self,
+        tenant_id: &str,
+        bridge: &crate::serendipity::SerendipityBridge,
+        created_at: i64,
+    ) -> HiveResult<()> {
+        let conn = self.lock_conn()?;
+        let payload_json = serde_json::to_string(bridge)?;
+        conn.execute(
+            "INSERT INTO cortex_serendipity_bridges (
+                 tenant_id, id, mode, score, graph_distance, payload_json, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(tenant_id, id) DO UPDATE SET
+                 mode = excluded.mode,
+                 score = excluded.score,
+                 graph_distance = excluded.graph_distance,
+                 payload_json = excluded.payload_json,
+                 created_at = excluded.created_at",
+            params![
+                tenant_id,
+                bridge.id,
+                bridge.mode,
+                bridge.score,
+                bridge.graph_distance as i64,
+                payload_json,
+                created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn insert_self_improve_cycle(
+        &self,
+        rec: &crate::self_improve::SelfImproveCycleRecord,
+    ) -> HiveResult<()> {
+        let conn = self.lock_conn()?;
+        let payload_json = serde_json::to_string(rec)?;
+        conn.execute(
+            "INSERT OR REPLACE INTO self_improve_cycles (tenant_id, id, timestamp, payload_json)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![rec.tenant_id, rec.id, rec.timestamp, payload_json],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_self_improve_cycles(
+        &self,
+    ) -> HiveResult<Vec<crate::self_improve::SelfImproveCycleRecord>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT payload_json FROM self_improve_cycles ORDER BY timestamp ASC",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            if let Ok(rec) = serde_json::from_str(&row?) {
+                out.push(rec);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_reuse_tracker(
+        &self,
+        tenant_id: &str,
+        task_key: &str,
+        count: u64,
+        updated_at: i64,
+    ) -> HiveResult<()> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO reuse_tracker (tenant_id, task_key, count, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(tenant_id, task_key) DO UPDATE SET
+                 count = excluded.count,
+                 updated_at = excluded.updated_at",
+            params![tenant_id, task_key, count as i64, updated_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_reuse_tracker(&self) -> HiveResult<std::collections::HashMap<String, u64>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare("SELECT task_key, count FROM reuse_tracker")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+        let mut map = std::collections::HashMap::new();
+        for row in rows {
+            let (k, c) = row?;
+            let entry = map.entry(k).or_insert(0u64);
+            *entry = (*entry).max(c.max(0) as u64);
+        }
+        Ok(map)
+    }
+
+    pub fn insert_self_improve_undo(
+        &self,
+        entry: &crate::self_improve::UndoArchiveEntry,
+    ) -> HiveResult<()> {
+        let conn = self.lock_conn()?;
+        let payload_json = serde_json::to_string(entry)?;
+        conn.execute(
+            "INSERT OR REPLACE INTO self_improve_undo_archive (tenant_id, id, created_at, payload_json)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![entry.tenant_id, entry.id, entry.created_at, payload_json],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_self_improve_undo(
+        &self,
+    ) -> HiveResult<Vec<crate::self_improve::UndoArchiveEntry>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT payload_json FROM self_improve_undo_archive ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            if let Ok(rec) = serde_json::from_str(&row?) {
+                out.push(rec);
+            }
+        }
+        Ok(out)
+    }
 }
 
 #[cfg(test)]

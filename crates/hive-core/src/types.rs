@@ -162,6 +162,33 @@ pub struct EngramEdge {
     pub edge_type: EdgeType,
     pub weight: f32,
     pub updated_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_from: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_to: Option<i64>,
+    #[serde(default)]
+    pub recorded_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invalidated_at: Option<i64>,
+}
+
+impl EngramEdge {
+    pub fn effective_recorded_at(&self) -> i64 {
+        if self.recorded_at > 0 { self.recorded_at } else { self.updated_at }
+    }
+
+    pub fn is_valid_at(&self, as_of: Option<i64>, now: i64) -> bool {
+        if let Some(t) = as_of {
+            let started = self.effective_recorded_at() <= t
+                || self.valid_from.is_some_and(|vf| vf <= t);
+            started
+                && self.invalidated_at.is_none_or(|inv| t < inv)
+                && self.valid_from.is_none_or(|vf| t >= vf)
+                && self.valid_to.is_none_or(|vt| t < vt)
+        } else {
+            self.invalidated_at.is_none() && self.valid_to.is_none_or(|vt| now < vt)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -609,6 +636,28 @@ pub enum HiveEvent {
         target_peer: String,
         bytes_sent: usize,
         allowed: bool,
+    },
+    VaultSynced {
+        direction: String,
+        imported: usize,
+        exported: usize,
+    },
+    InboxItemCreated {
+        item_id: String,
+        category: String,
+    },
+    InboxItemDecided {
+        item_id: String,
+        action: String,
+        new_status: String,
+    },
+    SerendipityDiscovered {
+        bridge_count: usize,
+    },
+    GraphLayoutComputed {
+        engine: String,
+        node_count: usize,
+        elapsed_ms: f64,
     },
 }
 

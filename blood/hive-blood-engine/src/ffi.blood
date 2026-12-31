@@ -1,0 +1,859 @@
+namespace hive_blood_engine.ffi
+
+pub const FFI_API_VERSION: u32 = 1u32
+pub const FFI_ERR_NULL: i32 = -1i32
+pub const FFI_ERR_INVALID_PARAM: i32 = -2i32
+pub const FFI_ERR_OUT_OF_RANGE: i32 = -3i32
+
+@export("blood_ffi_version")
+pub fn blood_ffi_version() -> u32 {
+    FFI_API_VERSION
+}
+
+// ---------- In-place zero-alloc top-k heaps ----------
+
+@inline
+priv fn hamming_worse(d_a: u32, i_a: u32, d_b: u32, i_b: u32) -> bool {
+    d_a > d_b || (d_a == d_b && i_a > i_b)
+}
+
+@inline
+priv fn sift_down_hamming(
+    out_idx: std.ffi.MutPtr<u32>,
+    out_dist: std.ffi.MutPtr<u32>,
+    len: u64,
+    start: u64,
+) needs { std.Unsafe } {
+    let pos: u64 = start
+    while true {
+        let left: u64 = pos * 2u64 + 1u64
+        if left >= len {
+            break
+        }
+        let right: u64 = left + 1u64
+        let best: u64 = left
+        let bd: u32 = std.ffi.MutPtr.read_at<u32>(out_dist, left)
+        let bi: u32 = std.ffi.MutPtr.read_at<u32>(out_idx, left)
+        if right < len {
+            let rd: u32 = std.ffi.MutPtr.read_at<u32>(out_dist, right)
+            let ri: u32 = std.ffi.MutPtr.read_at<u32>(out_idx, right)
+            if hamming_worse(rd, ri, bd, bi) {
+                best = right
+                bd = rd
+                bi = ri
+            }
+        }
+        let pd: u32 = std.ffi.MutPtr.read_at<u32>(out_dist, pos)
+        let pi: u32 = std.ffi.MutPtr.read_at<u32>(out_idx, pos)
+        if hamming_worse(bd, bi, pd, pi) {
+            std.ffi.MutPtr.write_at<u32>(out_dist, pos, bd)
+            std.ffi.MutPtr.write_at<u32>(out_idx, pos, bi)
+            std.ffi.MutPtr.write_at<u32>(out_dist, best, pd)
+            std.ffi.MutPtr.write_at<u32>(out_idx, best, pi)
+            pos = best
+        } else {
+            break
+        }
+    }
+}
+
+@inline
+priv fn score_worse(s_a: f32, i_a: u32, s_b: f32, i_b: u32) -> bool {
+    s_a < s_b || (s_a == s_b && i_a > i_b)
+}
+
+@inline
+priv fn sift_down_score(
+    out_idx: std.ffi.MutPtr<u32>,
+    out_scores: std.ffi.MutPtr<f32>,
+    len: u64,
+    start: u64,
+) needs { std.Unsafe } {
+    let pos: u64 = start
+    while true {
+        let left: u64 = pos * 2u64 + 1u64
+        if left >= len {
+            break
+        }
+        let right: u64 = left + 1u64
+        let best: u64 = left
+        let bs: f32 = std.ffi.MutPtr.read_at<f32>(out_scores, left)
+        let bi: u32 = std.ffi.MutPtr.read_at<u32>(out_idx, left)
+        if right < len {
+            let rs: f32 = std.ffi.MutPtr.read_at<f32>(out_scores, right)
+            let ri: u32 = std.ffi.MutPtr.read_at<u32>(out_idx, right)
+            if score_worse(rs, ri, bs, bi) {
+                best = right
+                bs = rs
+                bi = ri
+            }
+        }
+        let ps: f32 = std.ffi.MutPtr.read_at<f32>(out_scores, pos)
+        let pi: u32 = std.ffi.MutPtr.read_at<u32>(out_idx, pos)
+        if score_worse(bs, bi, ps, pi) {
+            std.ffi.MutPtr.write_at<f32>(out_scores, pos, bs)
+            std.ffi.MutPtr.write_at<u32>(out_idx, pos, bi)
+            std.ffi.MutPtr.write_at<f32>(out_scores, best, ps)
+            std.ffi.MutPtr.write_at<u32>(out_idx, best, pi)
+            pos = best
+        } else {
+            break
+        }
+    }
+}
+
+@inline
+priv fn heapsort_scores_desc(
+    oi: std.ffi.MutPtr<u32>,
+    os: std.ffi.MutPtr<f32>,
+    k: u64,
+) needs { std.Unsafe } {
+    let end: u64 = k
+    while end > 1u64 {
+        end -= 1u64
+        let s0: f32 = std.ffi.MutPtr.read_at<f32>(os, 0u64)
+        let i0: u32 = std.ffi.MutPtr.read_at<u32>(oi, 0u64)
+        let se: f32 = std.ffi.MutPtr.read_at<f32>(os, end)
+        let ie: u32 = std.ffi.MutPtr.read_at<u32>(oi, end)
+        std.ffi.MutPtr.write_at<f32>(os, 0u64, se)
+        std.ffi.MutPtr.write_at<u32>(oi, 0u64, ie)
+        std.ffi.MutPtr.write_at<f32>(os, end, s0)
+        std.ffi.MutPtr.write_at<u32>(oi, end, i0)
+        sift_down_score(oi, os, end, 0u64)
+    }
+}
+
+// ---------- Inner scoring kernels (zero alloc, overflow-wrap for SIMD/NEON) ----------
+
+@inline
+@overflow(wrap)
+priv fn hamming_row_u64(
+    q: std.ffi.Ptr<u64>,
+    doc: std.ffi.Ptr<u64>,
+    words_per_doc: u64,
+) -> u32 needs { std.Unsafe } {
+    let acc0: u64 = 0u64
+    let acc1: u64 = 0u64
+    let acc2: u64 = 0u64
+    let acc3: u64 = 0u64
+    let i: u64 = 0u64
+    let limit4: u64 = words_per_doc & (0xfffffffffffffffcu64)
+    while i < limit4 {
+        let x0: u64 = std.ffi.Ptr.read_at<u64>(q, i) ^ std.ffi.Ptr.read_at<u64>(doc, i)
+        let x1: u64 = std.ffi.Ptr.read_at<u64>(q, i + 1u64) ^ std.ffi.Ptr.read_at<u64>(doc, i + 1u64)
+        let x2: u64 = std.ffi.Ptr.read_at<u64>(q, i + 2u64) ^ std.ffi.Ptr.read_at<u64>(doc, i + 2u64)
+        let x3: u64 = std.ffi.Ptr.read_at<u64>(q, i + 3u64) ^ std.ffi.Ptr.read_at<u64>(doc, i + 3u64)
+        acc0 += std.u64.popcount(x0)
+        acc1 += std.u64.popcount(x1)
+        acc2 += std.u64.popcount(x2)
+        acc3 += std.u64.popcount(x3)
+        i += 4u64
+    }
+    let total: u64 = acc0 + acc1 + acc2 + acc3
+    while i < words_per_doc {
+        total += std.u64.popcount(std.ffi.Ptr.read_at<u64>(q, i) ^ std.ffi.Ptr.read_at<u64>(doc, i))
+        i += 1u64
+    }
+    if total > 0xffffffffu64 {
+        0xffffffffu32
+    } else {
+        total.to_u32()
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn cosine_i8_row_small(
+    q: std.ffi.Ptr<i8>,
+    doc: std.ffi.Ptr<i8>,
+    dim: u64,
+    inv_q_norm: f64,
+) -> f32 needs { std.Unsafe } {
+    let acc_dot0: simd<i32, 4> = std.simd.i32x4.splat(0i32)
+    let acc_dot1: simd<i32, 4> = std.simd.i32x4.splat(0i32)
+    let acc_dn0: simd<i32, 4> = std.simd.i32x4.splat(0i32)
+    let acc_dn1: simd<i32, 4> = std.simd.i32x4.splat(0i32)
+    let q_addr: u64 = std.ffi.Ptr.raw<i8>(q)
+    let d_addr: u64 = std.ffi.Ptr.raw<i8>(doc)
+
+    let i: u64 = 0u64
+    let limit32: u64 = dim & (0xffffffffffffffe0u64)
+    while i < limit32 {
+        let qa0: [i8; 16] = std.ffi.Ptr.read<[i8; 16]>(std.ffi.Ptr.from_raw<[i8; 16]>(q_addr + i))
+        let da0: [i8; 16] = std.ffi.Ptr.read<[i8; 16]>(std.ffi.Ptr.from_raw<[i8; 16]>(d_addr + i))
+        let qa1: [i8; 16] = std.ffi.Ptr.read<[i8; 16]>(std.ffi.Ptr.from_raw<[i8; 16]>(q_addr + i + 16u64))
+        let da1: [i8; 16] = std.ffi.Ptr.read<[i8; 16]>(std.ffi.Ptr.from_raw<[i8; 16]>(d_addr + i + 16u64))
+        let qv0: simd<i8, 16> = std.simd.i8x16.from_array(qa0)
+        let dv0: simd<i8, 16> = std.simd.i8x16.from_array(da0)
+        let qv1: simd<i8, 16> = std.simd.i8x16.from_array(qa1)
+        let dv1: simd<i8, 16> = std.simd.i8x16.from_array(da1)
+        acc_dot0 = std.simd.i8x16.sdot(acc_dot0, qv0, dv0)
+        acc_dn0 = std.simd.i8x16.sdot(acc_dn0, dv0, dv0)
+        acc_dot1 = std.simd.i8x16.sdot(acc_dot1, qv1, dv1)
+        acc_dn1 = std.simd.i8x16.sdot(acc_dn1, dv1, dv1)
+        i += 32u64
+    }
+    let limit16: u64 = dim & (0xfffffffffffffff0u64)
+    if i < limit16 {
+        let qa0: [i8; 16] = std.ffi.Ptr.read<[i8; 16]>(std.ffi.Ptr.from_raw<[i8; 16]>(q_addr + i))
+        let da0: [i8; 16] = std.ffi.Ptr.read<[i8; 16]>(std.ffi.Ptr.from_raw<[i8; 16]>(d_addr + i))
+        let qv0: simd<i8, 16> = std.simd.i8x16.from_array(qa0)
+        let dv0: simd<i8, 16> = std.simd.i8x16.from_array(da0)
+        acc_dot0 = std.simd.i8x16.sdot(acc_dot0, qv0, dv0)
+        acc_dn0 = std.simd.i8x16.sdot(acc_dn0, dv0, dv0)
+        i += 16u64
+    }
+
+    let dot: i32 = std.simd.i32x4.reduce_add(std.simd.i32x4.wrapping_add(acc_dot0, acc_dot1))
+    let dn: i32 = std.simd.i32x4.reduce_add(std.simd.i32x4.wrapping_add(acc_dn0, acc_dn1))
+    while i < dim {
+        let qv: i32 = std.ffi.Ptr.read_at<i8>(q, i).to_i32()
+        let dv: i32 = std.ffi.Ptr.read_at<i8>(doc, i).to_i32()
+        dot += qv * dv
+        dn += dv * dv
+        i += 1u64
+    }
+    if dn <= 0i32 {
+        return 0.0f32
+    }
+    let cos: f64 = dot.to_f64() * inv_q_norm / std.f64.sqrt(dn.to_f64())
+    std.f64.clamp(cos, -1.0, 1.0).to_f32()
+}
+
+@inline
+@overflow(wrap)
+priv fn cosine_i8_row_wide(
+    q: std.ffi.Ptr<i8>,
+    doc: std.ffi.Ptr<i8>,
+    dim: u64,
+    inv_q_norm: f64,
+) -> f32 needs { std.Unsafe } {
+    let dot: i64 = 0i64
+    let dn: i64 = 0i64
+    for i in 0..dim {
+        let qv: i64 = std.ffi.Ptr.read_at<i8>(q, i).to_i64()
+        let dv: i64 = std.ffi.Ptr.read_at<i8>(doc, i).to_i64()
+        dot += qv * dv
+        dn += dv * dv
+    }
+    if dn <= 0i64 {
+        return 0.0f32
+    }
+    let cos: f64 = dot.to_f64() * inv_q_norm / std.f64.sqrt(dn.to_f64())
+    std.f64.clamp(cos, -1.0, 1.0).to_f32()
+}
+
+@inline
+@overflow(wrap)
+priv fn norm_sq_i8_ptr(p: std.ffi.Ptr<i8>, dim: u64) -> i64 needs { std.Unsafe } {
+    let acc: i64 = 0i64
+    for i in 0..dim {
+        let v: i64 = std.ffi.Ptr.read_at<i8>(p, i).to_i64()
+        acc += v * v
+    }
+    acc
+}
+
+@inline
+priv fn sanitize_f32(x: f32) -> f32 {
+    if std.f32.is_finite(x) { x } else { 0.0f32 }
+}
+
+@derive(Copy)
+priv struct RankEntry {
+    idx: u32,
+    val: f32,
+}
+
+priv fn compute_channel_ranks(
+    ptr: std.ffi.Ptr<f32>,
+    n: u64,
+) -> Vec<u32> needs { std.Unsafe } {
+    let entries: Vec<RankEntry> = Vec.with_capacity<RankEntry>(n)
+    for i in 0..n {
+        entries.push(RankEntry {
+            idx: i.to_u32(),
+            val: sanitize_f32(std.ffi.Ptr.read_at<f32>(ptr, i)),
+        })
+    }
+    entries.sort_by { a, b =>
+        if a.val > b.val {
+            .Less
+        } else if a.val < b.val {
+            .Greater
+        } else {
+            a.idx.cmp(b.idx)
+        }
+    }
+    let ranks: Vec<u32> = Vec.filled<u32>(n, n.to_u32())
+    for pos in 0..n {
+        ranks[entries[pos].idx.to_u64()] = (pos + 1u64).to_u32()
+    }
+    ranks
+}
+
+// ---------- Exported C-ABI Kernels ----------
+
+/// Computes exact 1-bit packed Hamming distances across `num_docs` contiguous vectors of
+/// `words_per_doc` u64 words and writes the `min(num_docs, top_k)` smallest distances (ascending,
+/// ties broken by lower doc index) into `out_indices` and `out_distances`. Zero heap allocations.
+/// Returns the number of results written (>= 0), or a negative error code (-1/-2/-3).
+@export("blood_hamming_topk")
+pub fn blood_hamming_topk(
+    query_words: Option<std.ffi.Ptr<u64>>,
+    docs_words: Option<std.ffi.Ptr<u64>>,
+    num_docs: std.ffi.CSize,
+    words_per_doc: std.ffi.CSize,
+    top_k: std.ffi.CSize,
+    out_indices: Option<std.ffi.MutPtr<u32>>,
+    out_distances: Option<std.ffi.MutPtr<u32>>,
+) -> i32 {
+    let n: u64 = num_docs.to_u64()
+    let wpd: u64 = words_per_doc.to_u64()
+    let k_req: u64 = top_k.to_u64()
+    if k_req == 0u64 || wpd == 0u64 {
+        return FFI_ERR_INVALID_PARAM
+    }
+    if n == 0u64 {
+        return 0i32
+    }
+    if n > 0x7fffffffu64 || (n > (std.u64.MAX / wpd)) {
+        return FFI_ERR_OUT_OF_RANGE
+    }
+    let .Some(q) = query_words else { return FFI_ERR_NULL }
+    let .Some(docs) = docs_words else { return FFI_ERR_NULL }
+    let .Some(oi) = out_indices else { return FFI_ERR_NULL }
+    let .Some(od) = out_distances else { return FFI_ERR_NULL }
+
+    let k: u64 = if k_req < n { k_req } else { n }
+
+    provide { std.Unsafe } {
+        for d in 0..k {
+            let row: std.ffi.Ptr<u64> = std.ffi.Ptr.add<u64>(docs, d * wpd)
+            let dist: u32 = hamming_row_u64(q, row, wpd)
+            std.ffi.MutPtr.write_at<u32>(oi, d, d.to_u32())
+            std.ffi.MutPtr.write_at<u32>(od, d, dist)
+        }
+
+        let build_i: u64 = k / 2u64
+        while build_i > 0u64 {
+            build_i -= 1u64
+            sift_down_hamming(oi, od, k, build_i)
+        }
+
+        if n > k {
+            let worst_d: u32 = std.ffi.MutPtr.read_at<u32>(od, 0u64)
+            for d in k..n {
+                let row: std.ffi.Ptr<u64> = std.ffi.Ptr.add<u64>(docs, d * wpd)
+                let dist: u32 = hamming_row_u64(q, row, wpd)
+                if dist < worst_d {
+                    std.ffi.MutPtr.write_at<u32>(oi, 0u64, d.to_u32())
+                    std.ffi.MutPtr.write_at<u32>(od, 0u64, dist)
+                    sift_down_hamming(oi, od, k, 0u64)
+                    worst_d = std.ffi.MutPtr.read_at<u32>(od, 0u64)
+                }
+            }
+        }
+
+        let end: u64 = k
+        while end > 1u64 {
+            end -= 1u64
+            let d0: u32 = std.ffi.MutPtr.read_at<u32>(od, 0u64)
+            let i0: u32 = std.ffi.MutPtr.read_at<u32>(oi, 0u64)
+            let de: u32 = std.ffi.MutPtr.read_at<u32>(od, end)
+            let ie: u32 = std.ffi.MutPtr.read_at<u32>(oi, end)
+            std.ffi.MutPtr.write_at<u32>(od, 0u64, de)
+            std.ffi.MutPtr.write_at<u32>(oi, 0u64, ie)
+            std.ffi.MutPtr.write_at<u32>(od, end, d0)
+            std.ffi.MutPtr.write_at<u32>(oi, end, i0)
+            sift_down_hamming(oi, od, end, 0u64)
+        }
+    }
+
+    k.to_i32()
+}
+
+/// Computes exact symmetric int8 cosine similarities across `num_docs` contiguous vectors of length
+/// `dim` and writes the `min(num_docs, top_k)` highest scores (descending, ties broken by lower
+/// doc index) into `out_indices` and `out_scores`. Zero heap allocations.
+/// Returns the number of results written (>= 0), or a negative error code (-1/-2/-3).
+@export("blood_cosine_i8_topk")
+pub fn blood_cosine_i8_topk(
+    query_i8: Option<std.ffi.Ptr<i8>>,
+    docs_i8: Option<std.ffi.Ptr<i8>>,
+    num_docs: std.ffi.CSize,
+    dim: std.ffi.CSize,
+    top_k: std.ffi.CSize,
+    out_indices: Option<std.ffi.MutPtr<u32>>,
+    out_scores: Option<std.ffi.MutPtr<f32>>,
+) -> i32 {
+    let n: u64 = num_docs.to_u64()
+    let d_len: u64 = dim.to_u64()
+    let k_req: u64 = top_k.to_u64()
+    if k_req == 0u64 || d_len == 0u64 {
+        return FFI_ERR_INVALID_PARAM
+    }
+    if n == 0u64 {
+        return 0i32
+    }
+    if n > 0x7fffffffu64 || (n > (std.u64.MAX / d_len)) {
+        return FFI_ERR_OUT_OF_RANGE
+    }
+    let .Some(q) = query_i8 else { return FFI_ERR_NULL }
+    let .Some(docs) = docs_i8 else { return FFI_ERR_NULL }
+    let .Some(oi) = out_indices else { return FFI_ERR_NULL }
+    let .Some(os) = out_scores else { return FFI_ERR_NULL }
+
+    let k: u64 = if k_req < n { k_req } else { n }
+
+    provide { std.Unsafe } {
+        let q_norm_sq: i64 = norm_sq_i8_ptr(q, d_len)
+        if q_norm_sq <= 0i64 {
+            for d in 0..k {
+                std.ffi.MutPtr.write_at<u32>(oi, d, d.to_u32())
+                std.ffi.MutPtr.write_at<f32>(os, d, 0.0f32)
+            }
+            return k.to_i32()
+        }
+        let inv_q_norm: f64 = 1.0 / std.f64.sqrt(q_norm_sq.to_f64())
+        let use_small: bool = d_len <= 65536u64
+
+        for d in 0..k {
+            let row: std.ffi.Ptr<i8> = std.ffi.Ptr.add<i8>(docs, d * d_len)
+            let score: f32 = if use_small {
+                cosine_i8_row_small(q, row, d_len, inv_q_norm)
+            } else {
+                cosine_i8_row_wide(q, row, d_len, inv_q_norm)
+            }
+            std.ffi.MutPtr.write_at<u32>(oi, d, d.to_u32())
+            std.ffi.MutPtr.write_at<f32>(os, d, score)
+        }
+
+        let build_i: u64 = k / 2u64
+        while build_i > 0u64 {
+            build_i -= 1u64
+            sift_down_score(oi, os, k, build_i)
+        }
+
+        if n > k {
+            let worst_s: f32 = std.ffi.MutPtr.read_at<f32>(os, 0u64)
+            for d in k..n {
+                let row: std.ffi.Ptr<i8> = std.ffi.Ptr.add<i8>(docs, d * d_len)
+                let score: f32 = if use_small {
+                    cosine_i8_row_small(q, row, d_len, inv_q_norm)
+                } else {
+                    cosine_i8_row_wide(q, row, d_len, inv_q_norm)
+                }
+                if score > worst_s {
+                    std.ffi.MutPtr.write_at<u32>(oi, 0u64, d.to_u32())
+                    std.ffi.MutPtr.write_at<f32>(os, 0u64, score)
+                    sift_down_score(oi, os, k, 0u64)
+                    worst_s = std.ffi.MutPtr.read_at<f32>(os, 0u64)
+                }
+            }
+        }
+
+        heapsort_scores_desc(oi, os, k)
+    }
+
+    k.to_i32()
+}
+
+/// Fuses up to 7 per-document signal arrays (`vec`, `bm25`, `ppr`, `pheromone`, `tier`, `recency`,
+/// `q_value`; any NULL array is treated as 0) using an 8-float `weights` array:
+///   weights[0..7] = [w_vector, w_bm25, w_ppr, w_pheromone, w_tier, w_recency, w_q_value]
+///   weights[7]    = rrf_k (0.0 = zero-alloc linear fusion only; > 0.0 = RRF + linear hybrid blend)
+/// Writes the `min(num_docs, top_k)` highest fused scores (descending, ties ascending by index)
+/// into `out_indices` and `out_scores`. Returns count written (>= 0) or negative error (-1/-2/-3).
+@export("blood_hybrid_rerank")
+pub fn blood_hybrid_rerank(
+    vec_scores: Option<std.ffi.Ptr<f32>>,
+    bm25_scores: Option<std.ffi.Ptr<f32>>,
+    ppr_scores: Option<std.ffi.Ptr<f32>>,
+    pheromones: Option<std.ffi.Ptr<f32>>,
+    tier_boosts: Option<std.ffi.Ptr<f32>>,
+    recencies: Option<std.ffi.Ptr<f32>>,
+    q_values: Option<std.ffi.Ptr<f32>>,
+    num_docs: std.ffi.CSize,
+    weights: Option<std.ffi.Ptr<f32>>,
+    top_k: std.ffi.CSize,
+    out_indices: Option<std.ffi.MutPtr<u32>>,
+    out_scores: Option<std.ffi.MutPtr<f32>>,
+) -> i32 {
+    let n: u64 = num_docs.to_u64()
+    let k_req: u64 = top_k.to_u64()
+    if k_req == 0u64 {
+        return FFI_ERR_INVALID_PARAM
+    }
+    if n == 0u64 {
+        return 0i32
+    }
+    if n > 0x7fffffffu64 {
+        return FFI_ERR_OUT_OF_RANGE
+    }
+    let .Some(wp) = weights else { return FFI_ERR_NULL }
+    let .Some(oi) = out_indices else { return FFI_ERR_NULL }
+    let .Some(os) = out_scores else { return FFI_ERR_NULL }
+
+    let k: u64 = if k_req < n { k_req } else { n }
+
+    provide { std.Unsafe } {
+        let w0: f32 = std.ffi.Ptr.read_at<f32>(wp, 0u64)
+        let w1: f32 = std.ffi.Ptr.read_at<f32>(wp, 1u64)
+        let w2: f32 = std.ffi.Ptr.read_at<f32>(wp, 2u64)
+        let w3: f32 = std.ffi.Ptr.read_at<f32>(wp, 3u64)
+        let w4: f32 = std.ffi.Ptr.read_at<f32>(wp, 4u64)
+        let w5: f32 = std.ffi.Ptr.read_at<f32>(wp, 5u64)
+        let w6: f32 = std.ffi.Ptr.read_at<f32>(wp, 6u64)
+        let rrf_k: f32 = std.ffi.Ptr.read_at<f32>(wp, 7u64)
+
+        if !std.f32.is_finite(w0) || !std.f32.is_finite(w1) || !std.f32.is_finite(w2)
+            || !std.f32.is_finite(w3) || !std.f32.is_finite(w4) || !std.f32.is_finite(w5)
+            || !std.f32.is_finite(w6) || !std.f32.is_finite(rrf_k) || rrf_k < 0.0f32
+        {
+            return FFI_ERR_INVALID_PARAM
+        }
+
+        if rrf_k == 0.0f32 {
+            // Fast path: strictly zero heap allocations.
+            for d in 0..k {
+                let s: f32 = 0.0f32
+                if vec_scores is .Some(p) { s += w0 * sanitize_f32(std.ffi.Ptr.read_at<f32>(p, d)) }
+                if bm25_scores is .Some(p) { s += w1 * sanitize_f32(std.ffi.Ptr.read_at<f32>(p, d)) }
+                if ppr_scores is .Some(p) { s += w2 * sanitize_f32(std.ffi.Ptr.read_at<f32>(p, d)) }
+                if pheromones is .Some(p) { s += w3 * sanitize_f32(std.ffi.Ptr.read_at<f32>(p, d)) }
+                if tier_boosts is .Some(p) { s += w4 * sanitize_f32(std.ffi.Ptr.read_at<f32>(p, d)) }
+                if recencies is .Some(p) { s += w5 * sanitize_f32(std.ffi.Ptr.read_at<f32>(p, d)) }
+                if q_values is .Some(p) { s += w6 * sanitize_f32(std.ffi.Ptr.read_at<f32>(p, d)) }
+                std.ffi.MutPtr.write_at<u32>(oi, d, d.to_u32())
+                std.ffi.MutPtr.write_at<f32>(os, d, s)
+            }
+
+            let build_i: u64 = k / 2u64
+            while build_i > 0u64 {
+                build_i -= 1u64
+                sift_down_score(oi, os, k, build_i)
+            }
+
+            if n > k {
+                let worst_s: f32 = std.ffi.MutPtr.read_at<f32>(os, 0u64)
+                for d in k..n {
+                    let s: f32 = 0.0f32
+                    if vec_scores is .Some(p) { s += w0 * sanitize_f32(std.ffi.Ptr.read_at<f32>(p, d)) }
+                    if bm25_scores is .Some(p) { s += w1 * sanitize_f32(std.ffi.Ptr.read_at<f32>(p, d)) }
+                    if ppr_scores is .Some(p) { s += w2 * sanitize_f32(std.ffi.Ptr.read_at<f32>(p, d)) }
+                    if pheromones is .Some(p) { s += w3 * sanitize_f32(std.ffi.Ptr.read_at<f32>(p, d)) }
+                    if tier_boosts is .Some(p) { s += w4 * sanitize_f32(std.ffi.Ptr.read_at<f32>(p, d)) }
+                    if recencies is .Some(p) { s += w5 * sanitize_f32(std.ffi.Ptr.read_at<f32>(p, d)) }
+                    if q_values is .Some(p) { s += w6 * sanitize_f32(std.ffi.Ptr.read_at<f32>(p, d)) }
+                    if s > worst_s {
+                        std.ffi.MutPtr.write_at<u32>(oi, 0u64, d.to_u32())
+                        std.ffi.MutPtr.write_at<f32>(os, 0u64, s)
+                        sift_down_score(oi, os, k, 0u64)
+                        worst_s = std.ffi.MutPtr.read_at<f32>(os, 0u64)
+                    }
+                }
+            }
+
+            heapsort_scores_desc(oi, os, k)
+            return k.to_i32()
+        }
+
+        // RRF + calibrated linear blend mode (rrf_k > 0.0):
+        // Blends normalized reciprocal rank (rrf_k + 1) / (rrf_k + rank) with raw channel value
+        // for primary retrieval channels (vector, bm25, ppr), plus auxiliary signals.
+        let rrf_num: f32 = rrf_k + 1.0f32
+        let vec_ranks: Vec<u32> = match vec_scores {
+            .Some(p) if w0 > 0.0f32 => compute_channel_ranks(p, n),
+            _ => Vec.new<u32>(),
+        }
+        let bm25_ranks: Vec<u32> = match bm25_scores {
+            .Some(p) if w1 > 0.0f32 => compute_channel_ranks(p, n),
+            _ => Vec.new<u32>(),
+        }
+        let ppr_ranks: Vec<u32> = match ppr_scores {
+            .Some(p) if w2 > 0.0f32 => compute_channel_ranks(p, n),
+            _ => Vec.new<u32>(),
+        }
+
+        let has_vr: bool = vec_ranks.len() == n
+        let has_br: bool = bm25_ranks.len() == n
+        let has_pr: bool = ppr_ranks.len() == n
+
+        for d in 0..k {
+            let s: f32 = 0.0f32
+            if vec_scores is .Some(p) {
+                let v: f32 = sanitize_f32(std.ffi.Ptr.read_at<f32>(p, d))
+                let term: f32 = if has_vr {
+                    0.5f32 * v + 0.5f32 * (rrf_num / (rrf_k + vec_ranks[d].to_f32()))
+                } else {
+                    v
+                }
+                s += w0 * term
+            }
+            if bm25_scores is .Some(p) {
+                let v: f32 = sanitize_f32(std.ffi.Ptr.read_at<f32>(p, d))
+                let term: f32 = if has_br && v > 0.0f32 {
+                    0.5f32 * v + 0.5f32 * (rrf_num / (rrf_k + bm25_ranks[d].to_f32()))
+                } else {
+                    v
+                }
+                s += w1 * term
+            }
+            if ppr_scores is .Some(p) {
+                let v: f32 = sanitize_f32(std.ffi.Ptr.read_at<f32>(p, d))
+                let term: f32 = if has_pr && v > 0.0f32 {
+                    0.5f32 * v + 0.5f32 * (rrf_num / (rrf_k + ppr_ranks[d].to_f32()))
+                } else {
+                    v
+                }
+                s += w2 * term
+            }
+            if pheromones is .Some(p) { s += w3 * sanitize_f32(std.ffi.Ptr.read_at<f32>(p, d)) }
+            if tier_boosts is .Some(p) { s += w4 * sanitize_f32(std.ffi.Ptr.read_at<f32>(p, d)) }
+            if recencies is .Some(p) { s += w5 * sanitize_f32(std.ffi.Ptr.read_at<f32>(p, d)) }
+            if q_values is .Some(p) { s += w6 * sanitize_f32(std.ffi.Ptr.read_at<f32>(p, d)) }
+            std.ffi.MutPtr.write_at<u32>(oi, d, d.to_u32())
+            std.ffi.MutPtr.write_at<f32>(os, d, s)
+        }
+
+        let build_i: u64 = k / 2u64
+        while build_i > 0u64 {
+            build_i -= 1u64
+            sift_down_score(oi, os, k, build_i)
+        }
+
+        if n > k {
+            let worst_s: f32 = std.ffi.MutPtr.read_at<f32>(os, 0u64)
+            for d in k..n {
+                let s: f32 = 0.0f32
+                if vec_scores is .Some(p) {
+                    let v: f32 = sanitize_f32(std.ffi.Ptr.read_at<f32>(p, d))
+                    let term: f32 = if has_vr {
+                        0.5f32 * v + 0.5f32 * (rrf_num / (rrf_k + vec_ranks[d].to_f32()))
+                    } else {
+                        v
+                    }
+                    s += w0 * term
+                }
+                if bm25_scores is .Some(p) {
+                    let v: f32 = sanitize_f32(std.ffi.Ptr.read_at<f32>(p, d))
+                    let term: f32 = if has_br && v > 0.0f32 {
+                        0.5f32 * v + 0.5f32 * (rrf_num / (rrf_k + bm25_ranks[d].to_f32()))
+                    } else {
+                        v
+                    }
+                    s += w1 * term
+                }
+                if ppr_scores is .Some(p) {
+                    let v: f32 = sanitize_f32(std.ffi.Ptr.read_at<f32>(p, d))
+                    let term: f32 = if has_pr && v > 0.0f32 {
+                        0.5f32 * v + 0.5f32 * (rrf_num / (rrf_k + ppr_ranks[d].to_f32()))
+                    } else {
+                        v
+                    }
+                    s += w2 * term
+                }
+                if pheromones is .Some(p) { s += w3 * sanitize_f32(std.ffi.Ptr.read_at<f32>(p, d)) }
+                if tier_boosts is .Some(p) { s += w4 * sanitize_f32(std.ffi.Ptr.read_at<f32>(p, d)) }
+                if recencies is .Some(p) { s += w5 * sanitize_f32(std.ffi.Ptr.read_at<f32>(p, d)) }
+                if q_values is .Some(p) { s += w6 * sanitize_f32(std.ffi.Ptr.read_at<f32>(p, d)) }
+                if s > worst_s {
+                    std.ffi.MutPtr.write_at<u32>(oi, 0u64, d.to_u32())
+                    std.ffi.MutPtr.write_at<f32>(os, 0u64, s)
+                    sift_down_score(oi, os, k, 0u64)
+                    worst_s = std.ffi.MutPtr.read_at<f32>(os, 0u64)
+                }
+            }
+        }
+
+        heapsort_scores_desc(oi, os, k)
+    }
+
+    k.to_i32()
+}
+
+/// Runs `iterations` ticks of d3-force-compatible Barnes-Hut layout in-place on caller-owned
+/// `x, y, vx, vy` buffers (length `num_nodes`).
+/// Optional pointers (NULL = defaults):
+///   `fx`, `fy`, `has_fixed` (non-zero byte pins node `i` to `(fx[i], fy[i])`)
+///   `radii` (default 8.0), `charges` (default -30.0)
+///   `link_dist` (default 30.0), `link_str` (default -1.0 -> auto 1/min(deg))
+///   `params` (12 f64s when non-NULL):
+///     [0] alpha (1.0), [1] alpha_min (0.001), [2] alpha_decay (0.0228), [3] alpha_target (0.0),
+///     [4] velocity_decay (0.4), [5] theta (0.9), [6] distance_min (1.0), [7] distance_max (1e6),
+///     [8] center_x (0.0), [9] center_y (0.0), [10] center_strength (0.05), [11] collide_strength (0.7)
+/// Returns the number of iterations executed (>= 0), or negative error (-1/-2/-3).
+@export("blood_barnes_hut_step")
+pub fn blood_barnes_hut_step(
+    x: Option<std.ffi.MutPtr<f64>>,
+    y: Option<std.ffi.MutPtr<f64>>,
+    vx: Option<std.ffi.MutPtr<f64>>,
+    vy: Option<std.ffi.MutPtr<f64>>,
+    fx: Option<std.ffi.Ptr<f64>>,
+    fy: Option<std.ffi.Ptr<f64>>,
+    has_fixed: Option<std.ffi.Ptr<u8>>,
+    radii: Option<std.ffi.Ptr<f64>>,
+    charges: Option<std.ffi.Ptr<f64>>,
+    num_nodes: std.ffi.CSize,
+    link_src: Option<std.ffi.Ptr<u32>>,
+    link_dst: Option<std.ffi.Ptr<u32>>,
+    link_dist: Option<std.ffi.Ptr<f64>>,
+    link_str: Option<std.ffi.Ptr<f64>>,
+    num_links: std.ffi.CSize,
+    params: Option<std.ffi.Ptr<f64>>,
+    iterations: u32,
+) -> i32 {
+    let n: u64 = num_nodes.to_u64()
+    let m: u64 = num_links.to_u64()
+    if iterations == 0u32 {
+        return FFI_ERR_INVALID_PARAM
+    }
+    if n == 0u64 {
+        return 0i32
+    }
+    if n > 0x7fffffffu64 || m > 0x7fffffffu64 {
+        return FFI_ERR_OUT_OF_RANGE
+    }
+    let .Some(px) = x else { return FFI_ERR_NULL }
+    let .Some(py) = y else { return FFI_ERR_NULL }
+    let .Some(pvx) = vx else { return FFI_ERR_NULL }
+    let .Some(pvy) = vy else { return FFI_ERR_NULL }
+    if m > 0u64 && (link_src is .None || link_dst is .None) {
+        return FFI_ERR_NULL
+    }
+
+    provide { std.Unsafe } {
+        let cfg = match params {
+            .Some(pp) => {
+                let p0: f64 = std.ffi.Ptr.read_at<f64>(pp, 0u64)
+                let p1: f64 = std.ffi.Ptr.read_at<f64>(pp, 1u64)
+                let p2: f64 = std.ffi.Ptr.read_at<f64>(pp, 2u64)
+                let p3: f64 = std.ffi.Ptr.read_at<f64>(pp, 3u64)
+                let p4: f64 = std.ffi.Ptr.read_at<f64>(pp, 4u64)
+                let p5: f64 = std.ffi.Ptr.read_at<f64>(pp, 5u64)
+                let p6: f64 = std.ffi.Ptr.read_at<f64>(pp, 6u64)
+                let p7: f64 = std.ffi.Ptr.read_at<f64>(pp, 7u64)
+                let p8: f64 = std.ffi.Ptr.read_at<f64>(pp, 8u64)
+                let p9: f64 = std.ffi.Ptr.read_at<f64>(pp, 9u64)
+                let p10: f64 = std.ffi.Ptr.read_at<f64>(pp, 10u64)
+                let p11: f64 = std.ffi.Ptr.read_at<f64>(pp, 11u64)
+                if !std.f64.is_finite(p0) || !std.f64.is_finite(p1) || !std.f64.is_finite(p2)
+                    || !std.f64.is_finite(p3) || !std.f64.is_finite(p4) || !std.f64.is_finite(p5)
+                    || !std.f64.is_finite(p6) || !std.f64.is_finite(p7) || !std.f64.is_finite(p8)
+                    || !std.f64.is_finite(p9) || !std.f64.is_finite(p10) || !std.f64.is_finite(p11)
+                    || p5 <= 0.0
+                {
+                    return FFI_ERR_INVALID_PARAM
+                }
+                hive_blood_engine.force.ForceConfig {
+                    iterations: iterations.to_u64(),
+                    alpha: p0,
+                    alpha_min: p1,
+                    alpha_decay: p2,
+                    alpha_target: p3,
+                    velocity_decay: p4,
+                    theta: p5,
+                    distance_min: p6,
+                    distance_max: p7,
+                    center_x: p8,
+                    center_y: p9,
+                    center_strength: p10,
+                    collide_strength: p11,
+                    collide_iterations: 1u64,
+                    enable_collide: p11 > 0.0,
+                    enable_center: p10 > 0.0,
+                }
+            }
+            .None => hive_blood_engine.force.ForceConfig {
+                iterations: iterations.to_u64(),
+            },
+        }
+
+        let nodes: Vec<hive_blood_engine.force.ForceNode> = Vec.with_capacity<hive_blood_engine.force.ForceNode>(n)
+        for i in 0..n {
+            let pinned: bool = match has_fixed {
+                .Some(hf) => std.ffi.Ptr.read_at<u8>(hf, i) != 0u8,
+                .None => false,
+            }
+            let opt_fx: Option<f64> = if pinned {
+                match fx {
+                    .Some(p) => .Some(std.ffi.Ptr.read_at<f64>(p, i)),
+                    .None => .None,
+                }
+            } else {
+                .None
+            }
+            let opt_fy: Option<f64> = if pinned {
+                match fy {
+                    .Some(p) => .Some(std.ffi.Ptr.read_at<f64>(p, i)),
+                    .None => .None,
+                }
+            } else {
+                .None
+            }
+            let r: f64 = match radii {
+                .Some(p) => std.ffi.Ptr.read_at<f64>(p, i),
+                .None => 8.0,
+            }
+            let ch: f64 = match charges {
+                .Some(p) => std.ffi.Ptr.read_at<f64>(p, i),
+                .None => -30.0,
+            }
+            nodes.push(hive_blood_engine.force.ForceNode {
+                x: std.ffi.MutPtr.read_at<f64>(px, i),
+                y: std.ffi.MutPtr.read_at<f64>(py, i),
+                vx: std.ffi.MutPtr.read_at<f64>(pvx, i),
+                vy: std.ffi.MutPtr.read_at<f64>(pvy, i),
+                fx: opt_fx,
+                fy: opt_fy,
+                radius: r,
+                charge: ch,
+            })
+        }
+
+        let links: Vec<hive_blood_engine.force.ForceLink> = Vec.with_capacity<hive_blood_engine.force.ForceLink>(m)
+        if m > 0u64 {
+            if link_src is .Some(ps) {
+                if link_dst is .Some(pt) {
+                    for j in 0..m {
+                        let s: u64 = std.ffi.Ptr.read_at<u32>(ps, j).to_u64()
+                        let t: u64 = std.ffi.Ptr.read_at<u32>(pt, j).to_u64()
+                        if s >= n || t >= n {
+                            return FFI_ERR_OUT_OF_RANGE
+                        }
+                        let dist: f64 = match link_dist {
+                            .Some(pd) => std.ffi.Ptr.read_at<f64>(pd, j),
+                            .None => 30.0,
+                        }
+                        let st: f64 = match link_str {
+                            .Some(pst) => std.ffi.Ptr.read_at<f64>(pst, j),
+                            .None => -1.0,
+                        }
+                        links.push(hive_blood_engine.force.ForceLink {
+                            source: s,
+                            target: t,
+                            distance: dist,
+                            strength: st,
+                        })
+                    }
+                }
+            }
+        }
+
+        let res = hive_blood_engine.force.step_simulation(hive_blood_engine.force.LayoutRequest {
+            nodes: move nodes,
+            links: move links,
+            config: move cfg,
+        })
+
+        for i in 0..n {
+            std.ffi.MutPtr.write_at<f64>(px, i, res.nodes[i].x)
+            std.ffi.MutPtr.write_at<f64>(py, i, res.nodes[i].y)
+            std.ffi.MutPtr.write_at<f64>(pvx, i, res.nodes[i].vx)
+            std.ffi.MutPtr.write_at<f64>(pvy, i, res.nodes[i].vy)
+        }
+
+        res.iterations_run.to_i32()
+    }
+}

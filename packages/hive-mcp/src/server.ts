@@ -12,6 +12,18 @@ import {
   TlpMarking,
 } from "@hive-mind/sdk";
 import {
+  CORTEX_MCP_RESOURCES,
+  CORTEX_MCP_TOOLS,
+  dispatchCortexTool,
+  readCortexResource,
+} from "./cortex.js";
+import {
+  dispatchSotaTool,
+  readSotaResource,
+  SOTA_MCP_RESOURCES,
+  SOTA_MCP_TOOLS,
+} from "./sota.js";
+import {
   buildSearchProviderFromEnv,
   ForagerCoordinator,
   LiveHttpFetcher,
@@ -357,6 +369,8 @@ export const MCP_TOOLS = [
       required: ["action"],
     },
   },
+  ...CORTEX_MCP_TOOLS,
+  ...SOTA_MCP_TOOLS,
 ] as const;
 
 export const MCP_RESOURCES = [
@@ -379,6 +393,8 @@ export const MCP_RESOURCES = [
       "Granular federation consent policy, monotonic lifetime outbound totals, and the 50 most recent outbound egress audit entries (use hive_federation_audit with limit up to 500 for larger windows).",
     mimeType: "application/json",
   },
+  ...CORTEX_MCP_RESOURCES,
+  ...SOTA_MCP_RESOURCES,
 ] as const;
 
 export class HiveMcpServer {
@@ -469,6 +485,10 @@ export class HiveMcpServer {
               },
             };
           }
+          const cortexRes = await readCortexResource(this.client, uri);
+          if (cortexRes) return { jsonrpc: "2.0", id, result: cortexRes };
+          const sotaRes = await readSotaResource(this.client, uri);
+          if (sotaRes) return { jsonrpc: "2.0", id, result: sotaRes };
           return {
             jsonrpc: "2.0",
             id,
@@ -793,8 +813,13 @@ export class HiveMcpServer {
         throw new Error(`Unsupported hive_marketplace action: ${action}`);
       }
 
-      default:
+      default: {
+        const cortex = await dispatchCortexTool(this.client, name, args);
+        if (cortex.handled) return cortex.data;
+        const sota = await dispatchSotaTool(this.client, name, args);
+        if (sota.handled) return sota.data;
         throw new Error(`Unknown MCP tool: ${name}`);
+      }
     }
   }
 

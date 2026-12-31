@@ -1,0 +1,136 @@
+{
+  "schema_version": "1.0.0",
+  "suite_name": "hive-mind-external-sota-suite",
+  "model_stack": {
+    "daemon": "target/release/hived",
+    "embedder_model": "onnx:all-minilm-l6-v2",
+    "embedder_dim": 384,
+    "tokenizer": "tiktoken_cl100k_base",
+    "comparison_arms": [
+      {
+        "arm_id": "hive_blood_ffi",
+        "label": "HIVE MIND Cortex Turbo + Blood Native FFI (384d ONNX)",
+        "hived_flags": ["--embedder", "onnx:all-minilm-l6-v2"],
+        "weights": null
+      },
+      {
+        "arm_id": "hive_rust_fallback",
+        "label": "HIVE MIND Cortex Turbo Rust Fallback (384d ONNX, --no-blood-ffi)",
+        "hived_flags": ["--embedder", "onnx:all-minilm-l6-v2", "--no-blood-ffi"],
+        "weights": null
+      },
+      {
+        "arm_id": "bm25_lexical_baseline",
+        "label": "BM25+ Lexical-Only Baseline (FTS5)",
+        "hived_flags": ["--embedder", "onnx:all-minilm-l6-v2", "--no-blood-ffi"],
+        "weights": {
+          "vector": 0.0,
+          "bm25": 1.0,
+          "graph_ppr": 0.0,
+          "recency": 0.0,
+          "q_utility": 0.0
+        }
+      }
+    ]
+  },
+  "chunking": {
+    "locomo": "dialogue_turn_with_session_timestamp",
+    "longmemeval": "haystack_session_turn_with_session_date",
+    "beam": "bitemporal_conversation_turns_via_v1_ingest_conversation",
+    "state_token": "multi_domain_facts_plus_core_memory_plus_preflight_inventory"
+  },
+  "token_budgets": [256, 512, 1024, 2048],
+  "latency_metrics": ["p50_ms", "p95_ms", "p99_ms", "mean_ms"],
+  "datasets": {
+    "locomo": {
+      "official_url": "https://raw.githubusercontent.com/snap-research/locomo/main/data/locomo10.json",
+      "expected_sha256_prefix": "79fa87e90f040813",
+      "categories": {
+        "1": "multi_hop",
+        "2": "temporal",
+        "3": "open_domain",
+        "4": "single_hop",
+        "5": "adversarial"
+      },
+      "offline_fallback_label": "protocol_faithful_synthetic"
+    },
+    "longmemeval": {
+      "official_url": "https://huggingface.co/datasets/xiaowu0162/longmemeval-cleaned/resolve/main/longmemeval_oracle.json",
+      "expected_sha256_prefix": "821a2034d219ab45",
+      "question_types": [
+        "single-session-user",
+        "single-session-assistant",
+        "single-session-preference",
+        "multi-session",
+        "temporal-reasoning",
+        "knowledge-update"
+      ],
+      "offline_fallback_label": "protocol_faithful_synthetic"
+    },
+    "beam": {
+      "dataset_origin": "protocol_faithful_synthetic",
+      "note": "Protocol-faithful long-horizon updating-facts, contradiction supersession, and bi-temporal as_of time-travel suite."
+    },
+    "state_token": {
+      "dataset_origin": "protocol_faithful_synthetic",
+      "note": "Protocol-faithful BEIR/STATE-Bench-style token economy (/v1/context/pack) and Preflight duplicate-trap / negation-approval safety suite."
+    }
+  },
+  "literature_reference": {
+    "disclaimer": "Strictly cited published literature figures from vendor papers/blogs. These systems were NOT re-executed locally, and published scores typically combine retrieval with proprietary LLM generation + LLM-as-a-Judge (e.g., GPT-4o / GPT-4o-mini), which is NOT directly comparable to deterministic retrieval-only metrics.",
+    "systems": [
+      {
+        "system": "Mem0 / Mem0g",
+        "status": "literature_reference_not_re_executed",
+        "source": "Chhikara et al., 'Mem0: Building Production-Ready AI Agents with Scalable Long-Term Memory' (arXiv:2504.19413, Apr 2025)",
+        "reported_metrics": {
+          "locomo_llm_judge_pct": "66.9% (Mem0) / 68.4% (Mem0g) overall J-score with GPT-4o-mini",
+          "token_reduction_vs_full_context": "~90% prompt token reduction (~1.8k vs ~26k tokens)",
+          "p95_search_latency_s": "0.20s (Mem0) / 0.66s (Mem0g) reported in paper"
+        },
+        "caveats": "End-to-end LLM-judge accuracy on LoCoMo using GPT-4o-mini extraction and answering; excludes Cat 5 adversarial in primary table."
+      },
+      {
+        "system": "Zep / Graphiti",
+        "status": "literature_reference_not_re_executed",
+        "source": "Rasmussen et al., 'Zep: A Temporal Knowledge Graph Architecture for Agent Memory' (arXiv:2501.13956, Jan 2025)",
+        "reported_metrics": {
+          "longmemeval_s_gpt4o_pct": "71.2% overall accuracy (GPT-4o) vs 60.2% full-context baseline",
+          "locomo_gpt4o_mini_pct": "75.14% reported in Zep paper (later debated in Mem0/Letta evaluations due to judge prompt variance)",
+          "token_budget_reduction": "~1.6k prompt tokens vs ~115k full-context on LongMemEval-S"
+        },
+        "caveats": "Uses bi-temporal Neo4j/Graphiti KG with LLM entity/edge extraction and GPT-4o answering."
+      },
+      {
+        "system": "Letta (MemGPT)",
+        "status": "literature_reference_not_re_executed",
+        "source": "Packer et al., 'MemGPT: Towards LLMs as Operating Systems' (arXiv:2310.08560) & Letta LoCoMo Agentic File-System Benchmark (2025)",
+        "reported_metrics": {
+          "locomo_filesystem_agent_pct": "74.0% on LoCoMo using GPT-4o-mini agentic search tools",
+          "core_memory_architecture": "Self-editing pinned Core Memory blocks (persona, human) + archival recall"
+        },
+        "caveats": "Multi-turn agentic tool-calling loop with GPT-4o-mini; higher per-query latency and LLM call count."
+      },
+      {
+        "system": "Hindsight (Vectorize)",
+        "status": "literature_reference_not_re_executed",
+        "source": "Vectorize.io Hindsight LongMemEval Technical Report (2025)",
+        "reported_metrics": {
+          "longmemeval_s_pct": "89.6% (with Gemini/GPT-4o reasoning + reflection banks)",
+          "locomo_pct": "85.7% reported with multi-bank structured recall + LLM answerer"
+        },
+        "caveats": "Vendor-reported end-to-end LLM pipeline with structured opinion/experience banks and reasoning-model synthesis."
+      },
+      {
+        "system": "Supermemory",
+        "status": "literature_reference_not_re_executed",
+        "source": "Supermemory LongMemEval / LoCoMo Engineering Benchmarks (2025)",
+        "reported_metrics": {
+          "longmemeval_s_pct": "81.6% reported with GPT-4o + temporal profile memory",
+          "locomo_pct": "81.6% reported with multi-hop graph + LLM extraction"
+        },
+        "caveats": "Hosted SaaS pipeline combining LLM memory extraction, profile synthesis, and LLM answering."
+      }
+    ]
+  }
+}

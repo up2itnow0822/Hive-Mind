@@ -1,0 +1,329 @@
+namespace hive_blood_engine.quadtree
+
+pub struct QuadNode {
+    pub x0: f64,
+    pub y0: f64,
+    pub x1: f64,
+    pub y1: f64,
+    pub mass: f64,
+    pub cx: f64,
+    pub cy: f64,
+    pub body_idx: i64,
+    pub count: u64,
+    pub c0: i64,
+    pub c1: i64,
+    pub c2: i64,
+    pub c3: i64,
+}
+
+pub struct Quadtree {
+    pub nodes: Vec<QuadNode>,
+    pub body_count: u64,
+}
+
+@derive(Copy)
+pub struct ForceVec {
+    pub fx: f64,
+    pub fy: f64,
+}
+
+priv fn make_node(x0: f64, y0: f64, x1: f64, y1: f64) -> QuadNode {
+    QuadNode {
+        x0,
+        y0,
+        x1,
+        y1,
+        mass: 0.0,
+        cx: 0.0,
+        cy: 0.0,
+        body_idx: -1i64,
+        count: 0u64,
+        c0: -1i64,
+        c1: -1i64,
+        c2: -1i64,
+        c3: -1i64,
+    }
+}
+
+priv fn is_internal(n: QuadNode) -> bool {
+    n.c0 >= 0i64 || n.c1 >= 0i64 || n.c2 >= 0i64 || n.c3 >= 0i64
+}
+
+priv fn quadrant_of(n: QuadNode, x: f64, y: f64) -> u64 {
+    let xm: f64 = (n.x0 + n.x1) * 0.5
+    let ym: f64 = (n.y0 + n.y1) * 0.5
+    let right: u64 = if x >= xm { 1u64 } else { 0u64 }
+    let bottom: u64 = if y >= ym { 2u64 } else { 0u64 }
+    right | bottom
+}
+
+priv fn get_child(n: QuadNode, q: u64) -> i64 {
+    if q == 0u64 {
+        n.c0
+    } else if q == 1u64 {
+        n.c1
+    } else if q == 2u64 {
+        n.c2
+    } else {
+        n.c3
+    }
+}
+
+priv fn set_child(mut nodes: Vec<QuadNode>, idx: u64, q: u64, child_idx: i64) {
+    if q == 0u64 {
+        nodes[idx].c0 = child_idx
+    } else if q == 1u64 {
+        nodes[idx].c1 = child_idx
+    } else if q == 2u64 {
+        nodes[idx].c2 = child_idx
+    } else {
+        nodes[idx].c3 = child_idx
+    }
+}
+
+priv fn ensure_child(mut nodes: Vec<QuadNode>, parent_idx: u64, q: u64) -> u64 {
+    let existing: i64 = get_child(nodes[parent_idx], q)
+    if existing >= 0i64 {
+        return existing.to_u64()
+    }
+    let p_x0: f64 = nodes[parent_idx].x0
+    let p_x1: f64 = nodes[parent_idx].x1
+    let p_y0: f64 = nodes[parent_idx].y0
+    let p_y1: f64 = nodes[parent_idx].y1
+    let xm: f64 = (p_x0 + p_x1) * 0.5
+    let ym: f64 = (p_y0 + p_y1) * 0.5
+    let cx0: f64 = if (q & 1u64) == 0u64 { p_x0 } else { xm }
+    let cx1: f64 = if (q & 1u64) == 0u64 { xm } else { p_x1 }
+    let cy0: f64 = if (q & 2u64) == 0u64 { p_y0 } else { ym }
+    let cy1: f64 = if (q & 2u64) == 0u64 { ym } else { p_y1 }
+    let child_idx: u64 = nodes.len()
+    nodes.push(make_node(cx0, cy0, cx1, cy1))
+    set_child(mut nodes, parent_idx, q, child_idx.to_i64())
+    child_idx
+}
+
+priv fn insert_body(
+    mut nodes: Vec<QuadNode>,
+    body_idx: u64,
+    bx: f64,
+    by: f64,
+    bmass: f64,
+    xs: [f64],
+    ys: [f64],
+) {
+    let cur: u64 = 0u64
+    let depth: u64 = 0u64
+    let max_depth: u64 = 32u64
+
+    while true {
+        if is_internal(nodes[cur]) {
+            let q: u64 = quadrant_of(nodes[cur], bx, by)
+            cur = ensure_child(mut nodes, cur, q)
+            depth += 1u64
+        } else if nodes[cur].count == 0u64 {
+            nodes[cur].body_idx = body_idx.to_i64()
+            nodes[cur].count = 1u64
+            nodes[cur].mass = bmass
+            nodes[cur].cx = bx
+            nodes[cur].cy = by
+            return
+        } else {
+            let ex: f64 = nodes[cur].cx
+            let ey: f64 = nodes[cur].cy
+            let same_pos: bool = std.f64.abs(ex - bx) < 1e-9 && std.f64.abs(ey - by) < 1e-9
+            if same_pos || depth >= max_depth {
+                // Accumulate coincident or max-depth bodies safely without infinite splitting.
+                let new_mass: f64 = nodes[cur].mass + bmass
+                let w_old: f64 = std.f64.abs(nodes[cur].mass)
+                let w_new: f64 = std.f64.abs(bmass)
+                let w_sum: f64 = w_old + w_new
+                if w_sum > 1e-12 {
+                    nodes[cur].cx = (nodes[cur].cx * w_old + bx * w_new) / w_sum
+                    nodes[cur].cy = (nodes[cur].cy * w_old + by * w_new) / w_sum
+                }
+                nodes[cur].mass = new_mass
+                nodes[cur].count = nodes[cur].count + 1u64
+                nodes[cur].body_idx = -1i64
+                return
+            }
+
+            // Split leaf: push existing leaf down into its quadrant, then continue inserting new body.
+            let old_body: i64 = nodes[cur].body_idx
+            let old_mass: f64 = nodes[cur].mass
+            let old_count: u64 = nodes[cur].count
+            let old_x: f64 = if old_body >= 0i64 { xs[old_body.to_u64()] } else { nodes[cur].cx }
+            let old_y: f64 = if old_body >= 0i64 { ys[old_body.to_u64()] } else { nodes[cur].cy }
+
+            nodes[cur].body_idx = -1i64
+            nodes[cur].mass = 0.0
+            nodes[cur].count = 0u64
+
+            let q_old: u64 = quadrant_of(nodes[cur], old_x, old_y)
+            let old_child: u64 = ensure_child(mut nodes, cur, q_old)
+            nodes[old_child].body_idx = old_body
+            nodes[old_child].mass = old_mass
+            nodes[old_child].cx = old_x
+            nodes[old_child].cy = old_y
+            nodes[old_child].count = old_count
+
+            let q_new: u64 = quadrant_of(nodes[cur], bx, by)
+            cur = ensure_child(mut nodes, cur, q_new)
+            depth += 1u64
+        }
+    }
+}
+
+pub fn build(xs: [f64], ys: [f64], strengths: [f64]) -> Quadtree {
+    let n: u64 = xs.len()
+    if n == 0u64 {
+        return Quadtree { nodes: Vec.new<QuadNode>(), body_count: 0u64 }
+    }
+
+    let min_x: f64 = xs[0u64]
+    let max_x: f64 = xs[0u64]
+    let min_y: f64 = ys[0u64]
+    let max_y: f64 = ys[0u64]
+    for i in 1..n {
+        if xs[i] < min_x { min_x = xs[i] }
+        if xs[i] > max_x { max_x = xs[i] }
+        if ys[i] < min_y { min_y = ys[i] }
+        if ys[i] > max_y { max_y = ys[i] }
+    }
+
+    let span_x: f64 = max_x - min_x
+    let span_y: f64 = max_y - min_y
+    let span: f64 = if span_x > span_y { span_x } else { span_y }
+    let size: f64 = if span > 1.0 { span + 2.0 } else { 4.0 }
+    let x0: f64 = min_x - 1.0
+    let y0: f64 = min_y - 1.0
+
+    let nodes: Vec<QuadNode> = Vec.with_capacity<QuadNode>(n * 2u64 + 8u64)
+    nodes.push(make_node(x0, y0, x0 + size, y0 + size))
+
+    for i in 0..n {
+        let s: f64 = if i < strengths.len() { strengths[i] } else { -30.0 }
+        insert_body(mut nodes, i, xs[i], ys[i], s, xs, ys)
+    }
+
+    // Bottom-up accumulation: children always have strictly larger arena indices than their parent.
+    let node_len: u64 = nodes.len()
+    let rev: u64 = node_len
+    while rev > 0u64 {
+        rev -= 1u64
+        if is_internal(nodes[rev]) {
+            let total_mass: f64 = 0.0
+            let weight_sum: f64 = 0.0
+            let wx: f64 = 0.0
+            let wy: f64 = 0.0
+            let total_count: u64 = 0u64
+
+            let children: [i64; 4] = [nodes[rev].c0, nodes[rev].c1, nodes[rev].c2, nodes[rev].c3]
+            for ci in 0..4u64 {
+                let ch: i64 = children[ci]
+                if ch >= 0i64 {
+                    let c_idx: u64 = ch.to_u64()
+                    let c_mass: f64 = nodes[c_idx].mass
+                    let w: f64 = std.f64.abs(c_mass)
+                    total_mass += c_mass
+                    weight_sum += w
+                    wx += nodes[c_idx].cx * w
+                    wy += nodes[c_idx].cy * w
+                    total_count += nodes[c_idx].count
+                }
+            }
+            nodes[rev].mass = total_mass
+            nodes[rev].count = total_count
+            if weight_sum > 1e-12 {
+                nodes[rev].cx = wx / weight_sum
+                nodes[rev].cy = wy / weight_sum
+            } else {
+                nodes[rev].cx = (nodes[rev].x0 + nodes[rev].x1) * 0.5
+                nodes[rev].cy = (nodes[rev].y0 + nodes[rev].y1) * 0.5
+            }
+        }
+    }
+
+    Quadtree { nodes, body_count: n }
+}
+
+pub fn root_mass(qt: Quadtree) -> f64 {
+    if qt.nodes.is_empty() {
+        0.0
+    } else {
+        qt.nodes[0u64].mass
+    }
+}
+
+pub fn root_center(qt: Quadtree) -> (f64, f64) {
+    if qt.nodes.is_empty() {
+        (0.0, 0.0)
+    } else {
+        (qt.nodes[0u64].cx, qt.nodes[0u64].cy)
+    }
+}
+
+pub fn compute_many_body_force(
+    qt: Quadtree,
+    body_idx: u64,
+    bx: f64,
+    by: f64,
+    theta: f64,
+    alpha: f64,
+    distance_min_sq: f64,
+    distance_max_sq: f64,
+) -> ForceVec {
+    if qt.nodes.is_empty() {
+        return ForceVec { fx: 0.0, fy: 0.0 }
+    }
+    let theta2: f64 = theta * theta
+    let fx: f64 = 0.0
+    let fy: f64 = 0.0
+
+    let stack: Vec<u64> = Vec.with_capacity<u64>(64u64)
+    stack.push(0u64)
+
+    while !stack.is_empty() {
+        let cur: u64 = stack.pop() ?? 0u64
+        if qt.nodes[cur].count == 0u64 || qt.nodes[cur].mass == 0.0 {
+            continue
+        }
+        let leaf: bool = !is_internal(qt.nodes[cur])
+        if leaf && qt.nodes[cur].body_idx == body_idx.to_i64() {
+            continue
+        }
+
+        let dx: f64 = qt.nodes[cur].cx - bx
+        let dy: f64 = qt.nodes[cur].cy - by
+        let d2: f64 = dx * dx + dy * dy
+        let width: f64 = qt.nodes[cur].x1 - qt.nodes[cur].x0
+
+        // Barnes-Hut opening criterion matching d3-force: w * w / theta2 < d2
+        if leaf || (width * width < theta2 * d2) {
+            if d2 < distance_max_sq {
+                let adj_dx: f64 = dx
+                let adj_dy: f64 = dy
+                let adj_d2: f64 = d2
+                if adj_d2 < 1e-12 {
+                    // Deterministic tiny jiggle for exact coincident bodies so they separate cleanly.
+                    let angle_seed: f64 = ((body_idx + 1u64) * 2654435761u64 % 360u64).to_f64() * 0.017453292519943295
+                    adj_dx = 1e-3 * (if (body_idx % 2u64) == 0u64 { 1.0 } else { -1.0 })
+                    adj_dy = 1e-3 * (if ((body_idx / 2u64) % 2u64) == 0u64 { 1.0 } else { -1.0 }) + angle_seed * 1e-6
+                    adj_d2 = adj_dx * adj_dx + adj_dy * adj_dy
+                }
+                if adj_d2 < distance_min_sq {
+                    adj_d2 = std.f64.sqrt(distance_min_sq * adj_d2)
+                }
+                let w: f64 = qt.nodes[cur].mass * alpha / adj_d2
+                fx += adj_dx * w
+                fy += adj_dy * w
+            }
+        } else {
+            if qt.nodes[cur].c0 >= 0i64 { stack.push(qt.nodes[cur].c0.to_u64()) }
+            if qt.nodes[cur].c1 >= 0i64 { stack.push(qt.nodes[cur].c1.to_u64()) }
+            if qt.nodes[cur].c2 >= 0i64 { stack.push(qt.nodes[cur].c2.to_u64()) }
+            if qt.nodes[cur].c3 >= 0i64 { stack.push(qt.nodes[cur].c3.to_u64()) }
+        }
+    }
+
+    ForceVec { fx, fy }
+}

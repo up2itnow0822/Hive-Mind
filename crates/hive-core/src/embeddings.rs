@@ -3,10 +3,30 @@ use sha2::{Digest, Sha256};
 
 use crate::types::DEFAULT_EMBED_DIM;
 
-/// Pluggable embedding interface (local zero-dependency default or remote OpenAI/Ollama adapter).
+/// Pluggable embedding interface (embedded ONNX neural default, local hash, or governed remote adapter).
 pub trait Embedder: Send + Sync {
     fn dim(&self) -> usize;
     fn embed(&self, text: &str) -> Vec<f32>;
+
+    /// Query-side embedding (applies official retrieval query prefix for asymmetric models like BGE/Nomic).
+    fn embed_query(&self, text: &str) -> Vec<f32> {
+        self.embed(text)
+    }
+
+    fn model_id(&self) -> &str {
+        "local-hash"
+    }
+
+    fn embed_batch(&self, texts: &[&str]) -> Vec<Vec<f32>> {
+        texts.iter().map(|t| self.embed(t)).collect()
+    }
+}
+
+/// Optional local cross-encoder reranker fused over top-K recall candidates via RRF.
+pub trait CrossEncoderReranker: Send + Sync {
+    fn model_id(&self) -> &str;
+    /// Returns `(doc_index, sigmoid_score_0_to_1)` sorted descending by relevance.
+    fn rerank(&self, query: &str, documents: &[&str]) -> Vec<(usize, f32)>;
 }
 
 /// Scalar `int8`-quantized embedding for 4x smaller hot-arena memory and fast SIMD-friendly dot products.

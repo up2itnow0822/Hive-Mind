@@ -60,6 +60,78 @@ describe("HIVE CLI argument parser (v2.0.1 Enterprise flags)", () => {
     }
   });
 
+  it("parses every Cortex CLI command and flag", () => {
+    const cases: Array<{
+      argv: string[];
+      pos: string[];
+      flags: Record<string, string>;
+      bools?: string[];
+    }> = [
+      {
+        argv: ["turbo-recall", "--top-k", "12", "--fusion", "rrf", "--rrf-k", "60", "--no-blood"],
+        pos: ["turbo-recall"],
+        flags: { "--top-k": "12", "--fusion": "rrf", "--rrf-k": "60" },
+        bools: ["--no-blood"],
+      },
+      {
+        argv: ["snapshot", "--limit", "500", "--tier", "long", "--tag", "cortex", "--include-quarantined"],
+        pos: ["snapshot"],
+        flags: { "--limit": "500", "--tier": "long", "--tag": "cortex" },
+        bools: ["--include-quarantined"],
+      },
+      {
+        argv: ["layout", "--iterations", "120", "--theta", "0.9", "--no-layout"],
+        pos: ["layout"],
+        flags: { "--iterations": "120", "--theta": "0.9" },
+        bools: ["--no-layout"],
+      },
+      {
+        argv: ["sync", "--path", "/vault", "--direction", "bidirectional", "--dry-run", "--no-canvas", "--no-bases"],
+        pos: ["sync"],
+        flags: { "--path": "/vault", "--direction": "bidirectional" },
+        bools: ["--dry-run", "--no-canvas", "--no-bases"],
+      },
+      {
+        argv: ["canvas", "--group-by", "cluster", "--format", "json", "--out", "HiveCortex.canvas"],
+        pos: ["canvas"],
+        flags: { "--group-by": "cluster", "--format": "json", "--out": "HiveCortex.canvas" },
+      },
+      {
+        argv: ["bases", "--preset", "tier_kanban", "--format", "yaml"],
+        pos: ["bases"],
+        flags: { "--preset": "tier_kanban", "--format": "yaml" },
+      },
+      {
+        argv: ["decide", "ibx_123", "--action", "promote", "--target-tier", "long", "--snooze-secs", "3600"],
+        pos: ["decide", "ibx_123"],
+        flags: { "--action": "promote", "--target-tier": "long", "--snooze-secs": "3600" },
+      },
+      {
+        argv: ["discover", "--mode", "bridge", "--anchors", "a,b", "--min-distance", "2", "--enqueue"],
+        pos: ["discover"],
+        flags: { "--mode": "bridge", "--anchors": "a,b", "--min-distance": "2" },
+        bools: ["--enqueue"],
+      },
+      {
+        argv: ["cycle", "--no-psi", "--level", "2", "--action-kind", "skill_update", "--explicit-go", "--cost-cap-usd", "1.5"],
+        pos: ["cycle"],
+        flags: { "--level": "2", "--action-kind": "skill_update", "--cost-cap-usd": "1.5" },
+        bools: ["--no-psi", "--explicit-go"],
+      },
+    ];
+
+    for (const tc of cases) {
+      const parsed = parseCliArgs(tc.argv);
+      expect(parsed.positional).toEqual(tc.pos);
+      for (const [k, v] of Object.entries(tc.flags)) {
+        expect(parsed.flags.get(k)).toBe(v);
+      }
+      for (const b of tc.bools ?? []) {
+        expect(parsed.bools.has(b)).toBe(true);
+      }
+    }
+  });
+
   it("rejects genuinely unknown flags fail-closed", () => {
     expect(() => parseCliArgs(["tenants", "--definitely-unknown-flag", "x"])).toThrow(/Unknown flag/);
   });

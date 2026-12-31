@@ -136,6 +136,10 @@ pub struct IngestRequest {
     pub provenance: Option<ProvenanceInput>,
     #[serde(default)]
     pub tenant_id: Option<String>,
+    #[serde(default)]
+    pub valid_from: Option<i64>,
+    #[serde(default)]
+    pub valid_to: Option<i64>,
 }
 
 impl Default for IngestRequest {
@@ -151,6 +155,8 @@ impl Default for IngestRequest {
             source_peer: None,
             provenance: None,
             tenant_id: None,
+            valid_from: None,
+            valid_to: None,
         }
     }
 }
@@ -193,6 +199,7 @@ pub struct NodeStatus {
 pub struct HiveNode {
     pub node_id: String,
     pub(crate) embedder: Arc<dyn Embedder>,
+    pub reranker: Option<Arc<dyn crate::embeddings::CrossEncoderReranker>>,
     consolidator: Arc<dyn SleepConsolidator>,
     pub(crate) store: Option<HiveStore>,
     pub db_path: Option<PathBuf>,
@@ -202,6 +209,16 @@ pub struct HiveNode {
     pub(crate) hnsw: HnswIndex,
     /// Bounded O(1) rare-token inverted index pairing with HNSW for hybrid semantic + exact wakeup.
     pub(crate) token_index: DiscriminativeTokenIndex,
+    /// Contiguous SIMD-friendly f32/int8/1-bit vector slab + HNSW + BM25+ hybrid Cortex index.
+    pub turbo_index: crate::turbo_index::TurboIndex,
+    /// Persistent owner-confirmed Review Inbox items (`id -> InboxItem`).
+    pub cortex_inbox: HashMap<String, crate::inbox::InboxItem>,
+    /// PSI-first + Governed L1-L2 RSI self-improvement state & 3x reuse escalation tracker.
+    pub self_improve: crate::self_improve::SelfImproveState,
+    /// Always-in-context versioned Core Memory Blocks (`(tenant_id, block) -> CoreMemoryBlock`).
+    pub core_memory: HashMap<(String, String), crate::context_compiler::CoreMemoryBlock>,
+    /// Append-only history for Core Memory Blocks (`(tenant_id, block) -> Vec<CoreMemoryHistoryEntry>`).
+    pub core_memory_history: HashMap<(String, String), Vec<crate::context_compiler::CoreMemoryHistoryEntry>>,
 
     pub tier_policy: TierEvolutionPolicy,
     pub stigmergy: StigmergyField,
@@ -264,9 +281,11 @@ impl HiveNode {
     ) -> Self {
         let mut immune = ImmuneRegistry::default();
         immune.pin_trusted_peer(node_id.clone(), signer.public_key_hex().to_string());
+        let embed_dim = embedder.dim();
         Self {
             node_id,
             embedder,
+            reranker: None,
             consolidator,
             store: None,
             db_path: None,
@@ -274,6 +293,11 @@ impl HiveNode {
             engrams: HashMap::new(),
             hnsw: HnswIndex::default(),
             token_index: DiscriminativeTokenIndex::default(),
+            turbo_index: crate::turbo_index::TurboIndex::new(embed_dim),
+            cortex_inbox: HashMap::new(),
+            self_improve: crate::self_improve::SelfImproveState::default(),
+            core_memory: HashMap::new(),
+            core_memory_history: HashMap::new(),
             tier_policy: TierEvolutionPolicy::default(),
             stigmergy: StigmergyField::default(),
             controller: HomeostaticController::default(),
@@ -570,6 +594,13 @@ impl HiveNode {
             {
                 node.hnsw.insert(actor.id.clone(), actor.quantized.clone());
                 node.token_index.insert(&actor.id, &actor.content, &actor.tags);
+                node.turbo_index.upsert(
+                    &actor.id,
+                    &actor.tenant_id,
+                    &actor.content,
+                    &actor.tags,
+                    &actor.embedding,
+                );
             }
             node.engrams.insert(actor.id.clone(), actor);
         }
@@ -638,6 +669,15 @@ impl HiveNode {
         }
         node.migration_reservations = store.load_migration_reservations()?;
         node.mutation_audit = store.load_mutation_audit(None, MAX_INMEM_MUTATION_AUDIT)?;
+        for item in store.load_cortex_inbox_items()? {
+            node.cortex_inbox.insert(item.id.clone(), item);
+        }
+        node.self_improve.cycles = store.load_self_improve_cycles()?;
+        node.self_improve.reuse_counts = store.load_reuse_tracker()?;
+        node.self_improve.undo_archive = crate::self_improve::load_undo_archives_from_store(&store)?;
+        let (cm_blocks, cm_hist) = crate::context_compiler::load_core_memory_from_store(&store)?;
+        node.core_memory = cm_blocks;
+        node.core_memory_history = cm_hist;
         node.store = Some(store);
         node.hydrate_enterprise_state()?;
         // Crash-recovery convergence: ensure any previously recorded revoked source has its
@@ -660,9 +700,17 @@ impl HiveNode {
                 self.hnsw.insert(actor.id.clone(), actor.quantized.clone());
             }
             self.token_index.insert(&actor.id, &actor.content, &actor.tags);
+            self.turbo_index.upsert(
+                &actor.id,
+                &actor.tenant_id,
+                &actor.content,
+                &actor.tags,
+                &actor.embedding,
+            );
         } else {
             self.hnsw.remove(&actor.id);
             self.token_index.remove(&actor.id);
+            self.turbo_index.remove(&actor.id);
         }
     }
 
@@ -917,6 +965,9 @@ impl HiveNode {
         actor.provenance = provenance;
         actor.tenant_id = tenant_id.clone();
         actor.ingested_by = ingested_by.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        actor.valid_from = req.valid_from;
+        actor.valid_to = req.valid_to;
+        actor.recorded_at = actor.created_at;
 
         let max_deg = self.controller.profile.max_out_degree;
         for parent_id in actor.provenance.derived_from_ids.clone() {
@@ -965,13 +1016,27 @@ impl HiveNode {
                 .collect()
         };
         if !candidate_ids.is_empty() {
+            let is_hash_embedder = self.embedder.model_id() == "local-hash";
+            let conflict_sim_gate = if is_hash_embedder { 0.18 } else { 0.40 };
+            let assoc_sim_gate = if is_hash_embedder { 0.35 } else { 0.80 };
+            let contra_heur_gate = if is_hash_embedder { 0.42 } else { 0.72 };
+            let mut top_sim_cands: Vec<(f32, String)> = candidate_ids
+                .iter()
+                .filter_map(|cid| {
+                    let e = self.engrams.get(cid)?;
+                    let s = cosine_f32(&actor.embedding, &e.embedding);
+                    (s >= conflict_sim_gate || s >= assoc_sim_gate).then(|| (s, e.id.clone()))
+                })
+                .collect();
+            top_sim_cands.sort_by(|a, b| b.0.total_cmp(&a.0));
+            top_sim_cands.truncate(12);
+
             let mut sims: Vec<(f32, String, bool, Option<crate::contradiction::ConflictAssessment>)> =
-                candidate_ids
-                    .iter()
-                    .filter_map(|cid| self.engrams.get(cid))
-                    .map(|e| {
-                        let s = cosine_f32(&actor.embedding, &e.embedding);
-                        let assess = if s >= 0.25 {
+                top_sim_cands
+                    .into_iter()
+                    .filter_map(|(s, cid)| {
+                        let e = self.engrams.get(&cid)?;
+                        let assess = if s >= conflict_sim_gate {
                             let a = classify_conflict_pair(
                                 &e.content,
                                 &actor.content,
@@ -987,13 +1052,19 @@ impl HiveNode {
                             None
                         };
                         let contra = assess.is_some()
-                            || (s >= 0.42 && looks_contradictory(&actor.content, &e.content));
-                        (s, e.id.clone(), contra, assess)
+                            || (s >= contra_heur_gate && looks_contradictory(&actor.content, &e.content));
+                        if s >= assoc_sim_gate || contra {
+                            Some((s, cid, contra, assess))
+                        } else {
+                            None
+                        }
                     })
-                    .filter(|(s, _, contra, _)| *s >= 0.35 || *contra)
                     .collect();
             sims.sort_by(|a, b| b.0.total_cmp(&a.0));
             for (s, peer_engram_id, contra, assess) in sims.into_iter().take(4) {
+                let is_temporal_sup = assess
+                    .as_ref()
+                    .is_some_and(|a| a.kind == crate::types::ConflictKind::TemporalSupersession);
                 let etype = if contra {
                     EdgeType::Contradicts
                 } else {
@@ -1002,6 +1073,24 @@ impl HiveNode {
                 actor.upsert_edge(peer_engram_id.clone(), etype, s.max(0.4) * 0.7, max_deg);
                 if let Some(existing) = self.engrams.get_mut(&peer_engram_id) {
                     existing.upsert_edge(id.clone(), etype, s.max(0.4) * 0.7, max_deg);
+                    if is_temporal_sup
+                        && existing.created_at <= actor.created_at
+                        && !existing.tier_locked
+                        && existing.superseded_by.is_none()
+                    {
+                        let cutoff = actor.valid_from.unwrap_or(actor.created_at);
+                        let inv_ts = now_unix_secs().max(cutoff);
+                        existing.superseded_by = Some(id.clone());
+                        existing.valid_to = Some(cutoff);
+                        existing.invalidated_at = Some(inv_ts);
+                        existing.q_value = existing.q_value.min(0.25);
+                        for ed in &mut existing.edges {
+                            if ed.edge_type != EdgeType::Contradicts && ed.invalidated_at.is_none() {
+                                ed.valid_to = Some(cutoff);
+                                ed.invalidated_at = Some(inv_ts);
+                            }
+                        }
+                    }
                     if let Some(store) = &self.store {
                         store.upsert_engram(existing)?;
                     }
@@ -1022,11 +1111,12 @@ impl HiveNode {
         });
         self.sync_secondary_indexes_for(&actor, true);
         self.engrams.insert(actor.id.clone(), actor.clone());
+        let _ = crate::vault::link_wikilinks_on_ingest(self, &actor.id);
         for (peer_id, assess) in new_conflicts {
             self.register_detected_conflict(&peer_id, &actor.id, &assess)?;
         }
         self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
-        Ok(actor)
+        Ok(self.engrams.get(&id).cloned().unwrap_or(actor))
     }
 
     /// Fast bulk ingest helper (skips O(N) pairwise auto-link) for scale benchmarking.
@@ -2123,6 +2213,8 @@ impl HiveNode {
                         is_inferred: false,
                     }),
                     tenant_id: Some(target_tid.clone()),
+                    valid_from: None,
+                    valid_to: None,
                 },
                 ingested_by.clone(),
             )?;
@@ -2206,6 +2298,7 @@ impl HiveNode {
             if archived {
                 self.hnsw.remove(id);
                 self.token_index.remove(id);
+                self.turbo_index.remove(id);
             }
         }
 
@@ -2409,6 +2502,8 @@ impl HiveNode {
                     is_inferred: true,
                 }),
                 tenant_id: Some(candidates[i].5.clone()),
+                valid_from: None,
+                valid_to: None,
             })?;
             for &idx in &cluster_idx {
                 let src_id = &candidates[idx].0;
@@ -3153,6 +3248,8 @@ impl HiveNode {
                     is_inferred: false,
                 }),
                 tenant_id: tenant_id.map(str::to_string),
+                valid_from: None,
+                valid_to: None,
             })?;
             let mut needs_persist = false;
             if let Some(subj) = ingested_by {
@@ -3171,6 +3268,7 @@ impl HiveNode {
                 }
                 self.hnsw.remove(&actor.id);
                 self.token_index.remove(&actor.id);
+                self.turbo_index.remove(&actor.id);
                 needs_persist = true;
             }
             if needs_persist {
@@ -3224,6 +3322,8 @@ impl HiveNode {
                     is_inferred: false,
                 }),
                 tenant_id: tenant_id.map(str::to_string),
+                valid_from: None,
+                valid_to: None,
             })?;
             if let Some(subj) = ingested_by {
                 if let Some(stored) = self.engrams.get_mut(&actor.id) {

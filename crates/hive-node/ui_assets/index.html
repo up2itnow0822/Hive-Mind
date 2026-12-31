@@ -1,0 +1,839 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <meta name="description" content="HIVE MIND Cortex — Sovereign local-first neural memory control plane with force-directed graph, Blood accelerator telemetry, spatial canvas, Bases explorer, and review inbox." />
+  <meta property="og:title" content="HIVE MIND Cortex — Sovereign Agent Memory" />
+  <meta property="og:description" content="Local-first Rust + Blood federated agent memory with neural force-directed graph, JSON Canvas, Obsidian Bases, Review Inbox, and Turbo Recall." />
+  <script type="application/ld+json">{"@context":"https://schema.org","@type":"SoftwareApplication","name":"HIVE MIND Cortex","applicationCategory":"DeveloperApplication","operatingSystem":"Cross-platform"}</script>
+  <title>HIVE MIND Cortex — Sovereign Neural Memory Command Center</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'%3E%3Cpolygon points='20,2 36,11 36,29 20,38 4,29 4,11' fill='%230b1120' stroke='%23fbbf24' stroke-width='3'/%3E%3Ccircle cx='20' cy='20' r='5' fill='%2322d3ee'/%3E%3C/svg%3E" />
+  <style>__CORTEX_CSS__</style>
+</head>
+<body>
+  <header>
+    <div class="brand-group">
+      <svg class="hex-logo" viewBox="0 0 40 40" aria-hidden="true">
+        <defs>
+          <linearGradient id="hiveHexGrad" x1="0" y1="0" x2="1" y2="1">
+            <stop offset="0%" stop-color="#fbbf24" />
+            <stop offset="100%" stop-color="#22d3ee" />
+          </linearGradient>
+        </defs>
+        <polygon points="20,2 36,11 36,29 20,38 4,29 4,11" fill="rgba(245,158,11,0.14)" stroke="url(#hiveHexGrad)" stroke-width="2.2" />
+        <polygon points="20,10 29,15 29,25 20,30 11,25 11,15" fill="rgba(34,211,238,0.14)" stroke="#fbbf24" stroke-width="1.3" />
+        <circle cx="20" cy="20" r="3.4" fill="#fbbf24" />
+      </svg>
+      <h1>
+        HIVE MIND
+        <span class="brand-cortex">CORTEX</span>
+        <span id="verBadge" class="pill">v__HIVE_VERSION__</span>
+        <span id="nodeId" class="pill">connecting...</span>
+        <span id="pubKey" class="pill">ed25519: ...</span>
+        <span id="consentBadge" class="pill live">consent: local_only</span>
+      </h1>
+    </div>
+    <div class="header-actions">
+      <span id="bloodBadge" class="pill blood" title="Blood accelerator runtime status">BLOOD: probing</span>
+      <span id="wsState" class="pill">WS: connecting</span>
+      <button class="sec" id="btnTour">60s Interactive Tour</button>
+      <button class="sec" id="btnBackup">Verified Backup</button>
+      <button class="sec" id="btnSleep">Run Nurse-Bee Sleep</button>
+      <button class="sec" id="btnRefresh">Refresh</button>
+    </div>
+  </header>
+
+  <section id="tourBanner" class="tour-banner">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+      <div>
+        <strong>First-Run Interactive Demonstration</strong>
+        <span class="muted" style="font-size:0.78rem;margin-left:8px;">Asserted live walkthrough using disposable notes (equal tier/kind/importance), identical before/after queries, measured egress delta, and anchored backup verification.</span>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <button id="btnRunTour">Run Live 4-Step Walkthrough</button>
+        <button class="sec" id="btnCleanupTour" style="display:none;">Archive Tour Notes</button>
+        <button class="sec" id="btnCloseTour">Dismiss</button>
+      </div>
+    </div>
+    <div id="tourLog" class="tour-steps">
+      <div class="tour-step" id="tourStep1"><strong>1. Store Balanced Pair</strong><br/><span class="muted">Ingest 2 identical-tier disposable notes (proven fix + bad workaround).</span></div>
+      <div class="tour-step" id="tourStep2"><strong>2. Cross-Agent Recall</strong><br/><span class="muted">Assert both IDs retrieve &amp; measure real egress byte delta.</span></div>
+      <div class="tour-step" id="tourStep3"><strong>3. Outcome Learning</strong><br/><span class="muted">Apply +1.0 / -1.0 feedback, re-run identical query, assert rank #1 &amp; Q shift.</span></div>
+      <div class="tour-step" id="tourStep4"><strong>4. Anchored Backup</strong><br/><span class="muted">Create &amp; verify anchored online SQLite snapshot (or explicitly report skipped/failed).</span></div>
+    </div>
+  </section>
+
+  <section class="grid kpi-strip">
+    <div class="card"><div class="stat-label">Active Engrams</div><div id="statActive" class="stat-val">-</div></div>
+    <div class="card"><div class="stat-label">Index Strategy</div><div id="statIndex" class="stat-val" style="font-size:0.95rem;">-</div></div>
+    <div class="card"><div class="stat-label">p95 Latency</div><div id="statP95" class="stat-val">-</div></div>
+    <div class="card"><div class="stat-label">Wake Budget (K)</div><div id="statK" class="stat-val">-</div></div>
+    <div class="card"><div class="stat-label">Lifetime Egress</div><div id="statEgress" class="stat-val">0 B</div></div>
+    <div class="card"><div class="stat-label">Immune Antibodies</div><div id="statAb" class="stat-val">-</div></div>
+    <div class="card"><div class="stat-label">Review Inbox</div><div id="statInbox" class="stat-val">0</div></div>
+  </section>
+
+  <nav class="tabs" role="tablist">
+    <button class="tab-btn active" data-tab="cortex">Neural Hive Graph <span id="tabGraphBadge" class="pill cyan">0</span></button>
+    <button class="tab-btn" data-tab="canvas">Spatial Canvas</button>
+    <button class="tab-btn" data-tab="bases">Bases Explorer</button>
+    <button class="tab-btn" data-tab="inbox">Review Inbox <span id="tabInboxBadge" class="pill warn">0</span></button>
+    <button class="tab-btn" data-tab="recall-lab">Recall Lab &amp; Benchmarks</button>
+    <button class="tab-btn" data-tab="self-improve">PSI / RSI &amp; Archive</button>
+    <button class="tab-btn" data-tab="sota-core">Core &amp; Preflight</button>
+    <span class="tab-divider" aria-hidden="true"></span>
+    <button class="tab-btn" data-tab="overview">Overview &amp; Memory Inspector</button>
+    <button class="tab-btn" data-tab="contradictions">Contradictions <span id="tabConflictBadge" class="pill">0</span></button>
+    <button class="tab-btn" data-tab="provenance">Provenance &amp; Revocations</button>
+    <button class="tab-btn" data-tab="roi">ROI &amp; Cost Savings</button>
+    <button class="tab-btn" data-tab="migration">Cross-Agent Migration</button>
+    <button class="tab-btn" data-tab="enterprise">Enterprise Control Plane</button>
+  </nav>
+
+  <!-- ===== CORTEX TAB 1: NEURAL HIVE GRAPH (HERO DEFAULT) ===== -->
+  <div id="pane-cortex" class="tab-pane active">
+    <div class="cortex-shell">
+      <div class="cortex-bar">
+        <div class="cortex-query-wrap">
+          <input id="cortexRecallInput" type="text" placeholder="Live Recall Activation Wave — query the Hive Cortex (e.g. barnes-hut quadtree, pgbouncer, routing)..." />
+          <button id="btnCortexRecall">Activate Wave</button>
+          <button class="sec" id="btnCortexClearWave" style="display:none;">Clear</button>
+        </div>
+        <span id="cortexRecallTelemetry" class="pill cyan" style="display:none;"></span>
+        <button class="cyan" id="btnSyncBloodLayout" title="Run Barnes-Hut layout via Blood accelerator or Rust fallback">Sync Blood Physics Layout</button>
+        <button class="sec" id="btnCortexReheat">Reheat</button>
+        <button class="sec" id="btnCortexFit">Fit View</button>
+        <button class="sec" id="btnCortexExportCanvas">.canvas</button>
+        <button class="sec" id="btnCortexExportBase">.base</button>
+      </div>
+
+      <div class="cortex-controls-bar">
+        <div class="tier-chip-group" id="cortexTierFilters">
+          <span class="muted">Tier:</span>
+          <button class="chip-btn active" data-tier="all">ALL</button>
+          <button class="chip-btn" data-tier="perm">PERM</button>
+          <button class="chip-btn" data-tier="long">LONG</button>
+          <button class="chip-btn" data-tier="medium">MED</button>
+          <button class="chip-btn" data-tier="short">SHORT</button>
+          <button class="chip-btn" data-tier="temp">TEMP</button>
+          <button class="chip-btn" data-tier="quarantined">QUAR</button>
+        </div>
+        <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+          <label class="check"><input id="chkCortexHulls" type="checkbox" checked /> Cluster Hulls</label>
+          <label class="check"><input id="chkCortexPhotons" type="checkbox" checked /> Pheromone Photons</label>
+          <label class="check"><input id="chkCortexBridges" type="checkbox" checked /> Serendipity Arcs</label>
+          <label class="check"><input id="chkCortexLabels" type="checkbox" checked /> LOD Labels</label>
+          <label class="check" title="Bi-temporal snapshot filter">
+            As-Of:
+            <input id="cortexAsOfSlider" type="range" min="0" max="100" value="100" style="width:90px;" />
+            <span id="cortexAsOfLabel" class="mono muted">now</span>
+          </label>
+        </div>
+      </div>
+
+      <div class="cortex-stage-wrap" id="cortexStageWrap">
+        <canvas id="cortexCanvas"></canvas>
+        <canvas id="cortexWebglCanvas"></canvas>
+
+        <div class="cortex-hud-tl">
+          <div class="cortex-hud-card" id="cortexStatusHud">
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              <span id="cortexEnginePill" class="pill blood">engine: -</span>
+              <span id="cortexRendererBadge" class="pill">Canvas2D</span>
+              <span id="cortexCountsPill" class="mono muted">0 nodes · 0 edges · 0 clusters</span>
+            </div>
+            <div id="cortexLayoutMsg" class="muted mono" style="margin-top:4px;font-size:0.66rem;">Drag nodes to pin · double-click to focus 2-hop · wheel to zoom</div>
+          </div>
+          <div class="cortex-hud-card" id="cortexActivationCard" style="display:none;">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+              <strong style="color:#fcd34d;">Activation Wave Hits</strong>
+              <span id="cortexWaveStats" class="mono muted"></span>
+            </div>
+            <div id="cortexActivationList" class="cortex-activation-list"></div>
+          </div>
+        </div>
+
+        <div class="cortex-hud-bl">
+          <div class="cortex-hud-legend">
+            <span><i class="legend-hex" style="background:#fbbf24"></i>Perm</span>
+            <span><i class="legend-hex" style="background:#a855f7"></i>Long</span>
+            <span><i class="legend-dot" style="background:#38bdf8"></i>Medium</span>
+            <span><i class="legend-dot" style="background:#2dd4bf"></i>Short</span>
+            <span><i class="legend-dot" style="background:#94a3b8"></i>Temp</span>
+            <span><i class="legend-hex" style="background:#f87171"></i>Quarantine</span>
+            <span style="color:#c084fc;">⋯ Bridge</span>
+          </div>
+        </div>
+
+        <div id="graphTooltip" class="graph-tooltip"></div>
+
+        <aside id="cortexDrawer" class="inspector-drawer" aria-label="Node Inspector">
+          <div class="drawer-head">
+            <div style="min-width:0;">
+              <div id="drawerBadges" style="display:flex;gap:4px;flex-wrap:wrap;margin-bottom:4px;"></div>
+              <strong id="drawerTitle" style="font-size:0.86rem;word-break:break-word;">Select a node</strong>
+            </div>
+            <button class="sec" id="btnCloseDrawer">Close</button>
+          </div>
+          <div class="drawer-body" id="drawerBody"></div>
+        </aside>
+      </div>
+
+      <div class="cortex-footer-bar">
+        <span class="muted">Physics: Barnes-Hut Quadtree (&theta;=0.9, charge=-45, decay=0.0228) &middot; Shadow-free spatial hit-testing</span>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+          <button class="sec" id="btnToggleRenderer" title="Toggle between Canvas2D and WebGL2 instanced renderer">Canvas2D</button>
+          <button class="sec cyan" id="btnBench10k" title="Load synthetic 10,000-node / 20,000-edge stress graph in WebGL2">10k Stress</button>
+          <span id="cortexZoomLabel" class="mono muted">zoom: 1.00x</span>
+          <button class="sec" id="btnCortexDiscoverBridges">Highlight Serendipity Bridges</button>
+          <button class="sec" id="btnCortexReload">Reload Snapshot</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ===== CORTEX TAB 2: SPATIAL CANVAS (JSON Canvas 1.0) ===== -->
+  <div id="pane-canvas" class="tab-pane">
+    <div class="card">
+      <h2>
+        Spatial Canvas &mdash; JSON Canvas 1.0
+        <div style="display:flex;gap:7px;align-items:center;flex-wrap:wrap;">
+          <span id="canvasValidationBadge" class="pill live">spec: jsoncanvas-1.0</span>
+          <select id="canvasGroupBy">
+            <option value="tier" selected>Group by Tier</option>
+            <option value="cluster">Group by Cluster</option>
+            <option value="tag">Group by Tag</option>
+            <option value="none">No Groups</option>
+          </select>
+          <button class="sec" id="btnCanvasReload">Refresh</button>
+          <button class="sec" id="btnCanvasFit">Fit Board</button>
+          <button class="sec" id="btnCanvasAddNote">+ Note Card</button>
+          <button class="sec" id="btnCanvasImport">Import .canvas</button>
+          <button id="btnCanvasDownload">Download HiveCortex.canvas</button>
+        </div>
+      </h2>
+      <div class="spatial-stage" id="spatialStage">
+        <div class="spatial-world" id="spatialWorld">
+          <svg class="spatial-edges-svg" id="spatialEdgesSvg"></svg>
+          <div id="spatialGroupsLayer"></div>
+          <div id="spatialCardsLayer"></div>
+        </div>
+      </div>
+      <div id="canvasFooter" class="row" style="margin-top:8px;margin-bottom:0;justify-content:space-between;">
+        <span class="muted small">Drag any card to rearrange spatial layout &middot; drag background to pan &middot; wheel to zoom &middot; zero external dependencies</span>
+        <span id="canvasStats" class="mono muted small">0 groups · 0 nodes · 0 edges</span>
+      </div>
+      <div id="canvasImportBox" class="detail-box" style="display:none;">
+        <h3>Import JSON Canvas 1.0 (.canvas)</h3>
+        <textarea id="canvasImportInput" placeholder='Paste JSON Canvas 1.0 object {"nodes":[...],"edges":[...]}'></textarea>
+        <div class="row" style="margin-top:6px;margin-bottom:0;">
+          <button id="btnCanvasDoImport">Validate &amp; Import to Local-Only Memory</button>
+          <button class="sec" id="btnCanvasCancelImport">Cancel</button>
+          <span id="canvasImportMsg" class="small"></span>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ===== CORTEX TAB 3: BASES EXPLORER (Obsidian Bases .base) ===== -->
+  <div id="pane-bases" class="tab-pane">
+    <div class="card">
+      <h2>
+        Bases Explorer &mdash; HiveCortex.base
+        <div style="display:flex;gap:7px;align-items:center;flex-wrap:wrap;">
+          <span id="basesSpecBadge" class="pill cyan">obsidian-bases-1.0</span>
+          <select id="basesPreset">
+            <option value="all" selected>Preset: All Views</option>
+            <option value="memory_table">Memory Table</option>
+            <option value="tier_kanban">Tier Kanban</option>
+            <option value="high_q">High-Q Anchors</option>
+            <option value="review_queue">Pending Review</option>
+          </select>
+          <button class="sec active-toggle" id="btnBasesViewTable">Table</button>
+          <button class="sec" id="btnBasesViewKanban">Kanban</button>
+          <button class="sec" id="btnBasesToggleYaml">Toggle .base YAML</button>
+          <button id="btnBasesDownload">Download HiveCortex.base</button>
+        </div>
+      </h2>
+      <div class="row">
+        <input id="basesFilterInput" type="text" placeholder="Filter rows by title, tag, kind, tier, or vault path..." />
+        <select id="basesTierFilter">
+          <option value="all">All Tiers</option>
+          <option value="perm">perm</option>
+          <option value="long">long</option>
+          <option value="medium">medium</option>
+          <option value="short">short</option>
+          <option value="temp">temp</option>
+          <option value="quarantined">quarantined</option>
+        </select>
+        <span id="basesCountBadge" class="pill">0 rows</span>
+      </div>
+      <div id="basesViewsStrip" class="tiers"></div>
+      <div id="basesTableWrap" style="max-height:420px;overflow:auto;">
+        <table>
+          <thead>
+            <tr>
+              <th class="sortable" data-sort="title">file.name</th>
+              <th class="sortable" data-sort="tier">note.tier</th>
+              <th class="sortable" data-sort="status">note.status</th>
+              <th class="sortable" data-sort="q_value">note.q_value</th>
+              <th class="sortable" data-sort="access_count">note.access_count</th>
+              <th class="sortable" data-sort="cluster_id">note.cluster_id</th>
+              <th class="sortable" data-sort="created_at">formula.age_days</th>
+              <th>tags</th>
+            </tr>
+          </thead>
+          <tbody id="basesRows"></tbody>
+        </table>
+      </div>
+      <div id="basesKanbanWrap" class="kanban-grid" style="display:none;"></div>
+      <div id="basesYamlWrap" style="display:none;margin-top:12px;">
+        <h3>
+          Generated .base YAML Specification
+          <button class="sec" id="btnBasesCopyYaml" style="margin-left:8px;">Copy YAML</button>
+        </h3>
+        <pre id="basesYamlPreview" class="yaml-preview">Loading .base specification...</pre>
+      </div>
+    </div>
+  </div>
+
+  <!-- ===== CORTEX TAB 4: REVIEW INBOX & QUARANTINE ===== -->
+  <div id="pane-inbox" class="tab-pane">
+    <div class="two-col">
+      <div class="card">
+        <h2>
+          Review Inbox (Owner-Confirmed Promotion)
+          <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+            <select id="inboxStatusFilter">
+              <option value="pending" selected>Pending</option>
+              <option value="accepted">Accepted</option>
+              <option value="snoozed">Snoozed</option>
+              <option value="rejected">Rejected</option>
+              <option value="all">All Statuses</option>
+            </select>
+            <button class="sec" id="btnInboxRefresh">Refresh</button>
+          </div>
+        </h2>
+        <div class="policy-banner">
+          <strong>Guard-Bee Gate:</strong> Agents may enqueue candidate memories, links, and cross-cluster bridges, but <strong>zero unreviewed auto-promotion</strong> is permitted. Promotion to Long/Perm requires explicit owner decision.
+        </div>
+        <div class="tier-chip-group" id="inboxCategoryFilters" style="margin-bottom:10px;">
+          <button class="chip-btn active" data-cat="all">ALL</button>
+          <button class="chip-btn" data-cat="discovery">DISCOVERY</button>
+          <button class="chip-btn" data-cat="memory">MEMORY</button>
+          <button class="chip-btn" data-cat="link">LINK</button>
+          <button class="chip-btn" data-cat="contradiction">CONTRADICTION</button>
+        </div>
+        <div id="inboxList"><div class="muted">Loading Review Inbox...</div></div>
+      </div>
+
+      <div class="card">
+        <h2>Guard-Bee Quarantine Queue <span id="quarantineCountBadge" class="pill danger">0</span></h2>
+        <p class="muted small" style="margin-top:0;">
+          Memories flagged by Guard-Bee defense remain isolated from normal recall until explicitly restored or permanently deleted.
+        </p>
+        <div id="quarantineList"><div class="muted">No quarantined memories.</div></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ===== CORTEX TAB 5: RECALL LAB & BENCHMARKS ===== -->
+  <div id="pane-recall-lab" class="tab-pane">
+    <div class="two-col">
+      <div style="display:flex;flex-direction:column;gap:14px;">
+        <div class="card">
+          <h2>
+            Turbo Recall Lab (FTS5 BM25 + HNSW + PPR + RRF + Blood)
+            <span id="labEngineBadge" class="pill blood">ready</span>
+          </h2>
+          <div class="row">
+            <input id="labQueryInput" type="text" placeholder="Test hybrid recall ranking & inspect score breakdown..." />
+            <select id="labFusionSelect">
+              <option value="rrf" selected>RRF Fusion</option>
+              <option value="linear">Linear Blend</option>
+            </select>
+            <select id="labTopK">
+              <option value="5">Top 5</option>
+              <option value="10" selected>Top 10</option>
+              <option value="20">Top 20</option>
+            </select>
+            <label class="check"><input id="labPreferBlood" type="checkbox" checked /> Prefer Blood</label>
+            <button id="btnLabRecall">Run Turbo Recall</button>
+          </div>
+          <div class="even-col" style="margin-bottom:8px;gap:8px;font-size:0.71rem;">
+            <label class="row" style="margin:0;justify-content:space-between;">Vector <input id="wVec" type="range" min="0" max="100" value="40" /><span id="wVecV" class="mono">0.40</span></label>
+            <label class="row" style="margin:0;justify-content:space-between;">BM25 <input id="wBm25" type="range" min="0" max="100" value="25" /><span id="wBm25V" class="mono">0.25</span></label>
+            <label class="row" style="margin:0;justify-content:space-between;">Graph PPR <input id="wPpr" type="range" min="0" max="100" value="20" /><span id="wPprV" class="mono">0.20</span></label>
+            <label class="row" style="margin:0;justify-content:space-between;">Q-Utility <input id="wQ" type="range" min="0" max="100" value="10" /><span id="wQV" class="mono">0.10</span></label>
+            <label class="row" style="margin:0;justify-content:space-between;">Recency <input id="wRec" type="range" min="0" max="100" value="5" /><span id="wRecV" class="mono">0.05</span></label>
+          </div>
+          <div id="labTelemetryStrip" class="lab-telemetry-grid" style="margin-bottom:10px;display:none;"></div>
+          <div id="labHitsContainer"><div class="muted small">Enter a query above to inspect multi-signal candidate retrieval, ranks, and RRF / Blood contribution bars.</div></div>
+        </div>
+
+        <div class="card">
+          <h2>
+            Serendipity Cross-Cluster Bridges
+            <div style="display:flex;gap:6px;">
+              <button class="sec" id="btnSerendipityRefresh">Refresh</button>
+              <button id="btnSerendipityDiscover">Discover Bridges</button>
+            </div>
+          </h2>
+          <div id="serendipityList"><div class="muted small">Click "Discover Bridges" to find grounded non-obvious connections across disconnected clusters.</div></div>
+        </div>
+      </div>
+
+      <div style="display:flex;flex-direction:column;gap:14px;">
+        <div class="card">
+          <h2>
+            Blood Accelerator Telemetry
+            <button class="sec" id="btnRefreshBlood">Refresh</button>
+          </h2>
+          <div id="bloodTelemetryPanel"><div class="muted small">Probing /v1/blood/status...</div></div>
+        </div>
+
+        <div class="card">
+          <h2>Obsidian-Compatible Vault Sync</h2>
+          <p class="muted small" style="margin-top:0;">
+            Bidirectional flat YAML frontmatter, <code>[[wikilinks]]</code>, mirrored typed edges, <code>HiveCortex.canvas</code>, and <code>HiveCortex.base</code>. Confined strictly to configured <code>--import-dir</code>.
+          </p>
+          <div class="row">
+            <input id="vaultPathInput" type="text" placeholder="Vault path under --import-dir (e.g. ./cortex-vault)" />
+            <select id="vaultDirection">
+              <option value="bidirectional" selected>Bidirectional</option>
+              <option value="export">Export Only</option>
+              <option value="import">Import Only</option>
+            </select>
+          </div>
+          <div class="row">
+            <label class="check"><input id="vaultDryRun" type="checkbox" checked /> Dry Run</label>
+            <label class="check"><input id="vaultEmitCanvas" type="checkbox" checked /> Emit .canvas</label>
+            <label class="check"><input id="vaultEmitBases" type="checkbox" checked /> Emit .base</label>
+            <label class="check"><input id="vaultMirrorEdges" type="checkbox" checked /> Mirror Edges</label>
+            <button id="btnVaultSync">Sync Vault</button>
+          </div>
+          <div id="vaultSyncResult" class="small muted"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ===== CORTEX TAB 6: PSI / RSI & UNDO ARCHIVE ===== -->
+  <div id="pane-self-improve" class="tab-pane">
+    <div class="card" style="margin-bottom:12px;">
+      <h2>
+        PSI-First &amp; Governed L1&ndash;L2 RSI Engine (self-improve)
+        <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+          <span id="psiModeBadge" class="pill cyan">mode: psi_first_rsi_l1_l2</span>
+          <button class="sec" id="btnPsiRefresh">Refresh</button>
+        </div>
+      </h2>
+      <div class="grid kpi-strip" style="margin-bottom:10px;">
+        <div class="card"><div class="stat-label">Cycles Total</div><div id="psiCyclesStat" class="stat-val">0</div></div>
+        <div class="card"><div class="stat-label">RSI Max Level</div><div id="psiMaxLevelStat" class="stat-val">L2</div></div>
+        <div class="card"><div class="stat-label">Pending Proposals</div><div id="psiPendingStat" class="stat-val">0</div></div>
+        <div class="card"><div class="stat-label">Undo Archives</div><div id="psiArchiveStat" class="stat-val">0</div></div>
+      </div>
+      <h3>4-Phase PSI Pipeline (Sandbox / Draft PR Only)</h3>
+      <div id="psiPhasesList" class="psi-grid"></div>
+      <div class="row">
+        <select id="psiRsiLevel">
+          <option value="1" selected>RSI Level 1 (Sandbox Eval)</option>
+          <option value="2">RSI Level 2 (Memory/Skill Draft)</option>
+        </select>
+        <input id="psiObservedTasks" type="text" placeholder="Optional observed_tasks (comma-separated, e.g. lint-check, lint-check, lint-check)" />
+        <input id="psiCycleNote" type="text" placeholder="Cycle note..." />
+        <button id="btnPsiRunCycle">Run PSI-First Cycle</button>
+        <button class="sec danger" id="btnPsiTestBlock">Test L3 Fail-Closed Gate</button>
+      </div>
+      <div id="psiCycleResult" class="small muted"></div>
+      <h3>Fail-Closed GO Gates (Require explicit_go + cost_cap_usd &gt; 0)</h3>
+      <div id="psiGoGates" style="display:flex;gap:5px;flex-wrap:wrap;"></div>
+    </div>
+
+    <div class="even-col">
+      <div class="card">
+        <h2>3&times; Reuse Escalation Ladder</h2>
+        <p class="muted small" style="margin-top:0;">3&times; task &rarr; skill/script &middot; 3+ similar skills &rarr; plugin &middot; regular-use plugin &rarr; project harness.</p>
+        <div id="psiReuseList" class="feed" style="max-height:260px;"></div>
+      </div>
+      <div class="card">
+        <h2>Non-Destructive Undo Archive <span id="psiArchiveCount" class="pill purple">0</span></h2>
+        <p class="muted small" style="margin-top:0;">Every wording or rule replacement archives prior state before applying. Restore atomically in one click.</p>
+        <div id="psiArchiveList" class="feed" style="max-height:260px;"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ===== CORTEX TAB 7: CORE MEMORY, CONTEXT PACK & PREFLIGHT ===== -->
+  <div id="pane-sota-core" class="tab-pane">
+    <div class="two-col">
+      <div class="card">
+        <h2>
+          Core Memory Blocks (Optimistic Concurrency)
+          <button class="sec" id="btnCoreReload">Reload</button>
+        </h2>
+        <div id="coreMemoryList" class="row"></div>
+        <div class="row" style="justify-content:space-between;margin-bottom:4px;">
+          <strong id="coreBlockName">operating_rules</strong>
+          <span id="coreBlockVersion" class="pill">v0</span>
+        </div>
+        <textarea id="coreBlockContent" style="min-height:130px;" placeholder="Select a Core Memory block to view or edit..."></textarea>
+        <div class="row" style="margin-top:6px;">
+          <input id="coreBlockReason" type="text" placeholder="Audit reason for edit..." />
+          <button id="btnCoreSave">Save Block</button>
+        </div>
+        <div id="coreBlockMsg" class="small muted"></div>
+        <h3>Revision History</h3>
+        <div id="coreBlockHistory" class="feed" style="max-height:160px;"></div>
+      </div>
+
+      <div style="display:flex;flex-direction:column;gap:12px;">
+        <div class="card">
+          <h2>Budget-Aware Context Compiler (/v1/context/pack)</h2>
+          <div class="row">
+            <input id="ctxPackQuery" type="text" placeholder="Query to compile into token-budgeted context..." />
+            <input id="ctxPackBudget" type="number" value="2000" min="128" max="32000" style="width:92px;" />
+            <label class="check"><input id="ctxIncludePreflight" type="checkbox" checked /> Preflight</label>
+            <button id="btnCtxPack">Pack Context</button>
+          </div>
+          <div class="budget-bar"><span id="ctxBudgetFill" class="budget-fill"></span></div>
+          <div id="ctxPackMeta" class="row" style="margin-bottom:6px;"></div>
+          <pre id="ctxPackPreview" class="yaml-preview" style="max-height:170px;">Click Pack Context to inspect compiled prompt.</pre>
+        </div>
+
+        <div class="card">
+          <h2>Native Rust + Blood Preflight Gate (Dry-Run)</h2>
+          <div class="row">
+            <input id="pfMessageInput" type="text" placeholder="User message (e.g. Set up OpenAI key for embeddings)..." />
+            <button class="cyan" id="btnPfRoute">Route Preflight</button>
+          </div>
+          <div id="pfRouteResult" style="margin-bottom:8px;"></div>
+          <div class="row">
+            <input id="pfToolInput" type="text" value="mcp__openai__create_api_key" placeholder="tool_name" />
+            <input id="pfArgsInput" type="text" value="{}" placeholder='JSON arguments' />
+            <button class="sec danger" id="btnPfCheck">Check Gate</button>
+          </div>
+          <div id="pfCheckResult"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ===== EXISTING TAB 1: OVERVIEW & SERVER-SIDE 100K+ MEMORY INSPECTOR ===== -->
+  <div id="pane-overview" class="tab-pane">
+    <div class="two-col">
+      <div style="display:flex;flex-direction:column;gap:16px;">
+        <div class="card">
+          <h2>Live Force-Directed Swarm Graph <span id="graphMeta" class="pill">0 nodes · 0 edges</span></h2>
+          <canvas id="swarmGraph" width="760" height="260"></canvas>
+          <div id="selectedNode" style="margin-top:8px;font-size:0.78rem;" class="muted">Click any engram node to inspect or hard-switch its tier.</div>
+        </div>
+
+        <div class="card">
+          <h2>Micro-Actor Recall Auction Console (With Source Citations &amp; Score Breakdown)</h2>
+          <div class="row">
+            <input id="recallInput" type="text" placeholder="Query the hive (local-only by default)..." />
+            <select id="slaSelect">
+              <option value="reflex">Reflex (10ms)</option>
+              <option value="standard" selected>Standard (50ms)</option>
+              <option value="deep">Deep (250ms)</option>
+            </select>
+            <label class="check" title="Requires explicit allow_peer_recall consent on this node">
+              <input id="includePeersCheck" type="checkbox" /> Include Peers
+            </label>
+            <button id="btnRecall">Recall</button>
+          </div>
+          <div id="recallResults" style="margin-bottom:14px;font-size:0.79rem;" class="muted"></div>
+
+          <h2>
+            Server-Side Memory Inspector
+            <span id="inspectorMeta" class="pill">0 matching · 0.00ms</span>
+          </h2>
+          <div id="tierBadges" class="tiers"></div>
+          <div class="row">
+            <input id="inspQuery" type="text" placeholder="Full-text search (SQLite FTS5 across 100k+ memories)..." />
+            <select id="inspTier">
+              <option value="all">All Tiers</option>
+              <option value="perm">Perm</option>
+              <option value="long">Long</option>
+              <option value="medium">Medium</option>
+              <option value="short">Short</option>
+              <option value="temp">Temp</option>
+              <option value="archived">Archived</option>
+            </select>
+            <select id="inspPrivacy">
+              <option value="all">All Privacy</option>
+              <option value="local_only">local_only</option>
+              <option value="abstract_only">abstract_only</option>
+              <option value="federated_skill">federated_skill</option>
+            </select>
+            <select id="inspSort">
+              <option value="updated_at">Recently Active</option>
+              <option value="q_desc">Highest Confidence (Q)</option>
+              <option value="created_desc">Newest First</option>
+            </select>
+            <label class="check"><input id="inspIncludeDeleted" type="checkbox" /> Deleted/Revoked</label>
+            <button class="sec" id="btnInspSearch">Search</button>
+          </div>
+
+          <div style="max-height:300px;overflow-y:auto;">
+            <table>
+              <thead><tr><th>Tier</th><th>Content &amp; Origin</th><th>Q</th><th>Privacy</th><th>Actions</th></tr></thead>
+              <tbody id="engramRows"></tbody>
+            </table>
+          </div>
+          <div class="row" style="margin-top:8px;justify-content:space-between;">
+            <span id="inspPageInfo" class="muted" style="font-size:0.74rem;">Page 1</span>
+            <div style="display:flex;gap:6px;">
+              <button class="sec" id="btnInspPrev">&larr; Prev</button>
+              <button class="sec" id="btnInspNext">Next &rarr;</button>
+            </div>
+          </div>
+
+          <div id="inspectorDetail" class="detail-box" style="display:none;"></div>
+        </div>
+      </div>
+
+      <div style="display:flex;flex-direction:column;gap:16px;">
+        <div class="card">
+          <h2>Federation Consent &amp; Outbound Egress Audit <span id="egressMeta" class="pill live">0 B lifetime</span></h2>
+          <div class="row" style="margin-bottom:6px;">
+            <select id="consentModeSelect" style="flex:1;">
+              <option value="local_only">local_only (all outbound disabled)</option>
+              <option value="explicit_opt_in">explicit_opt_in (opt-in peer recall + discovery only)</option>
+              <option value="mesh_enabled">mesh_enabled (peer recall + FL + gossip + discovery)</option>
+            </select>
+            <button class="sec" id="btnSaveConsent">Apply Consent</button>
+          </div>
+          <div class="consent-checks">
+            <label class="check"><input id="chkRecall" type="checkbox" /> Peer Recall</label>
+            <label class="check"><input id="chkFl" type="checkbox" /> FL Updates</label>
+            <label class="check"><input id="chkGossip" type="checkbox" /> Peer Gossip</label>
+            <label class="check"><input id="chkDiscovery" type="checkbox" /> Peer Discovery</label>
+            <label class="check"><input id="chkStripMeta" type="checkbox" checked /> Strip Query Metadata</label>
+          </div>
+          <div id="backupStatus" style="font-size:0.74rem;margin-bottom:8px;" class="muted"></div>
+          <div id="egressFeed" class="feed" style="max-height:150px;">
+            <div class="event-item ok">Zero outbound network payloads recorded.</div>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>Quick Ingest (Create Micro-Actor With Provenance)</h2>
+          <div class="row">
+            <input id="ingestInput" type="text" placeholder="Store a new local-only memory..." />
+            <select id="ingestTier">
+              <option value="short" selected>Short</option>
+              <option value="temp">Temp</option>
+              <option value="medium">Medium</option>
+              <option value="long">Long</option>
+              <option value="perm">Perm</option>
+            </select>
+          </div>
+          <div class="row" style="margin-bottom:0;">
+            <input id="ingestSourceId" type="text" placeholder="Optional source_id (e.g. adr:0042 or docs/runbook.md)" />
+            <select id="ingestSourceType">
+              <option value="manual">manual</option>
+              <option value="file">file</option>
+              <option value="url">url</option>
+              <option value="conversation">conversation</option>
+              <option value="tool_output">tool_output</option>
+            </select>
+            <button id="btnIngest">Store</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>Live WebSocket Swarm Feed (/v1/events)</h2>
+          <div id="eventFeed" class="feed">
+            <div class="event-item">Waiting for live hive events...</div>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>Digital Immune Antibodies</h2>
+          <div id="antibodyFeed" class="feed" style="max-height:150px;">
+            <div class="event-item">No defensive antibodies recorded yet.</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ===== EXISTING TAB 2: CONTRADICTION RESOLUTION ===== -->
+  <div id="pane-contradictions" class="tab-pane">
+    <div class="card">
+      <h2>
+        Side-by-Side Contradiction Resolution (Non-Destructive)
+        <div style="display:flex;gap:8px;align-items:center;">
+          <select id="conflictStatusFilter">
+            <option value="">All Statuses</option>
+            <option value="open">Open</option>
+            <option value="superseded">Superseded</option>
+            <option value="merged">Merged</option>
+            <option value="retained_both">Retained Both</option>
+            <option value="deferred">Deferred</option>
+          </select>
+          <button id="btnScanConflicts">Scan Active Memories</button>
+        </div>
+      </h2>
+      <p class="muted" style="font-size:0.78rem;margin-top:0;">
+        Compares competing assertions without silently deleting or picking the highest-scoring memory as truth. Distinguishes <strong>direct contradictions</strong>, <strong>temporal supersessions</strong>, and <strong>uncertain hypotheses</strong>. All decisions persist across restarts and verified backups and can be reversed.
+      </p>
+      <div id="conflictList"><div class="muted">Loading contradictions...</div></div>
+    </div>
+  </div>
+
+  <!-- ===== EXISTING TAB 3: PROVENANCE & TRANSITIVE REVOCATION ===== -->
+  <div id="pane-provenance" class="tab-pane">
+    <div class="even-col">
+      <div class="card">
+        <h2>Transitive Source Revocation</h2>
+        <p class="muted" style="font-size:0.78rem;margin-top:0;">
+          Revoking a <code>source_id</code> redacts every primary memory AND every derived descendant memory across HNSW, token index, SQLite FTS5, recall, routing manifests, and portable exports, and blocks future re-ingestion from that source.
+        </p>
+        <div class="row">
+          <input id="revokeSourceInput" type="text" placeholder="source_id to revoke (e.g. nda:vendor-2026)" />
+          <input id="revokeReasonInput" type="text" placeholder="Revocation reason" value="operator_compliance_revocation" />
+          <button class="danger" id="btnRevokeSource">Revoke Source Transitively</button>
+        </div>
+        <div id="revokeResult" style="font-size:0.78rem;margin-bottom:10px;"></div>
+        <h3>Revoked Sources Ledger</h3>
+        <div id="revokedSourcesList" class="feed" style="max-height:260px;"></div>
+      </div>
+
+      <div class="card">
+        <h2>Derivation Chain &amp; Mutation Audit Inspector</h2>
+        <div class="row">
+          <input id="provEngramIdInput" type="text" placeholder="Enter engram ID to trace provenance chain..." />
+          <button class="sec" id="btnTraceProv">Trace Chain</button>
+        </div>
+        <div id="provChainResult" class="feed" style="max-height:180px;margin-bottom:12px;">
+          <div class="muted">Enter an engram ID or click "Inspect" on any memory.</div>
+        </div>
+        <h3>Recent Operator Mutation Audit Log</h3>
+        <div id="mutationAuditFeed" class="feed" style="max-height:210px;"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ===== EXISTING TAB 4: ROI & COST SAVINGS ===== -->
+  <div id="pane-roi" class="tab-pane">
+    <div class="card">
+      <h2>
+        Matched-Task Token &amp; Cost Savings ROI Report
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button class="sec" id="btnRefreshRoi">Refresh ROI</button>
+          <button class="sec" id="btnExportRoiCsv" type="button">Download CSV</button>
+          <button class="sec" id="btnExportRoiJson">Download JSON</button>
+        </div>
+      </h2>
+      <p class="muted" style="font-size:0.78rem;margin-top:0;">
+        Compares matched tasks (<code>no_memory</code> vs <code>flat_rag</code> vs <code>hive_mind</code>) with identical models, prompts, and rubrics. Deducts HIVE embedding &amp; infrastructure operating costs from gross token savings to report true net ROI and cost per successful task.
+      </p>
+      <div id="roiPricingNote" class="pill" style="display:inline-block;margin-bottom:12px;">Loading pricing assumptions...</div>
+      <div id="roiSummaryGrid" class="grid"></div>
+      <div style="overflow-x:auto;">
+        <table>
+          <thead>
+            <tr>
+              <th>Workflow</th>
+              <th>No Memory Cost / Success</th>
+              <th>Flat RAG Cost / Success</th>
+              <th>HIVE Mind Cost (incl. Op) / Success</th>
+              <th>Net Reduction vs No-Mem</th>
+              <th>Quality Delta</th>
+            </tr>
+          </thead>
+          <tbody id="roiWorkflowRows"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <!-- ===== EXISTING TAB 5: CROSS-AGENT MIGRATION ===== -->
+  <div id="pane-migration" class="tab-pane">
+    <div class="even-col">
+      <div class="card">
+        <h2>Export Memories (Zero Credentials / Zero Revoked)</h2>
+        <div class="row">
+          <select id="migExportFormat">
+            <option value="hive_portable_v1">hive-portable-v1 (Lossless JSON + SHA-256)</option>
+            <option value="claude_code">Claude Code (CLAUDE.md)</option>
+            <option value="cursor_rules">Cursor Rules (.cursor/rules/*.mdc)</option>
+            <option value="mem0_jsonl">Mem0 JSONL</option>
+          </select>
+          <button id="btnMigExport">Generate Export</button>
+        </div>
+        <div id="migExportMeta" class="muted" style="font-size:0.76rem;margin-bottom:6px;"></div>
+        <textarea id="migExportOutput" placeholder="Exported bundle will appear here..." readonly></textarea>
+      </div>
+
+      <div class="card">
+        <h2>Import Memories (Dry-Run, Privacy Ceiling &amp; Rollback)</h2>
+        <div class="row">
+          <select id="migImportFormat">
+            <option value="hive_portable_v1">hive-portable-v1</option>
+            <option value="claude_code">Claude Code (CLAUDE.md)</option>
+            <option value="cursor_rules">Cursor Rules (.mdc)</option>
+            <option value="mem0_jsonl">Mem0 JSONL</option>
+          </select>
+          <select id="migPrivacyCeiling">
+            <option value="">Preserve Source Privacy</option>
+            <option value="local_only" selected>Ceiling: local_only (Strict)</option>
+            <option value="abstract_only">Ceiling: abstract_only</option>
+            <option value="federated_skill">Ceiling: federated_skill</option>
+          </select>
+          <label class="check"><input id="migDryRun" type="checkbox" checked /> Dry Run</label>
+          <button id="btnMigImport">Run Import</button>
+        </div>
+        <textarea id="migImportInput" placeholder="Paste hive-portable-v1 JSON, CLAUDE.md, Cursor .mdc, or Mem0 JSONL..."></textarea>
+        <div id="migImportResult" style="font-size:0.78rem;margin-top:8px;"></div>
+        <h3>Migration Jobs History</h3>
+        <div id="migJobsList" class="feed" style="max-height:190px;"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ===== EXISTING TAB 6: ENTERPRISE CONTROL PLANE ===== -->
+  <div id="pane-enterprise" class="tab-pane">
+    <div class="even-col">
+      <div class="card">
+        <h2>Identity, RBAC &amp; Multi-Tenant Scope <span id="entWhoamiBadge" class="pill">-</span></h2>
+        <div class="row">
+          <select id="entTenantSelect"><option value="">All Visible Tenants</option></select>
+          <button class="sec" id="btnEntRefresh">Refresh Enterprise</button>
+        </div>
+        <div class="row">
+          <input id="entNewTenantId" type="text" placeholder="new-tenant-id (e.g. acme-eng)" />
+          <input id="entNewTenantName" type="text" placeholder="Display Name" />
+          <button id="btnEntCreateTenant">Create Tenant</button>
+        </div>
+        <div id="entTenantStatus" style="font-size:0.78rem;margin-bottom:8px;" class="muted"></div>
+        <h3>Tamper-Evident Hash-Chained Audit Log</h3>
+        <div class="row">
+          <button id="btnEntVerifyAudit">Verify Hash Chain</button>
+          <button class="sec" id="btnEntCheckpoint">Create Signed Checkpoint</button>
+          <span id="entAuditVerifyBadge" class="pill">unverified</span>
+        </div>
+        <div id="entAuditList" class="feed" style="max-height:190px;"></div>
+      </div>
+
+      <div class="card">
+        <h2>Managed Fleet Administration &amp; Drift <span id="entFleetBadge" class="pill">0 nodes</span></h2>
+        <div id="entFleetSummary" style="font-size:0.8rem;margin-bottom:10px;" class="muted">Loading fleet status...</div>
+        <h3>Privacy-Preserving Learning Analytics (k &ge; 5)</h3>
+        <div id="entAnalyticsBox" style="font-size:0.79rem;margin-bottom:10px;" class="muted">Loading k-anonymous cohorts...</div>
+        <h3>Signed Commercial Marketplace</h3>
+        <div id="entMarketplaceList" class="feed" style="max-height:200px;"></div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+<script>__CORTEX_JS__</script>
+</body>
+</html>

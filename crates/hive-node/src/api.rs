@@ -22,7 +22,7 @@ use hive_core::federation::{
 use hive_core::{
     create_verified_backup_from_node, dry_run_verify_vaccine, list_backups, now_unix_secs,
     validate_outbound_url, verify_backup_anchored, BackupCreateReport, BackupSummary,
-    BackupVerificationReport, CoarseRoutingManifest, ContradictionResolution,
+    BackupVerificationReport, BloodBridge, CoarseRoutingManifest, ContradictionResolution,
     ContradictionSideBySide, ContradictionStatus, DefensiveAntibody, EdgeType, EgressAuditEntry,
     EngramCorrectionRequest, EngramInspectionDetail, EngramListPage, EngramQueryFilter,
     FederationMode, FederationPolicy, FeedbackEvent, ForageAdmissionReport, ForageCandidate,
@@ -34,6 +34,9 @@ use hive_core::{
     TaxiiPushRequest, TlpMarking, TrustZone, UsageTelemetryRecord, VaccineAttestation,
     VaccineDryRunReport, VaccinePackage, VaccineRevocation, FEATURE_DIM,
 };
+
+use crate::cortex_api::cortex_routes;
+use crate::sota_api::sota_routes;
 
 use crate::egress::{EgressError, GovernedHttpClient, OutboundGate};
 use crate::enterprise_api::{enterprise_auth_middleware, enterprise_routes, AuthContext};
@@ -65,6 +68,10 @@ pub struct AppState {
     pub enterprise_auth: bool,
     pub import_dir: Option<PathBuf>,
     pub backup_dir: Option<PathBuf>,
+    /// Supervised native Blood accelerator bridge (with deterministic Rust fallback).
+    pub blood: Arc<BloodBridge>,
+    /// Shared governed-egress policy mirror for non-loopback embedders & consolidators.
+    pub model_egress: Option<crate::embedders::ModelEgressGuard>,
     /// Per-peer fixed-window rate limiter: `peer_id -> (window_start, request_count)`
     pub rate_limits: Arc<RwLock<HashMap<String, (Instant, u32)>>>,
     /// Bounded replay-protection nonce cache: `"{peer_id}:{nonce}" -> seen_unix_secs`
@@ -106,6 +113,8 @@ impl AppState {
             enterprise_auth: false,
             import_dir,
             backup_dir: None,
+            blood: Arc::new(BloodBridge::discover(None)),
+            model_egress: None,
             rate_limits: Arc::new(RwLock::new(HashMap::new())),
             seen_nonces: Arc::new(RwLock::new(HashMap::new())),
         }
@@ -390,6 +399,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/admin/backup", post(create_admin_backup))
         .route("/v1/admin/backup/verify", post(verify_admin_backup))
         .route("/v1/events", get(ws_events))
+        .merge(cortex_routes())
+        .merge(sota_routes())
+        .merge(crate::preflight_api::preflight_router())
         .merge(enterprise_routes())
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -409,7 +421,7 @@ async fn health() -> impl IntoResponse {
 
 /// Persists a compliance audit entry under `--enterprise-auth`, logging and failing closed (`503`)
 /// on persistence error rather than silently discarding failures (N9/NEW-L4).
-fn record_compliance_audit_strict(
+pub(crate) fn record_compliance_audit_strict(
     node: &mut HiveNode,
     tenant_id: &str,
     auth: &AuthContext,
@@ -1465,6 +1477,9 @@ async fn update_federation_consent(
                 .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
         })
         .await?;
+    if let Some(ref guard) = state.model_egress {
+        guard.set_policy(updated.clone());
+    }
     if state.enterprise_auth {
         let mut node = state.node.write().await;
         record_compliance_audit_strict(

@@ -1,0 +1,528 @@
+{
+  "schema_version": "1.0.0",
+  "generated_at": "2026-12-29T13:32:01.236Z",
+  "rea_cli_version": "7.2.0",
+  "node_runtime": "v24.24.0",
+  "raw_evidence_dir": "/Users/billwilson/projects/hive-cortex-work/rea-evidence",
+  "note": "Raw multi-megabyte REA Evidence JSON files are retained outside Git under raw_evidence_dir. This compact summary stores real Evidence IDs, cryptographic digests, graph/semantic/route statistics, coverage, limitations, and unknowns.",
+  "targets": {
+    "mapme_dist": {
+      "label": "MapMe compiled backend/CLI/MCP/index/vault/serendipity (~/MapMe/dist)",
+      "raw_evidence_file": "/Users/billwilson/projects/hive-cortex-work/rea-evidence/mapme-dist-evidence.json",
+      "raw_evidence_bytes": 200136971,
+      "evidence_id": "ev_1e10017d2cf0a277853d490fc66caecc1d216d4d9e44ba437f06895f4e5e6cc6",
+      "evidence_format": 2,
+      "operation": "analyze_javascript_application",
+      "provider": {
+        "id": "rea-javascript-application",
+        "name": "REA JavaScript application analyzer",
+        "version": "1"
+      },
+      "confidence": "derived",
+      "authority": "shipped-artifact",
+      "input_path": "/Users/billwilson/MapMe/dist",
+      "format": "directory",
+      "root_artifact_sha256": "cc13399805f894d0ba527491a7042f332767b4377fd1b5ca111a6080dc0150bc",
+      "inventory_manifest_id": "agm_1a9637c9e5dce4ca22ae85d0dea8cf20e03de6de0c6ba38428be23c3edefc385",
+      "inventory_graph_sha256": "565d6c3b75a29bd9f970e9a9cd5eadef39a58710ec8544941dc0c2ea3493639a",
+      "integrity_contradictions": [],
+      "statistics": {
+        "relevant_files": 133,
+        "nested_asar_containers": 0,
+        "text_bytes_read": 1398261,
+        "invalid_utf8_files": 0,
+        "parsed_javascript_files": 130,
+        "skipped_javascript_files": 0,
+        "visited_ast_nodes": 158387,
+        "findings": 2495,
+        "modules": 0,
+        "parse_failures": 0
+      },
+      "graph_counts": {
+        "nodes": 1262,
+        "edges": 2766,
+        "node_kinds": {
+          "javascript-module": 1123,
+          "javascript-asset": 130,
+          "endpoint": 5,
+          "artifact": 4
+        },
+        "edge_relations": {
+          "imports": 1896,
+          "exposes": 602,
+          "contains": 263,
+          "calls": 5
+        },
+        "discovered_endpoints": [
+          {
+            "value": "--home",
+            "mechanism": "call:values.get",
+            "state": "inferred",
+            "confidence": "low",
+            "source": "app/background.js"
+          },
+          {
+            "value": "--owner",
+            "mechanism": "call:values.get",
+            "state": "inferred",
+            "confidence": "low",
+            "source": "app/background.js"
+          },
+          {
+            "value": "--profile",
+            "mechanism": "call:values.get",
+            "state": "inferred",
+            "confidence": "low",
+            "source": "app/background.js"
+          },
+          {
+            "value": "--vault",
+            "mechanism": "call:values.get",
+            "state": "inferred",
+            "confidence": "low",
+            "source": "app/background.js"
+          },
+          {
+            "value": "default",
+            "mechanism": "call:byKey.get",
+            "state": "inferred",
+            "confidence": "low",
+            "source": "mcp/lens.js"
+          }
+        ]
+      },
+      "semantic_graph_counts": {
+        "nodes": 100000,
+        "edges": 0,
+        "truncated": true
+      },
+      "route_inventory": {
+        "inventory_id": "jsri:4431b2c3e87b72ce1c9ca1632ed675c4ec74ba36563820a38d5a4a6aebe20ab8",
+        "source_manifest_sha256": "3e5bdff527c46ee64d9ba4ea9971cecb8af87fd38a74831c7c800e7fe5796302",
+        "source_count": 130,
+        "route_count": 0,
+        "routes": []
+      },
+      "relationship_coverage": {},
+      "limitations": [
+        "CommonJS and ESM binding relationships were recovered from inert syntax and resolved only within the inventoried artifact container.",
+        "Graph coverage is incomplete; unavailable facts remain explicit and must not be read as absence.",
+        "JavaScript and HTML were parsed as inert text; bundle bootstrap code was never executed.",
+        "Static imports, entrypoints, workers, endpoints, and storage relationships do not prove runtime execution.",
+        "Static paths and relationships may remain unresolved when expressions are dynamic or obfuscated.",
+        "Webpack/Rspack factories were recovered from AST literals; REA did not invoke push handlers or bundle bootstrap code."
+      ],
+      "unknowns": []
+    },
+    "mapme_web": {
+      "label": "MapMe Next.js web application (~/MapMe/web)",
+      "raw_evidence_file": "/Users/billwilson/projects/hive-cortex-work/rea-evidence/mapme-web-evidence.json",
+      "raw_evidence_bytes": 30765061,
+      "evidence_id": "ev_45bfb2a02ed915c95554f3bd0fe0cdb63682e1bb65239cb70d7d8272ecbbf971",
+      "evidence_format": 2,
+      "operation": "analyze_javascript_application",
+      "provider": {
+        "id": "rea-javascript-application",
+        "name": "REA JavaScript application analyzer",
+        "version": "1"
+      },
+      "confidence": "derived",
+      "authority": "shipped-artifact",
+      "input_path": "/Users/billwilson/MapMe/web",
+      "format": "directory",
+      "root_artifact_sha256": "614a59a80ee4eb5517edc4f87b4c25bc42d020869d886bc3f7b0e0748141163e",
+      "inventory_manifest_id": "agm_17536d9dd03c64e91cc0edc859bed361b4f52002f891a614bc93551385734b05",
+      "inventory_graph_sha256": "f0f80584b10c29b15d112f68732e1ec7834f8433a842c6e347fce95db527e758",
+      "integrity_contradictions": [],
+      "statistics": {
+        "relevant_files": 63,
+        "nested_asar_containers": 0,
+        "text_bytes_read": 204291,
+        "invalid_utf8_files": 0,
+        "parsed_javascript_files": 61,
+        "skipped_javascript_files": 0,
+        "visited_ast_nodes": 29027,
+        "findings": 713,
+        "modules": 0,
+        "parse_failures": 0
+      },
+      "graph_counts": {
+        "nodes": 652,
+        "edges": 763,
+        "node_kinds": {
+          "javascript-module": 558,
+          "endpoint": 29,
+          "javascript-asset": 61,
+          "artifact": 3,
+          "package": 1
+        },
+        "edge_relations": {
+          "imports": 479,
+          "contains": 125,
+          "exposes": 129,
+          "calls": 30
+        },
+        "discovered_endpoints": [
+          {
+            "value": "/api/catalog?id=onboarding",
+            "mechanism": "call:fetch",
+            "state": "observed",
+            "confidence": "exact",
+            "source": "app/onboarding/page.tsx"
+          },
+          {
+            "value": "/api/demo",
+            "mechanism": "call:fetch",
+            "state": "observed",
+            "confidence": "exact",
+            "source": "app/demo/page.tsx"
+          },
+          {
+            "value": "/api/graph",
+            "mechanism": "call:fetch",
+            "state": "observed",
+            "confidence": "exact",
+            "source": "app/map/MemoryMap.tsx"
+          },
+          {
+            "value": "/api/inbox",
+            "mechanism": "call:fetch",
+            "state": "observed",
+            "confidence": "exact",
+            "source": "app/inbox/page.tsx"
+          },
+          {
+            "value": "/api/inbox?offset=0&limit=1",
+            "mechanism": "call:env.fetch",
+            "state": "inferred",
+            "confidence": "low",
+            "source": "app/components/inbox-badge-refresh.ts"
+          },
+          {
+            "value": "/api/note/promote",
+            "mechanism": "call:fetch",
+            "state": "observed",
+            "confidence": "exact",
+            "source": "app/map/page.tsx"
+          },
+          {
+            "value": "/api/note/supersede",
+            "mechanism": "call:fetch",
+            "state": "observed",
+            "confidence": "exact",
+            "source": "app/map/page.tsx"
+          },
+          {
+            "value": "/api/play",
+            "mechanism": "call:fetch",
+            "state": "observed",
+            "confidence": "exact",
+            "source": "app/onboarding/page.tsx"
+          },
+          {
+            "value": "/api/profile",
+            "mechanism": "call:fetch",
+            "state": "observed",
+            "confidence": "exact",
+            "source": "app/onboarding/page.tsx"
+          },
+          {
+            "value": "/api/profile/confirm",
+            "mechanism": "call:fetch",
+            "state": "observed",
+            "confidence": "exact",
+            "source": "app/page.tsx"
+          },
+          {
+            "value": "/api/profile/delete",
+            "mechanism": "call:fetch",
+            "state": "observed",
+            "confidence": "exact",
+            "source": "app/page.tsx"
+          },
+          {
+            "value": "/api/serendipity/models",
+            "mechanism": "call:fetch",
+            "state": "observed",
+            "confidence": "exact",
+            "source": "app/settings/serendipity/page.tsx"
+          },
+          {
+            "value": "/api/serendipity/notifications",
+            "mechanism": "call:env.fetch",
+            "state": "inferred",
+            "confidence": "low",
+            "source": "app/components/inbox-badge-refresh.ts"
+          },
+          {
+            "value": "/api/serendipity/run",
+            "mechanism": "call:fetch",
+            "state": "observed",
+            "confidence": "exact",
+            "source": "app/settings/serendipity/page.tsx"
+          },
+          {
+            "value": "/api/serendipity/settings",
+            "mechanism": "call:fetch",
+            "state": "observed",
+            "confidence": "exact",
+            "source": "app/settings/serendipity/page.tsx"
+          },
+          {
+            "value": "/api/serendipity/settings",
+            "mechanism": "call:env.fetch",
+            "state": "inferred",
+            "confidence": "low",
+            "source": "app/components/inbox-badge-refresh.ts"
+          },
+          {
+            "value": "/api/serendipity/status",
+            "mechanism": "call:fetch",
+            "state": "observed",
+            "confidence": "exact",
+            "source": "app/settings/serendipity/page.tsx"
+          },
+          {
+            "value": "`/api/catalog?id=${drillId}`",
+            "mechanism": "call:fetch",
+            "state": "observed",
+            "confidence": "exact",
+            "source": "app/play/page.tsx"
+          },
+          {
+            "value": "`/api/note?path=${encodeURIComponent(path)}`",
+            "mechanism": "call:fetch",
+            "state": "observed",
+            "confidence": "exact",
+            "source": "app/map/page.tsx"
+          },
+          {
+            "value": "category",
+            "mechanism": "call:query.get",
+            "state": "inferred",
+            "confidence": "low",
+            "source": "app/api/inbox/route.ts"
+          },
+          {
+            "value": "inboxUrl({ offset, limit: PAGE_SIZE, category: nextQuery.category })",
+            "mechanism": "call:fetch",
+            "state": "observed",
+            "confidence": "exact",
+            "source": "app/inbox/page.tsx"
+          },
+          {
+            "value": "input",
+            "mechanism": "call:fetch",
+            "state": "observed",
+            "confidence": "exact",
+            "source": "app/components/InboxBadge.tsx"
+          },
+          {
+            "value": "limit",
+            "mechanism": "call:query.get",
+            "state": "inferred",
+            "confidence": "low",
+            "source": "app/api/inbox/route.ts"
+          },
+          {
+            "value": "noteUrl(path)",
+            "mechanism": "call:fetch",
+            "state": "observed",
+            "confidence": "exact",
+            "source": "app/inbox/page.tsx"
+          },
+          {
+            "value": "offset",
+            "mechanism": "call:query.get",
+            "state": "inferred",
+            "confidence": "low",
+            "source": "app/api/inbox/route.ts"
+          }
+        ]
+      },
+      "semantic_graph_counts": {
+        "nodes": 14712,
+        "edges": 0,
+        "truncated": false
+      },
+      "route_inventory": {
+        "inventory_id": "jsri:66dec7a764598e5785531903a573a7b035ce30176840f03b3b86a7f16544edba",
+        "source_manifest_sha256": "b85a66aa2e5902b34d8842a2684188fc1a84df4917d92b9e0e2d2d082a37927c",
+        "source_count": 61,
+        "route_count": 7,
+        "routes": [
+          {
+            "id": "jsr:df7e940f72aa93cbcb6d70cc35124b07",
+            "path": "/",
+            "classification": "page",
+            "classification_basis": "next-app-page",
+            "confidence": "medium",
+            "mechanisms": [
+              "navigation-target",
+              "next-app-chunk"
+            ],
+            "occurrence_count": 3,
+            "source_count": 2,
+            "primary_occurrence_id": "jso:04659be38ed12e955cd6c4bfe22d9794"
+          },
+          {
+            "id": "jsr:c467e54710bb1a69edeb634d55ff0e48",
+            "path": "/demo",
+            "classification": "page",
+            "classification_basis": "next-app-page",
+            "confidence": "medium",
+            "mechanisms": [
+              "next-app-chunk"
+            ],
+            "occurrence_count": 1,
+            "source_count": 1,
+            "primary_occurrence_id": "jso:385eb6acf81a2560dc239f52ee8fe907"
+          },
+          {
+            "id": "jsr:930f1205b6980259fac82713f1d0a666",
+            "path": "/inbox",
+            "classification": "page",
+            "classification_basis": "next-app-page",
+            "confidence": "medium",
+            "mechanisms": [
+              "next-app-chunk"
+            ],
+            "occurrence_count": 1,
+            "source_count": 1,
+            "primary_occurrence_id": "jso:8ee464f8b55dd62767d24930d5dfe4ac"
+          },
+          {
+            "id": "jsr:b3c731a15b0411791b9c84fbd257e5b5",
+            "path": "/map",
+            "classification": "page",
+            "classification_basis": "next-app-page",
+            "confidence": "medium",
+            "mechanisms": [
+              "next-app-chunk"
+            ],
+            "occurrence_count": 1,
+            "source_count": 1,
+            "primary_occurrence_id": "jso:011c03e156da9aad4f7e5b93e1630512"
+          },
+          {
+            "id": "jsr:9765f8f83e72f8ae982aa510c7669ba9",
+            "path": "/onboarding",
+            "classification": "page",
+            "classification_basis": "next-app-page",
+            "confidence": "medium",
+            "mechanisms": [
+              "next-app-chunk"
+            ],
+            "occurrence_count": 1,
+            "source_count": 1,
+            "primary_occurrence_id": "jso:33097a50f4d8591666af3bf021d63d3c"
+          },
+          {
+            "id": "jsr:58cdc5eee739c289ece4996111289a22",
+            "path": "/play",
+            "classification": "page",
+            "classification_basis": "next-app-page",
+            "confidence": "medium",
+            "mechanisms": [
+              "next-app-chunk"
+            ],
+            "occurrence_count": 1,
+            "source_count": 1,
+            "primary_occurrence_id": "jso:a72c59dd021572b6fac6f8c4faa22877"
+          },
+          {
+            "id": "jsr:733639467ffbac9437915ae07c78de84",
+            "path": "/settings/serendipity",
+            "classification": "page",
+            "classification_basis": "next-app-page",
+            "confidence": "medium",
+            "mechanisms": [
+              "next-app-chunk"
+            ],
+            "occurrence_count": 1,
+            "source_count": 1,
+            "primary_occurrence_id": "jso:7ff75639a73712450cf5df7939c52bdc"
+          }
+        ]
+      },
+      "relationship_coverage": {},
+      "limitations": [
+        "CommonJS and ESM binding relationships were recovered from inert syntax and resolved only within the inventoried artifact container.",
+        "JavaScript and HTML were parsed as inert text; bundle bootstrap code was never executed.",
+        "Static imports, entrypoints, workers, endpoints, and storage relationships do not prove runtime execution.",
+        "Static paths and relationships may remain unresolved when expressions are dynamic or obfuscated.",
+        "Webpack/Rspack factories were recovered from AST literals; REA did not invoke push handlers or bundle bootstrap code."
+      ],
+      "unknowns": []
+    },
+    "force_graph_src": {
+      "label": "vasturiano/force-graph 2D Canvas source (targets/force-graph/src)",
+      "raw_evidence_file": "/Users/billwilson/projects/hive-cortex-work/rea-evidence/force-graph-src-evidence.json",
+      "raw_evidence_bytes": 10262742,
+      "evidence_id": "ev_ca166771566658b380bb215ee46338ff7d95beeb21ed34b267bbff9e660751b0",
+      "evidence_format": 2,
+      "operation": "analyze_javascript_application",
+      "provider": {
+        "id": "rea-javascript-application",
+        "name": "REA JavaScript application analyzer",
+        "version": "1"
+      },
+      "confidence": "derived",
+      "authority": "shipped-artifact",
+      "input_path": "/Users/billwilson/projects/hive-cortex-work/targets/force-graph/src",
+      "format": "directory",
+      "root_artifact_sha256": "39ec851d7427dca40a94c3b5761cdf2e3a23a485ae92eff90fbf0213e7f643c8",
+      "inventory_manifest_id": "agm_fdeb6d1b9f9322f28a448b4eb7bdf4985933ce44ac09bd9b1b5ead00044d9012",
+      "inventory_graph_sha256": "94dca86eb9ea9bd51759811eececdef1a48a6e991939e8866474f5937fc4957f",
+      "integrity_contradictions": [],
+      "statistics": {
+        "relevant_files": 7,
+        "nested_asar_containers": 0,
+        "text_bytes_read": 61132,
+        "invalid_utf8_files": 0,
+        "parsed_javascript_files": 7,
+        "skipped_javascript_files": 0,
+        "visited_ast_nodes": 9186,
+        "findings": 69,
+        "modules": 0,
+        "parse_failures": 0
+      },
+      "graph_counts": {
+        "nodes": 66,
+        "edges": 76,
+        "node_kinds": {
+          "javascript-module": 58,
+          "javascript-asset": 7,
+          "artifact": 1
+        },
+        "edge_relations": {
+          "contains": 14,
+          "imports": 55,
+          "exposes": 7
+        },
+        "discovered_endpoints": []
+      },
+      "semantic_graph_counts": {
+        "nodes": 5339,
+        "edges": 0,
+        "truncated": false
+      },
+      "route_inventory": {
+        "inventory_id": "jsri:c487d3b4d030736b50b83149d13df4160cb9df3544063dccf999823e553f6068",
+        "source_manifest_sha256": "22a924503c8bab82cba813f826fb715ba543113bde57748fc16c4ad896f6b171",
+        "source_count": 7,
+        "route_count": 0,
+        "routes": []
+      },
+      "relationship_coverage": {},
+      "limitations": [
+        "CommonJS and ESM binding relationships were recovered from inert syntax and resolved only within the inventoried artifact container.",
+        "JavaScript and HTML were parsed as inert text; bundle bootstrap code was never executed.",
+        "Static imports, entrypoints, workers, endpoints, and storage relationships do not prove runtime execution.",
+        "Static paths and relationships may remain unresolved when expressions are dynamic or obfuscated.",
+        "Webpack/Rspack factories were recovered from AST literals; REA did not invoke push handlers or bundle bootstrap code."
+      ],
+      "unknowns": []
+    }
+  }
+}

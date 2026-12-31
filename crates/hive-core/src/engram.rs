@@ -127,6 +127,24 @@ pub struct EngramActor {
     /// Server-authenticated principal subject recorded at ingest (immutable; prevents `author_agent` spoofing in k>=5 analytics).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ingested_by: Option<String>,
+    /// Canonical relative path inside a synced Obsidian Markdown vault (preserves original filename on round-trip).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_rel_path: Option<String>,
+    /// Optional human aliases (parsed from YAML frontmatter `aliases:`) used for `[[wikilink]]` resolution.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
+    /// Bi-temporal event-axis start (Unix seconds when fact became true in the world).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_from: Option<i64>,
+    /// Bi-temporal event-axis end (Unix seconds when fact ceased being true).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_to: Option<i64>,
+    /// Bi-temporal record-axis start (Unix seconds when HIVE MIND recorded this belief; defaults to `created_at`).
+    #[serde(default)]
+    pub recorded_at: i64,
+    /// Bi-temporal record-axis end (Unix seconds when invalidated/superseded in HIVE MIND).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invalidated_at: Option<i64>,
 }
 
 impl EngramActor {
@@ -216,6 +234,40 @@ impl EngramActor {
             owner_migration_job_id: None,
             tenant_id: crate::enterprise_types::default_tenant_id(),
             ingested_by: None,
+            vault_rel_path: None,
+            aliases: Vec::new(),
+            valid_from: None,
+            valid_to: None,
+            recorded_at: now,
+            invalidated_at: None,
+        }
+    }
+
+    pub fn effective_recorded_at(&self) -> i64 {
+        if self.recorded_at > 0 { self.recorded_at } else { self.created_at }
+    }
+
+    pub fn is_valid_at(&self, as_of: Option<i64>, now: i64) -> bool {
+        if self.provenance.revoked {
+            return false;
+        }
+        if let Some(t) = as_of {
+            let started = self.effective_recorded_at() <= t
+                || self.valid_from.is_some_and(|vf| vf <= t);
+            !self.quarantined
+                && started
+                && self.invalidated_at.is_none_or(|inv| t < inv)
+                && self.valid_from.is_none_or(|vf| t >= vf)
+                && self.valid_to.is_none_or(|vt| t < vt)
+                && self.deleted_at.is_none_or(|d| t < d)
+        } else {
+            self.is_active
+                && self.deleted_at.is_none()
+                && !self.quarantined
+                && self.superseded_by.is_none()
+                && self.invalidated_at.is_none()
+                && self.tier != MemoryTier::Archived
+                && self.valid_to.is_none_or(|vt| now < vt)
         }
     }
 
@@ -566,6 +618,10 @@ impl EngramActor {
                 edge_type,
                 weight: weight.clamp(0.0, 1.5),
                 updated_at: now,
+                valid_from: None,
+                valid_to: None,
+                recorded_at: now,
+                invalidated_at: None,
             });
         }
         self.prune_edges(max_degree);
