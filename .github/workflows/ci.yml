@@ -75,10 +75,19 @@ jobs:
           echo "${BLOOD_SHA}  $TMP_DIR/blood.tar.gz" | sha256sum -c -
           DEST="$HOME/.blood/toolchains/v${BLOOD_VER}"
           mkdir -p "$DEST" "$HOME/.blood/bin"
-          tar -xzf "$TMP_DIR/blood.tar.gz" -C "$DEST" --strip-components=1
-          ln -sf "$DEST/blood" "$HOME/.blood/bin/blood"
+          tar -xzf "$TMP_DIR/blood.tar.gz" -C "$DEST"
+          BLOOD_EXE="$(find "$DEST" -maxdepth 3 -type f -name blood | head -n 1)"
+          if [ -z "$BLOOD_EXE" ]; then
+            echo "ERROR: blood executable not found inside extracted archive:" >&2
+            find "$DEST" -maxdepth 3 >&2
+            exit 1
+          fi
+          chmod +x "$BLOOD_EXE"
+          BLOOD_DIR="$(dirname "$BLOOD_EXE")"
+          ln -sf "$BLOOD_EXE" "$HOME/.blood/bin/blood"
+          echo "$BLOOD_DIR" >> "$GITHUB_PATH"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-          export PATH="$HOME/.blood/bin:$PATH"
+          export PATH="$HOME/.blood/bin:$BLOOD_DIR:$PATH"
           blood --version
           sh scripts/build-blood.sh --test
           sh scripts/build-blood.sh --release
