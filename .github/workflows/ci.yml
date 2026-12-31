@@ -63,6 +63,26 @@ jobs:
           node-version: 24
           cache: pnpm
 
+      - name: Install Blood v0.0.26 & build/test hive-blood-engine staticlib
+        run: |
+          set -euo pipefail
+          BLOOD_VER="0.0.26"
+          BLOOD_URL="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VER}/blood-${BLOOD_VER}-linux-x86_64.tar.gz"
+          BLOOD_SHA="48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6"
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          curl --proto '=https' --tlsv1.2 -fsSL "$BLOOD_URL" -o "$TMP_DIR/blood.tar.gz"
+          echo "${BLOOD_SHA}  $TMP_DIR/blood.tar.gz" | sha256sum -c -
+          DEST="$HOME/.blood/toolchains/v${BLOOD_VER}"
+          mkdir -p "$DEST" "$HOME/.blood/bin"
+          tar -xzf "$TMP_DIR/blood.tar.gz" -C "$DEST" --strip-components=1
+          ln -sf "$DEST/blood" "$HOME/.blood/bin/blood"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.blood/bin:$PATH"
+          blood --version
+          sh scripts/build-blood.sh --test
+          sh scripts/build-blood.sh --release
+
       - name: Run Rust workspace tests
         run: cargo test --workspace
 
@@ -83,7 +103,7 @@ jobs:
           cargo build --release -p hive-node -p hive-bench
           python3 scripts/test-evidence-validator.py
           CRATE_VER=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
-          ./target/release/hive-bench --scale-max 100000 --e2e-n 10000 --min-e2e-n 10000 --queries 200 --hived-bin ./target/release/hived --check-thresholds --release-gate --json > /tmp/ci-evidence.json
+          ./target/release/hive-bench --scale-max 100000 --e2e-n 10000 --min-e2e-n 10000 --queries 200 --hived-bin ./target/release/hived --check-thresholds --release-gate --turbo-output /tmp/ci-cortex-head-to-head.json --json > /tmp/ci-evidence.json
           python3 scripts/validate-evidence.py /tmp/ci-evidence.json "$CRATE_VER" --manifest benchmarks/MANIFEST.sha256 --min-e2e-n 10000 --expected-queries 200
           if [ -f "benchmarks/evidence-v${CRATE_VER}.json" ]; then
             python3 scripts/verify-checkpoint.py "$CRATE_VER"

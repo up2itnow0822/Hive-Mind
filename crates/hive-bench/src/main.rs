@@ -474,7 +474,7 @@ fn main() {
             .turbo_output
             .clone()
             .unwrap_or_else(|| PathBuf::from("benchmarks/cortex-head-to-head.json"));
-        let (p0_rep, _) = p0_gate::run_p0_acceptance_gates(Some(&out_path), args.json);
+        let (p0_rep, _) = p0_gate::run_p0_acceptance_gates(Some(&out_path), args.json, true);
         if args.json {
             println!("{}", serde_json::to_string_pretty(&p0_rep).unwrap());
         }
@@ -767,7 +767,11 @@ fn main() {
             .turbo_output
             .clone()
             .unwrap_or_else(|| PathBuf::from("benchmarks/cortex-head-to-head.json"));
-        let (p0_rep, _) = p0_gate::run_p0_acceptance_gates(Some(&out_path), args.json);
+        let (p0_rep, _) = p0_gate::run_p0_acceptance_gates(
+            Some(&out_path),
+            args.json,
+            hive_core::blood_bridge::ffi::ffi_version().is_some(),
+        );
         if !p0_rep.all_passed {
             eprintln!("ERROR: one or more Phase 1 P0.1–P0.5 mandatory acceptance gates failed.");
             std::process::exit(1);

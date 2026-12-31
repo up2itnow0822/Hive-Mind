@@ -216,7 +216,7 @@ install_prebuilt_verified() {
     curl_tls_args=(--proto '=https' --tlsv1.2)
   fi
   log "Downloading SHA256SUMS.txt and ${archive} (${tag})..."
-  curl "${curl_tls_args[@]}" -fsSL "${base_url}/SHA256SUMS.txt" -o "${tmp_dir}/SHA256SUMS.txt" \
+  curl ${curl_tls_args[@]+"${curl_tls_args[@]}"} -fsSL "${base_url}/SHA256SUMS.txt" -o "${tmp_dir}/SHA256SUMS.txt" \
     || fail "Failed to download ${base_url}/SHA256SUMS.txt (verify tag '${tag}' exists)."
 
   expected="$(awk -v f="$archive" '$2 == f {print $1}' "${tmp_dir}/SHA256SUMS.txt" | head -n 1)"
@@ -224,7 +224,7 @@ install_prebuilt_verified() {
     fail "Archive '${archive}' is missing from ${tag} SHA256SUMS.txt; refusing unverified installation."
   fi
 
-  curl "${curl_tls_args[@]}" -fsSL "${base_url}/${archive}" -o "${tmp_dir}/${archive}" \
+  curl ${curl_tls_args[@]+"${curl_tls_args[@]}"} -fsSL "${base_url}/${archive}" -o "${tmp_dir}/${archive}" \
     || fail "Failed to download ${base_url}/${archive}."
 
   actual="$(compute_sha256 "${tmp_dir}/${archive}")"
