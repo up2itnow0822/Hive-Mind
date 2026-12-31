@@ -27,7 +27,7 @@ rand = "0.8"
 rand_chacha = "0.3"
 regex = "1"
 url = "2"
-rusqlite = { version = "0.32", features = ["bundled", "backup"] }
+rusqlite = { version = "0.44", features = ["bundled", "backup"] }
 thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
