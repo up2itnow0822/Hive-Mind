@@ -14,6 +14,7 @@ Owns the native Rust release benchmark and verification harness (`hive-bench`) v
 - **Never fabricate numbers:** All emitted JSON evidence and README metrics must come from actual release-profile executions on pinned corpora (`benchmarks/MANIFEST.sha256`).
 - **Canonical gates preserved:** All `37/37` canonical release thresholds must remain intact and pass before release.
 - **Evidence validator compatibility:** Output JSON must pass `scripts/validate-evidence.py` and `scripts/verify-checkpoint.py`.
+- **Cross-crate Blood FFI detection & CI diagnostics:** `p0_gate.rs` and `main.rs` must query `hive_core::is_blood_ffi_linked()` (never `cfg!(hive_blood_ffi)`). In `--json` mode, `run_p0_acceptance_gates` emits per-check `[PASS]`/`[FAIL]` diagnostics to `stderr` whenever `CI` is set or any gate fails so stdout stays pure JSON while CI logs stay actionable.
 - **Authorship disclosure:** Synthetic corpora remain labeled as project-authored, never as third-party blind evaluations.
 
 ## Work Guidance

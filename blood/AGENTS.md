@@ -14,6 +14,8 @@ Owns the native Blood (`v0.0.26`) numerical and graph acceleration engine (`hive
 - `blood/hive-blood-engine/src/force.blood` — `d3-force`-compatible physics step solver (repulsion, springs, center, collide, pinned `fx`/`fy`).
 - `blood/hive-blood-engine/src/main.blood` — CLI flags (`--version`, `--health`, `--bench`, `--daemon`) and persistent `ndjson-v1` stdin/stdout server.
 - `blood/hive-blood-engine/src/engine_tests.blood` — Unit, `provide { ... }` effect-mocking, `std.Tape` property-based, and FFI validation tests.
+- `scripts/install-blood.sh` — SHA-256-verified Blood `v0.0.26` installer supporting flat and nested tarballs with fail-closed staging.
+- `scripts/test-install-blood.sh` — 4-case offline regression suite (flat, nested, corrupted SHA-256, missing binary).
 
 ## Local Contracts
 - **Zero-Copy C-ABI Staticlib (`include/hive_blood.h`, `--rt-prefix hive_blood`):**
